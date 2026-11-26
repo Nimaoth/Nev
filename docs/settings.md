@@ -147,10 +147,10 @@ This file documents most settings. Some settings are not documented yet. You mig
 | `ui.cursor-trail-length` | int | 2 | How long the cursor trail is. Set to 0 to disable cursor trail. |
 | `ui.cursor-trail-speed` | float | 100 | How fast to interpolate the cursor trail position when moving the cursor. Higher means faster. |
 | `ui.diagnostics-location` | "line-end", "below", "line-end-or-below" | "line-end" | Where diagnostics are displayed relative to their source line. 'below' renders them on a separate line below. 'line-end' renders the first diagnostic inline at the end of the line. 'line-end-or-below' renders below on the cursor line, at line-end elsewhere (default). |
-| `ui.font-family` | string | "app://fonts/DejaVuSansMono.ttf" | Full path to regular font file. |
-| `ui.font-family-bold` | string | "app://fonts/DejaVuSansMono-Bold.ttf" | Full path to bold font file. |
-| `ui.font-family-bold-italic` | string | "app://fonts/DejaVuSansMono-BoldOblique.ttf" | Full path to bold italic font file. |
-| `ui.font-family-italic` | string | "app://fonts/DejaVuSansMono-Oblique.ttf" | Full path to italic font file. |
+| `ui.font-family` | string | "app://fonts/DejaVuSansMono.ttf" | Full path to the monospace regular font file used by editors and terminals. |
+| `ui.font-family-bold` | string | "app://fonts/DejaVuSansMono-Bold.ttf" | Full path to the monospace bold font file. |
+| `ui.font-family-bold-italic` | string | "app://fonts/DejaVuSansMono-BoldOblique.ttf" | Full path to the monospace bold italic font file. |
+| `ui.font-family-italic` | string | "app://fonts/DejaVuSansMono-Oblique.ttf" | Full path to the monospace italic font file. |
 | `ui.hide-tab-bar-when-single` | bool | false | When true then tab layouts don't render a tab bar when they only have one tab. |
 | `ui.highlight-inline-changes` | bool | true | Whether changes within a line should be highlighted in the diff view. |
 | `ui.indent-guide` | bool | true | Enable indent guides to show the indentation of the current line. |
@@ -173,6 +173,10 @@ This file documents most settings. Some settings are not documented yet. You mig
 | `ui.toast.max` | int | 5 | Max number of toast to show at a time |
 | `ui.toast.style` | "minimal", "box" | "minimal" | Animate toast positions |
 | `ui.toolbar.enabled` | bool | true | Show the toolbar with icon buttons on the left side of the window. |
+| `ui.ui-font-family` | string | "app://fonts/Ubuntu/Ubuntu-Regular.ttf" | Full path to the regular UI font file. |
+| `ui.ui-font-family-bold` | string | "app://fonts/Ubuntu/Ubuntu-Bold.ttf" | Full path to the bold UI font file. |
+| `ui.ui-font-family-bold-italic` | string | "app://fonts/Ubuntu/Ubuntu-BoldItalic.ttf" | Full path to the bold italic UI font file. |
+| `ui.ui-font-family-italic` | string | "app://fonts/Ubuntu/Ubuntu-Italic.ttf" | Full path to the italic UI font file. |
 | `ui.view-panel.content-corner-radius` | float | 8 | Corner radius of the bottom corners of the view panel content. |
 | `ui.view-panel.content-padding` | float | 4 | Padding inside the view panel content. |
 | `ui.view-panel.corner-radius` | float | 8 | Corner radius of the view panel root. |

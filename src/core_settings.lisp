@@ -89,16 +89,28 @@
       "VFS path of the theme.")
 
     (setting font-family "string" "app://fonts/DejaVuSansMono.ttf"
-      "Full path to regular font file.")
+      "Full path to the monospace regular font file used by editors and terminals.")
 
     (setting font-family-bold "string" "app://fonts/DejaVuSansMono-Bold.ttf"
-      "Full path to bold font file.")
+      "Full path to the monospace bold font file.")
 
     (setting font-family-italic "string" "app://fonts/DejaVuSansMono-Oblique.ttf"
-      "Full path to italic font file.")
+      "Full path to the monospace italic font file.")
 
     (setting font-family-bold-italic "string" "app://fonts/DejaVuSansMono-BoldOblique.ttf"
-      "Full path to bold italic font file.")
+      "Full path to the monospace bold italic font file.")
+
+    (setting ui-font-family "string" "app://fonts/Ubuntu/Ubuntu-Regular.ttf"
+      "Full path to the regular UI font file.")
+
+    (setting ui-font-family-bold "string" "app://fonts/Ubuntu/Ubuntu-Bold.ttf"
+      "Full path to the bold UI font file.")
+
+    (setting ui-font-family-italic "string" "app://fonts/Ubuntu/Ubuntu-Italic.ttf"
+      "Full path to the italic UI font file.")
+
+    (setting ui-font-family-bold-italic "string" "app://fonts/Ubuntu/Ubuntu-BoldItalic.ttf"
+      "Full path to the bold italic UI font file.")
 
     (setting which-key-delay "int" 250
       "After how many milliseconds the which key window opens.")

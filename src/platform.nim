@@ -49,6 +49,7 @@ type
   FontSizeSetImpl* = proc(self: Platform, fontSize: float) {.gcsafe, raises: [].}
   LineDistanceSetImpl* = proc(self: Platform, lineDistance: float) {.gcsafe, raises: [].}
   SetFontImpl* = proc(self: Platform, fontRegular: string, fontBold: string, fontItalic: string, fontBoldItalic: string, fallbackFonts: seq[string]) {.gcsafe, raises: [].}
+  SetUiFontImpl* = proc(self: Platform, fontRegular: string, fontBold: string, fontItalic: string, fontBoldItalic: string) {.gcsafe, raises: [].}
   GetFontInfoImpl* = proc(self: Platform, fontSize: float, flags: UINodeFlags): ptr FontInfo {.gcsafe, raises: [].}
   FontSizeImpl* = proc(self: Platform): float {.gcsafe, raises: [].}
   LineDistanceImpl* = proc(self: Platform): float {.gcsafe, raises: [].}
@@ -109,6 +110,7 @@ type
     fontSizeSetImpl*: FontSizeSetImpl
     lineDistanceSetImpl*: LineDistanceSetImpl
     setFontImpl*: SetFontImpl
+    setUiFontImpl*: SetUiFontImpl
     getFontInfoImpl*: GetFontInfoImpl
     fontSizeImpl*: FontSizeImpl
     lineDistanceImpl*: LineDistanceImpl
@@ -191,6 +193,10 @@ proc `lineDistance=`*(self: Platform, lineDistance: float) =
 proc setFont*(self: Platform, fontRegular: string, fontBold: string, fontItalic: string, fontBoldItalic: string, fallbackFonts: seq[string]) =
   if self.setFontImpl != nil:
     self.setFontImpl(self, fontRegular, fontBold, fontItalic, fontBoldItalic, fallbackFonts)
+
+proc setUiFont*(self: Platform, fontRegular: string, fontBold: string, fontItalic: string, fontBoldItalic: string) =
+  if self.setUiFontImpl != nil:
+    self.setUiFontImpl(self, fontRegular, fontBold, fontItalic, fontBoldItalic)
 
 proc getFontInfo*(self: Platform, fontSize: float, flags: UINodeFlags): ptr FontInfo =
   if self.getFontInfoImpl != nil:

@@ -157,6 +157,26 @@ proc getUiFontFamilyBoldItalic*(s: ConfigStore, def = string.default): string =
 proc setUiFontFamilyBoldItalic*(s: ConfigStore, value: string) =
   s.set("ui.font-family-bold-italic", value)
 
+proc getUiUiFontFamily*(s: ConfigStore, def = string.default): string =
+  s.get("ui.ui-font-family", def)
+proc setUiUiFontFamily*(s: ConfigStore, value: string) =
+  s.set("ui.ui-font-family", value)
+
+proc getUiUiFontFamilyBold*(s: ConfigStore, def = string.default): string =
+  s.get("ui.ui-font-family-bold", def)
+proc setUiUiFontFamilyBold*(s: ConfigStore, value: string) =
+  s.set("ui.ui-font-family-bold", value)
+
+proc getUiUiFontFamilyItalic*(s: ConfigStore, def = string.default): string =
+  s.get("ui.ui-font-family-italic", def)
+proc setUiUiFontFamilyItalic*(s: ConfigStore, value: string) =
+  s.set("ui.ui-font-family-italic", value)
+
+proc getUiUiFontFamilyBoldItalic*(s: ConfigStore, def = string.default): string =
+  s.get("ui.ui-font-family-bold-italic", def)
+proc setUiUiFontFamilyBoldItalic*(s: ConfigStore, value: string) =
+  s.set("ui.ui-font-family-bold-italic", value)
+
 proc getUiWhichKeyDelay*(s: ConfigStore, def = int.default): int =
   s.get("ui.which-key-delay", def)
 proc setUiWhichKeyDelay*(s: ConfigStore, value: int) =

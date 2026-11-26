@@ -117,6 +117,9 @@ type TextDocumentEditorNuiStorage* = ref object of UiNodeStorageData
   widthRevision: int
   diffWidthDocument: TextDocument
   diffWidthRevision: int
+  widthFontId: UiFontId
+  widthFontSize: float32
+  widthFontScale: float32
   fitContentY*: bool
   displayLineCount*: int
   itemHeightHint*: float32
@@ -185,7 +188,7 @@ proc collectTextContextLineNui(b: var UiBuilder,
       else:
         iter.seek(start)
       discard iter.next()
-      let baseStyle = b.themeTextStyle(int(UiStyleIndexDefaultText))[]
+      let baseStyle = b.themeTextStyle(UiStyleIndexDefaultMono)[]
       while iter.displayChunk.isSome:
         let chunk = iter.displayChunk.get
         if chunk.displayPoint.row != start.row:
@@ -245,6 +248,7 @@ proc buildTextContextChunksNui(b: var UiBuilder,
   for chunk in chunks:
     b.node:
       discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText))
+        .fontId(b.themeTextStyle(UiStyleIndexDefaultMono)[].fontId)
         .textColor(chunk.color).textFlags(chunk.textFlags)
         .underlineColor(chunk.underlineColor).underlineThickness(2)
         .fontSize(chunk.fontSize).text(chunk.text)
@@ -265,7 +269,8 @@ proc buildTextContextGutterNui(b: var UiBuilder,
       discard b.width(numberWidth).height(storage.lineHeight)
       if number.len > 0:
         b.node:
-          discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).text(number)
+          let monoStyle = b.themeTextStyle(UiStyleIndexDefaultMono)[]
+          discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).fontId(monoStyle.fontId).fontSize(monoStyle.fontSize).text(number)
 
 proc buildTextContextOverlayNui(b: var UiBuilder, nodeIdx: int,
     userData: int) {.nimcall, raises: [].} =
@@ -853,7 +858,8 @@ proc buildInteractiveTextLineHorizontalNui(b: var UiBuilder, itemIndex: int,
   if signsInNumberColumn:
     showNumber = false
 
-  let baseFontSize = b.themeTextStyle(int(UiStyleIndexDefaultText))[].fontSize
+  let monoStyle = b.themeTextStyle(UiStyleIndexDefaultMono)[]
+  let baseFontSize = monoStyle.fontSize
   let isContinuation = realLine >= 0 and firstDisplayRow != itemIndex
   var indentPx = 0.0'f32
   if showNumber:
@@ -902,7 +908,7 @@ proc buildInteractiveTextLineHorizontalNui(b: var UiBuilder, itemIndex: int,
               signColor = signColor * sign.tint
               b.node:
                 discard b.width(sign.width.float32 * storage.charWidth).fitY()
-                  .textStyleIndex(int(UiStyleIndexDefaultText))
+                  .textStyleIndex(int(UiStyleIndexDefaultText)).fontId(monoStyle.fontId).fontSize(baseFontSize)
                   .textColor(rgba(signColor.r.float32, signColor.g.float32,
                     signColor.b.float32, signColor.a.float32))
                   .text(sign.text)
@@ -911,7 +917,7 @@ proc buildInteractiveTextLineHorizontalNui(b: var UiBuilder, itemIndex: int,
           b.layoutHorizontalReverse:
             discard b.width(numberGutterPx).fitY()
             b.node:
-              discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).text(toOpenArray(numberBuf, 0, numberLen - 1))
+              discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).fontId(monoStyle.fontId).fontSize(baseFontSize).text(toOpenArray(numberBuf, 0, numberLen - 1))
     if isContinuation:
       let wrapIndentPx = indentPx - signGutterPx - numberGutterPx
       b.node:
@@ -962,7 +968,7 @@ proc buildInteractiveTextLineHorizontalNui(b: var UiBuilder, itemIndex: int,
       var chunkNodeIdx = -1
       b.node:
         chunkNodeIdx = b.currentNodeIndex
-        discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText))
+        discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).fontId(monoStyle.fontId)
         if highlightInlineDiff:
           let (hlBg, hasHl) = self.nuiDiffChunkHighlight(storage, chunkPoint, chunkEndPoint, false)
           if hasHl:
@@ -995,7 +1001,7 @@ proc buildInteractiveTextLineHorizontalNui(b: var UiBuilder, itemIndex: int,
       var fallbackNodeIdx = -1
       b.node:
         fallbackNodeIdx = b.currentNodeIndex
-        discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).text(" ")
+        discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).fontId(monoStyle.fontId).fontSize(baseFontSize).text(" ")
       try:
         if itemIndex >= 0 and itemIndex < self.numDisplayLines:
           let emptyPoint = self.displayMap.toPoint(displayPoint(itemIndex, 0))
@@ -1274,7 +1280,8 @@ proc buildTextDiffLineNui(b: var UiBuilder, itemIndex: int,
           firstDiff = self.diffDisplayMap.toDisplayPoint(point(realDiff, 0)).row.int
         except:
           discard
-      let baseFontSize = b.themeTextStyle(int(UiStyleIndexDefaultText))[].fontSize
+      let monoStyle = b.themeTextStyle(UiStyleIndexDefaultMono)[]
+      let baseFontSize = monoStyle.fontSize
       let gutterPx = storage.gutterWidthPx
       # Line-number digits per side (frame-arena, zero-alloc like single path).
       var showNumDiff = false
@@ -1321,7 +1328,7 @@ proc buildTextDiffLineNui(b: var UiBuilder, itemIndex: int,
               b.layoutHorizontalReverse:
                 discard b.width(gutterPx).fitY()
                 b.node:
-                  discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).text(toOpenArray(numBufDiff, 0, numLenDiff - 1))
+                  discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).fontId(monoStyle.fontId).fontSize(baseFontSize).text(toOpenArray(numBufDiff, 0, numLenDiff - 1))
             elif isContDiff:
               b.node:
                 discard b.width(indentDiff).fitY()
@@ -1347,14 +1354,14 @@ proc buildTextDiffLineNui(b: var UiBuilder, itemIndex: int,
               let uiColor = rgba(chunkColor.r.float32, chunkColor.g.float32, chunkColor.b.float32, chunkColor.a.float32)
               let (hlBg, hasHl) = self.nuiDiffChunkHighlight(storage, chunkPoint, chunkEndPoint, true)
               b.node:
-                discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText))
+                discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).fontId(monoStyle.fontId)
                 if hasHl:
                   discard b.fillBackground().backgroundColor(rgba(hlBg.r.float32, hlBg.g.float32, hlBg.b.float32, hlBg.a.float32))
                 discard b.textColor(uiColor).textFlags(chunkTextFlags).underlineColor(underlineUiColor).underlineThickness(2)
                   .fontSize(baseFontSize * chunkScale.float32).text(chunk.toOpenArray)
             if not hasChunks:
               b.node:
-                discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).text(" ")
+                discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).fontId(monoStyle.fontId).fontSize(baseFontSize).text(" ")
           if storage.lineGap != 0.0'f32:
             b.node:
               discard b.fillX().height(storage.lineGap)
@@ -1468,14 +1475,23 @@ proc buildTextLinesListNui(b: var UiBuilder, rootIndex, lineCount: int,
   let editor = storage.editor
   let revision = if editor.document != nil: editor.document.revision else: 0
   let diffRevision = if editor.diffDocument != nil: editor.diffDocument.revision else: 0
+  let monoStyle = b.themeTextStyle(UiStyleIndexDefaultMono)[]
+  let fontChanged = storage.widthFontId != monoStyle.fontId or
+    storage.widthFontSize != monoStyle.fontSize or storage.widthFontScale != b.fontScale
   if storage.widthDocument != editor.document or storage.widthRevision != revision or
-      storage.diffWidthDocument != editor.diffDocument or storage.diffWidthRevision != diffRevision:
+      storage.diffWidthDocument != editor.diffDocument or storage.diffWidthRevision != diffRevision or fontChanged:
     storage.listStorage.clearMeasuredWidths()
     storage.diffListStorage.clearMeasuredWidths()
     storage.widthDocument = editor.document
     storage.widthRevision = revision
     storage.diffWidthDocument = editor.diffDocument
     storage.diffWidthRevision = diffRevision
+    storage.widthFontId = monoStyle.fontId
+    storage.widthFontSize = monoStyle.fontSize
+    storage.widthFontScale = b.fontScale
+  if fontChanged:
+    storage.listStorage.clearMeasuredHeights()
+    storage.diffListStorage.clearMeasuredHeights()
   if storage.renderDiff:
     b.node("text-current-pane"):
       discard b.anchorsX(0.5, 1).finishAnchors()
@@ -1815,7 +1831,7 @@ proc buildTextCursorNui(b: var UiBuilder, nodeIdx: int, userData: int) {.nimcall
               self.document.runeAt(s.last)
           if r != 0.Rune and r.int >= ' '.int:
             b.node:
-              discard b.position(cx, cy).fit().textStyleIndex(int(UiStyleIndexDefaultText)).textColor(bgUi).fontSize(nt.fontSize).text($r)
+              discard b.position(cx, cy).fit().textStyleIndex(int(UiStyleIndexDefaultText)).fontId(nt.fontId).textColor(bgUi).fontSize(nt.fontSize).text($r)
     except:
       discard
 

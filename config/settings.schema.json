@@ -360,25 +360,45 @@
                     "description": "Path to theme to be used.",
                     "default": "app://themes/tokyo-night-color-theme.json"
                 },
-                "^fontFamily$": {
+                "font-family": {
                     "type": "string",
-                    "description": "Full path to regular font file.",
+                    "description": "Full path to the monospace regular font file used by editors and terminals.",
                     "default": "app://fonts/DejaVuSansMono.ttf"
                 },
-                "^fontFamilyBold$": {
+                "font-family-bold": {
                     "type": "string",
-                    "description": "Full path to bold font file.",
+                    "description": "Full path to the monospace bold font file.",
                     "default": "app://fonts/DejaVuSansMono-Bold.ttf"
                 },
-                "^fontFamilyItalic$": {
+                "font-family-italic": {
                     "type": "string",
-                    "description": "Full path to italic font file.",
+                    "description": "Full path to the monospace italic font file.",
                     "default": "app://fonts/DejaVuSansMono-Oblique.ttf"
                 },
-                "^fontFamilyBoldItalic$": {
+                "font-family-bold-italic": {
                     "type": "string",
-                    "description": "Full path to bold italic font file.",
+                    "description": "Full path to the monospace bold italic font file.",
                     "default": "app://fonts/DejaVuSansMono-BoldOblique.ttf"
+                },
+                "ui-font-family": {
+                    "type": "string",
+                    "description": "Full path to the regular UI font file.",
+                    "default": "app://fonts/Ubuntu/Ubuntu-Regular.ttf"
+                },
+                "ui-font-family-bold": {
+                    "type": "string",
+                    "description": "Full path to the bold UI font file.",
+                    "default": "app://fonts/Ubuntu/Ubuntu-Bold.ttf"
+                },
+                "ui-font-family-italic": {
+                    "type": "string",
+                    "description": "Full path to the italic UI font file.",
+                    "default": "app://fonts/Ubuntu/Ubuntu-Italic.ttf"
+                },
+                "ui-font-family-bold-italic": {
+                    "type": "string",
+                    "description": "Full path to the bold italic UI font file.",
+                    "default": "app://fonts/Ubuntu/Ubuntu-BoldItalic.ttf"
                 }
             }
         },

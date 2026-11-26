@@ -96,6 +96,10 @@ when implModule:
       fontBold*: string
       fontItalic*: string
       fontBoldItalic*: string
+      uiFontRegular: string
+      uiFontBold: string
+      uiFontItalic: string
+      uiFontBoldItalic: string
       fallbackFonts: seq[string]
       clearAtlasTimer*: Timer
       timer*: Timer
@@ -623,6 +627,18 @@ when implModule:
       self.fontBoldItalic = fontBoldItalic
       self.platform.setFont(self.fontRegular, self.fontBold, self.fontItalic, self.fontBoldItalic, self.fallbackFonts)
 
+    let uiFontRegular = runtimeConfig.getUiUiFontFamily()
+    let uiFontBold = runtimeConfig.getUiUiFontFamilyBold()
+    let uiFontItalic = runtimeConfig.getUiUiFontFamilyItalic()
+    let uiFontBoldItalic = runtimeConfig.getUiUiFontFamilyBoldItalic()
+    if uiFontRegular != self.uiFontRegular or uiFontBold != self.uiFontBold or
+        uiFontItalic != self.uiFontItalic or uiFontBoldItalic != self.uiFontBoldItalic:
+      self.uiFontRegular = uiFontRegular
+      self.uiFontBold = uiFontBold
+      self.uiFontItalic = uiFontItalic
+      self.uiFontBoldItalic = uiFontBoldItalic
+      self.platform.setUiFont(uiFontRegular, uiFontBold, uiFontItalic, uiFontBoldItalic)
+
   proc runEarlyCommandsFromAppOptions(self: App) =
     log lvlInfo, &"Run early commands provided through command line"
     for command in self.appOptions.earlyCommands:
@@ -674,7 +690,8 @@ when implModule:
     discard self.config.runtime.onConfigChanged.subscribe proc(key: string) =
       if key == "" or key == "ui" or key == "ui.theme":
         self.reloadThemeFromConfig = true
-      if key == "" or key == "ui" or key.startsWith("ui.font-family"):
+      if key == "" or key == "ui" or key.startsWith("ui.font-family") or
+          key.startsWith("ui.ui-font-family"):
         self.applyFontSettings()
       if key == "" or key == "ui" or key == "ui.vsync":
         self.platform.setVsync(self.config.runtime.getUiVsync())

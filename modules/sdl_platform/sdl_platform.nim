@@ -99,11 +99,16 @@ when implModule:
       fontBold: string
       fontItalic: string
       fontBoldItalic: string
+      uiFontRegular: string
+      uiFontBold: string
+      uiFontItalic: string
+      uiFontBoldItalic: string
       fallbackFonts*: seq[string]
       fontRegularId: FontId
       fontBoldId: FontId
       fontItalicId: FontId
       fontBoldItalicId: FontId
+      uiFontRegularId: FontId
       fontInfoCache: Table[(UINodeFlags, float32), FontInfo]
       typefaces: Table[string, FontId]
       lastFontSize: float
@@ -201,14 +206,14 @@ when implModule:
   # ---------- font helpers (mirrors gui_platform) ----------
   proc getFontIdForFlags(self: SdlPlatform, flags: UINodeFlags): FontId {.gcsafe, raises: [].} =
     if TextItalic in flags and TextBold in flags:
-      if self.fontBoldItalicId != 0: return self.fontBoldItalicId
-      if self.fontBoldId != 0: return self.fontBoldId
-      if self.fontItalicId != 0: return self.fontItalicId
+      if self.fontBoldItalicId >= 0: return self.fontBoldItalicId
+      if self.fontBoldId >= 0: return self.fontBoldId
+      if self.fontItalicId >= 0: return self.fontItalicId
     elif TextItalic in flags:
-      if self.fontItalicId != 0: return self.fontItalicId
+      if self.fontItalicId >= 0: return self.fontItalicId
     elif TextBold in flags:
-      if self.fontBoldId != 0: return self.fontBoldId
-    if self.fontRegularId != 0: return self.fontRegularId
+      if self.fontBoldId >= 0: return self.fontBoldId
+    if self.fontRegularId >= 0: return self.fontRegularId
     return 0
 
   proc getTextBoundsSdl(self: SdlPlatform, text: string, fontSize: float = -1, flags: UINodeFlags = 0.UINodeFlags): nevMath.Vec2 {.gcsafe, raises: [].} =
@@ -251,6 +256,25 @@ when implModule:
 
   proc clearFontCaches(self: SdlPlatform) {.gcsafe, raises: [].} =
     self.fontInfoCache.clear()
+
+  proc syncFontStyles(self: SdlPlatform) {.gcsafe, raises: [].} =
+    if not self.nuiInitialized:
+      return
+    if self.uiFontRegularId >= 0:
+      for i in 0 ..< self.nui.themeTextStyles.len:
+        if i != UiStyleIndexDefaultMono.int - 1:
+          self.nui.themeTextStyles[i].fontId = self.uiFontRegularId
+    if self.fontRegularId >= 0:
+      self.nui.themeTextStyle(UiStyleIndexDefaultMono)[].fontId = self.fontRegularId
+    self.nui.themeTextStyle(UiStyleIndexDefaultMono)[].fontSize = self.fontSizeVal.float32
+
+  proc assignFont(self: SdlPlatform, path: string, fid: FontId) {.gcsafe, raises: [].} =
+    if path == self.fontRegular: self.fontRegularId = fid
+    if path == self.fontBold: self.fontBoldId = fid
+    if path == self.fontItalic: self.fontItalicId = fid
+    if path == self.fontBoldItalic: self.fontBoldItalicId = fid
+    if path == self.uiFontRegular: self.uiFontRegularId = fid
+    self.syncFontStyles()
 
   proc tryAddFontFromPath(self: SdlPlatform, path: string): FontId {.gcsafe, raises: [].} =
     if path.len == 0:
@@ -295,6 +319,7 @@ when implModule:
     if path.len == 0:
       return
     if path in self.typefaces:
+      self.assignFont(path, self.typefaces[path])
       return
     try:
       # Prefer VFS read for app:// paths, fallback to sync path
@@ -303,19 +328,9 @@ when implModule:
         let fid = self.fontRender.addFontFace(path, data)
         if fid >= 0:
           self.typefaces[path] = fid
-          if path == self.fontRegular: self.fontRegularId = fid
-          elif path == self.fontBold: self.fontBoldId = fid
-          elif path == self.fontItalic: self.fontItalicId = fid
-          elif path == self.fontBoldItalic: self.fontBoldItalicId = fid
+          self.assignFont(path, fid)
           self.clearFontCaches()
           self.updateCharWidth()
-          # keep DefaultMono in sync
-          try:
-            if self.nuiInitialized and path == self.fontRegular and fid != 0:
-              self.nui.themeTextStyle(UiStyleIndexDefaultMono)[].fontId = fid
-              self.nui.themeTextStyle(UiStyleIndexDefaultMono)[].fontSize = self.fontSizeVal.float32
-          except:
-            discard
           self.requestedRender = true
           self.redrawEverything = true
           log lvlInfo, &"Loaded VFS font '{path}' -> id {fid}"
@@ -324,21 +339,14 @@ when implModule:
       else:
         let fid = self.tryAddFontFromPath(path)
         if fid >= 0:
-          if path == self.fontRegular: self.fontRegularId = fid
-          elif path == self.fontBold: self.fontBoldId = fid
-          elif path == self.fontItalic: self.fontItalicId = fid
-          elif path == self.fontBoldItalic: self.fontBoldItalicId = fid
+          self.assignFont(path, fid)
           self.clearFontCaches()
           self.updateCharWidth()
-          try:
-            if self.nuiInitialized and path == self.fontRegular and fid != 0:
-              self.nui.themeTextStyle(UiStyleIndexDefaultMono)[].fontId = fid
-              self.nui.themeTextStyle(UiStyleIndexDefaultMono)[].fontSize = self.fontSizeVal.float32
-          except:
-            discard
           self.requestedRender = true
           self.redrawEverything = true
           log lvlInfo, &"Loaded font '{path}' -> id {fid}"
+        else:
+          log lvlError, &"Failed to load font '{path}'"
     except CatchableError as e:
       log lvlError, &"Failed to load font '{path}': {e.msg}"
     except:
@@ -685,6 +693,7 @@ when implModule:
     self.nui.freeCacheTextureFn = freeNuiCacheTexture
     self.nui.cacheTextureUserData = cast[pointer](self)
     self.nuiInitialized = true
+    self.syncFontStyles()
     self.themeEditor.listFonts = themeEditorListFonts
     self.themeEditor.resolveFont = themeEditorResolveFont
 
@@ -1376,7 +1385,12 @@ when implModule:
                 drawRawVertices(self.renderer, self.fontAtlasTexture, cast[ptr UiVertex](vertexData), vertexCount)
         of CmdClipPush:
           let tr = transformedRectAabb(transform, cmd.pos, cmd.size)
-          var clipRect = sdl3.Rect(x: floor(tr.pos.x).cint, y: floor(tr.pos.y).cint, w: max(0.0'f32, ceil(tr.size.x)).cint, h: max(0.0'f32, ceil(tr.size.y)).cint)
+          let left = floor(tr.pos.x)
+          let top = floor(tr.pos.y)
+          let right = if tr.size.x > 0: ceil(tr.pos.x + tr.size.x) else: left
+          let bottom = if tr.size.y > 0: ceil(tr.pos.y + tr.size.y) else: top
+          var clipRect = sdl3.Rect(x: left.cint, y: top.cint,
+            w: max(0.0'f32, right - left).cint, h: max(0.0'f32, bottom - top).cint)
           if clipStack.len > 0:
             clipRect = intersectRect(clipStack[^1], clipRect)
           clipStack.add clipRect
@@ -1475,6 +1489,15 @@ when implModule:
       self.fontBold = "app://fonts/DejaVuSansMono-Bold.ttf"
       self.fontItalic = "app://fonts/DejaVuSansMono-Oblique.ttf"
       self.fontBoldItalic = "app://fonts/DejaVuSansMono-BoldOblique.ttf"
+      self.uiFontRegular = "app://fonts/Ubuntu/Ubuntu-Regular.ttf"
+      self.uiFontBold = "app://fonts/Ubuntu/Ubuntu-Bold.ttf"
+      self.uiFontItalic = "app://fonts/Ubuntu/Ubuntu-Italic.ttf"
+      self.uiFontBoldItalic = "app://fonts/Ubuntu/Ubuntu-BoldItalic.ttf"
+      self.fontRegularId = -1
+      self.fontBoldId = -1
+      self.fontItalicId = -1
+      self.fontBoldItalicId = -1
+      self.uiFontRegularId = -1
       self.fallbackFonts = @[
         # "app://fonts/Noto_Sans_Symbols_2/NotoSansSymbols2-Regular.ttf",
         # "app://fonts/NotoEmoji/NotoEmoji.otf"
@@ -1525,13 +1548,11 @@ when implModule:
 
       # Load default/configured fonts (mirrors gui_platform.setFont logic)
       # Use sync path where possible, fallback to async VFS for app:// mounts
-      for p in [self.fontRegular, self.fontBold, self.fontItalic, self.fontBoldItalic]:
+      for p in [self.fontRegular, self.fontBold, self.fontItalic, self.fontBoldItalic,
+          self.uiFontRegular, self.uiFontBold, self.uiFontItalic, self.uiFontBoldItalic]:
         let fid = self.tryAddFontFromPath(p)
         if fid >= 0:
-          if p == self.fontRegular: self.fontRegularId = fid
-          elif p == self.fontBold: self.fontBoldId = fid
-          elif p == self.fontItalic: self.fontItalicId = fid
-          elif p == self.fontBoldItalic: self.fontBoldItalicId = fid
+          self.assignFont(p, fid)
           self.typefaces[p] = fid
         else:
           # Defer to async VFS load – will update metrics when complete
@@ -1836,10 +1857,10 @@ when implModule:
     self.clearFontCaches()
     # Try sync load where possible; asyncSpawn VFS loads for app:// paths
     # Reset ids – they will be reassigned on successful load
-    self.fontRegularId = 0
-    self.fontBoldId = 0
-    self.fontItalicId = 0
-    self.fontBoldItalicId = 0
+    self.fontRegularId = -1
+    self.fontBoldId = -1
+    self.fontItalicId = -1
+    self.fontBoldItalicId = -1
     # Don't clear typefaces entirely – retain already loaded system fonts
     for p in [fontRegular, fontBold, fontItalic, fontBoldItalic]:
       var fid = self.tryAddFontFromPath(p)
@@ -1848,10 +1869,7 @@ when implModule:
         asyncSpawn self.loadFontAsync(p)
       else:
         self.typefaces[p] = fid
-        if p == fontRegular: self.fontRegularId = fid
-        elif p == fontBold: self.fontBoldId = fid
-        elif p == fontItalic: self.fontItalicId = fid
-        elif p == fontBoldItalic: self.fontBoldItalicId = fid
+        self.assignFont(p, fid)
     for p in fallbackFonts:
       var fid = self.tryAddFontFromPath(p)
       if fid < 0:
@@ -1859,21 +1877,27 @@ when implModule:
       else:
         self.typefaces[p] = fid
     self.updateCharWidth()
-    # keep DefaultMono style in sync
-    try:
-      if self.nuiInitialized:
-        let monoId = self.fontRegularId
-        if monoId != 0:
-          self.nui.themeTextStyle(UiStyleIndexDefaultText)[].fontId = monoId
-          self.nui.themeTextStyle(UiStyleIndexDefaultText)[].fontSize = self.fontSizeVal.float32
-          self.nui.themeTextStyle(UiStyleIndexDefaultMono)[].fontId = monoId
-          self.nui.themeTextStyle(UiStyleIndexDefaultMono)[].fontSize = self.fontSizeVal.float32
-    except:
-      discard
+    self.syncFontStyles()
     self.requestRenderSdlPlatform(true)
     if not changed:
       # still ensure metrics refreshed even if same font but maybe size changed elsewhere
       discard
+
+  proc setUiFontSdlPlatform(self: SdlPlatform, fontRegular, fontBold, fontItalic, fontBoldItalic: string) =
+    log lvlInfo, &"Update SDL UI font: {fontRegular}, {fontBold}, {fontItalic}, {fontBoldItalic}"
+    self.uiFontRegular = fontRegular
+    self.uiFontBold = fontBold
+    self.uiFontItalic = fontItalic
+    self.uiFontBoldItalic = fontBoldItalic
+    self.uiFontRegularId = -1
+    for path in [fontRegular, fontBold, fontItalic, fontBoldItalic]:
+      let fid = self.tryAddFontFromPath(path)
+      if fid < 0:
+        asyncSpawn self.loadFontAsync(path)
+      else:
+        self.assignFont(path, fid)
+    self.syncFontStyles()
+    self.requestRenderSdlPlatform(true)
 
   proc getFontInfoSdlPlatform(self: SdlPlatform, fontSize: float, flags: UINodeFlags): ptr FontInfo {.gcsafe, raises: [].} =
     # Delegate to cached impl (mirrors gui_platform.getFontInfo)
@@ -1939,6 +1963,7 @@ when implModule:
     res.fontSizeSetImpl = proc(self: Platform, fontSize: float) = self.SdlPlatform.fontSizeSetSdlPlatform(fontSize)
     res.lineDistanceSetImpl = proc(self: Platform, lineDistance: float) = self.SdlPlatform.lineDistanceSetSdlPlatform(lineDistance)
     res.setFontImpl = proc(self: Platform, fontRegular: string, fontBold: string, fontItalic: string, fontBoldItalic: string, fallbackFonts: seq[string]) = self.SdlPlatform.setFontSdlPlatform(fontRegular, fontBold, fontItalic, fontBoldItalic, fallbackFonts)
+    res.setUiFontImpl = proc(self: Platform, fontRegular: string, fontBold: string, fontItalic: string, fontBoldItalic: string) = self.SdlPlatform.setUiFontSdlPlatform(fontRegular, fontBold, fontItalic, fontBoldItalic)
     res.getFontInfoImpl = proc(self: Platform, fontSize: float, flags: UINodeFlags): ptr FontInfo = self.SdlPlatform.getFontInfoSdlPlatform(fontSize, flags)
     res.fontSizeImpl = proc(self: Platform): float = self.SdlPlatform.fontSizeSdlPlatform()
     res.lineDistanceImpl = proc(self: Platform): float = self.SdlPlatform.lineDistanceSdlPlatform()
