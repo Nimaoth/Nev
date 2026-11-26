@@ -45,7 +45,7 @@ when implModule:
   static:
     echo "DO Build terminal implementation"
 
-  import std/[streams, sequtils, strformat, typedthreads, tables, json, colors, hashes, base64, algorithm, sets, macros, deques, genasts]
+  import std/[streams, sequtils, strformat, strutils, typedthreads, tables, json, colors, hashes, base64, algorithm, sets, macros, deques, genasts]
   import prof
   import chroma, pixie, pixie/fileformats/png
   import nimsumtree/[rope]
@@ -185,6 +185,48 @@ when implModule:
 
   proc vterm(state: TerminalThreadState): ptr VTerm = cast[ptr VTerm](state.vtermInternal)
   proc screen(state: TerminalThreadState): ptr VTermScreen = cast[ptr VTermScreen](state.screenInternal)
+
+  proc handleHyperlinkOsc*(state: ptr TerminalThreadState, frag: VTermStringFragment) =
+    if frag.initial:
+      state.hyperlinkFragment.setLen(0)
+      state.hyperlinkFragmentOverflow = false
+    if frag.len.int > 8192 - state.hyperlinkFragment.len:
+      state.hyperlinkFragmentOverflow = true
+    elif not state.hyperlinkFragmentOverflow:
+      for i in 0..<frag.len.int:
+        state.hyperlinkFragment.add frag.str[i]
+    if not frag.final:
+      return
+    var id: uint32
+    let separator = state.hyperlinkFragment.find(';')
+    if not state.hyperlinkFragmentOverflow and separator >= 0 and separator < state.hyperlinkFragment.high:
+      if state.hyperlinkNextId == high(uint32):
+        log lvlError, "Terminal hyperlink identifier space exhausted"
+      else:
+        inc state.hyperlinkNextId
+        id = state.hyperlinkNextId
+        state.hyperlinks[id] = state.hyperlinkFragment[separator + 1..^1]
+        inc state.hyperlinkSinceCleanup
+    state[].screen.setHyperlink(id)
+    state.hyperlinkFragment.setLen(0)
+    if state.hyperlinkSinceCleanup >= 1024:
+      var used = initHashSet[uint32]()
+      if id != 0:
+        used.incl id
+      state[].screen.visitHyperlinks(proc(id: uint32, user: pointer) {.cdecl, gcsafe, raises: [].} =
+        cast[ptr HashSet[uint32]](user)[].incl id
+      , used.addr)
+      for line in state.scrollbackBuffer.items:
+        for cell in line:
+          if cell.hyperlink != 0:
+            used.incl cell.hyperlink
+      var unused: seq[uint32]
+      for key in state.hyperlinks.keys:
+        if key notin used:
+          unused.add key
+      for key in unused:
+        state.hyperlinks.del key
+      state.hyperlinkSinceCleanup = 0
 
   proc createRope*(state: var TerminalThreadState, scrollback: bool = true): Rope =
     var cell: VTermScreenCell
@@ -367,6 +409,8 @@ when implModule:
     terminal.historyLength = event.historyLength
     terminal.alternateScreen = event.alternateScreen
     terminal.mouseTracking = event.mouseTracking
+    swap terminal.hyperlinkCells, event.hyperlinkCells
+    swap terminal.hyperlinks, event.hyperlinks
     terminal.sixels.setLen(0)
     for pos, s in event.sixels.mpairs:
       let h = s.contentHash
@@ -1631,6 +1675,25 @@ when implModule:
       return cmp(a.imageId, b.imageId)
 
   proc publishTerminalRows(state: var TerminalThreadState) =
+    let window = state.terminalRowWindow()
+    var hyperlinkCells: seq[uint32]
+    var hyperlinks: Table[uint32, string]
+    if state.hyperlinks.len > 0:
+      hyperlinkCells = newSeq[uint32](state.width * (window.last - window.first))
+      for row in window.first..<window.last:
+        let actualRow = row - state.scrollbackBufferLen
+        for col in 0..<state.width:
+          var cell: VTermScreenCell
+          if actualRow >= 0:
+            if state.screen.getCell(VTermPos(row: actualRow.cint, col: col.cint), cell.addr) == 0:
+              continue
+          elif col < state.scrollbackBuffer[state.scrollbackBuffer.len + actualRow].len:
+            cell = state.scrollbackBuffer[state.scrollbackBuffer.len + actualRow][col]
+          else:
+            continue
+          if cell.hyperlink != 0 and cell.hyperlink in state.hyperlinks:
+            hyperlinkCells[(row - window.first) * state.width + col] = cell.hyperlink
+            hyperlinks[cell.hyperlink] = state.hyperlinks[cell.hyperlink]
     state.outputChannel[].send OutputEvent(
       kind: OutputEventKind.TerminalBuffer,
       buffer: state.createTerminalBuffer(),
@@ -1638,6 +1701,8 @@ when implModule:
       historyStart: state.historyStart,
       alternateScreen: state.alternateScreen,
       mouseTracking: not state.processTerminated and state.vterm.getMouseFlags().int != 0,
+      hyperlinkCells: hyperlinkCells,
+      hyperlinks: hyperlinks,
       sixels: state.sixels,
       placements: state.kitty.createPlacements(),
       historyLength: state.scrollbackBufferLen,
@@ -1814,6 +1879,8 @@ when implModule:
         return 1
       ),
       osc: (proc(command: cint; frag: VTermStringFragment; user: pointer): cint {.cdecl.} =
+        if command == 8:
+          handleHyperlinkOsc(cast[ptr TerminalThreadState](user), frag)
         return 1
       ),
       dcs: (proc(command: cstring; commandlen: csize_t; frag: VTermStringFragment; user: pointer): cint {.cdecl.} =
@@ -1840,6 +1907,7 @@ when implModule:
       ),
       reset: (proc (hard: cint; user: pointer): cint {.cdecl.} =
         let state = cast[ptr TerminalThreadState](user)
+        state[].screen.setHyperlink(0)
         # echo &"===================== reset: {hard}"
         if state.alternateScreen:
           state.kittyKeyboardAlternate.setLen(0)
@@ -2676,6 +2744,38 @@ when implModule:
     view.terminal.sendEvent(InputEvent(kind: InputEventKind.MouseMove, row: row, col: col))
     view.terminal.lastEventTime = startTimer()
 
+  proc openTerminalHyperlink*(view: TerminalView, path: string) =
+    let layout = view.terminals.layout
+    if path.len == 0 or not layout.isViewVisible(view):
+      return
+    var slot: string
+    if view.hyperlinkTarget != nil and layout.isViewVisible(view.hyperlinkTarget) and
+        layout.getParent(view.hyperlinkTarget) == layout.getParent(view):
+      slot = layout.getSlot(view.hyperlinkTarget)
+    else:
+      let adjacent = layout.adjacentView(view)
+      if adjacent != nil:
+        slot = layout.getSlot(adjacent)
+      else:
+        layout.splitVerticalAction(view)()
+        let terminalSlot = layout.getSlot(view)
+        let separator = terminalSlot.rfind('.')
+        if separator < 0:
+          log lvlError, "Failed to create a side view for terminal hyperlink: ", path
+          return
+        slot = terminalSlot[0..separator] & "1"
+    if layout.openFile(path, slot = slot).getSome(editor):
+      let existingView = layout.getViewForEditor(editor).get(nil)
+      if existingView != nil and layout.getSlot(existingView) != slot:
+        if layout.createAndAddView(editor.currentDocument, slot = slot).getSome(sideEditor):
+          view.hyperlinkTarget = layout.getViewForEditor(sideEditor).get(nil)
+        else:
+          log lvlError, "Failed to create a side view for terminal hyperlink: ", path
+      else:
+        view.hyperlinkTarget = existingView
+    else:
+      log lvlError, "Failed to open terminal hyperlink: ", path
+
   proc updateModeEventHandlers(self: TerminalServiceImpl, view: TerminalView) =
     if view.mode.len == 0:
       view.modeEventHandler = nil
@@ -2747,6 +2847,7 @@ when implModule:
       view.onScroll = handleScroll
       view.onDrag = handleDrag
       view.onMove = handleMove
+      view.onOpenHyperlink = openTerminalHyperlink
 
       if options.mode.getSome(mode):
         view.mode = mode
@@ -2817,6 +2918,7 @@ when implModule:
       view.onScroll = handleScroll
       view.onDrag = handleDrag
       view.onMove = handleMove
+      view.onOpenHyperlink = openTerminalHyperlink
 
       if options.mode.getSome(mode):
         view.mode = mode

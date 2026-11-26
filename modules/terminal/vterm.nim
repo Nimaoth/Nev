@@ -85,7 +85,7 @@ type
     attrs*: VTermScreenCellAttrs
     fg*: VTermColor
     bg*: VTermColor
-    # uri*: cint
+    hyperlink*: uint32
 
   VTermPos* {.bycopy, importc.} = object
     row*: cint
@@ -331,6 +331,8 @@ proc getChars*(screen: ptr VTermScreen; chars: ptr uint32; len: csize_t; rect: V
 proc getText*(screen: ptr VTermScreen; str: cstring; len: csize_t; rect: VTermRect): csize_t {.importc: "vterm_screen_get_text".}
 proc getAttrsExtent*(screen: ptr VTermScreen; extent: ptr VTermRect; pos: VTermPos; attrs: VTermAttrMask): cint {.importc: "vterm_screen_get_attrs_extent".}
 proc getCell*(screen: ptr VTermScreen; pos: VTermPos; cell: ptr VTermScreenCell): cint {.importc: "vterm_screen_get_cell".}
+proc setHyperlink*(screen: ptr VTermScreen; hyperlink: uint32) {.importc: "vterm_screen_set_hyperlink".}
+proc visitHyperlinks*(screen: ptr VTermScreen, visit: proc(id: uint32, user: pointer) {.cdecl, gcsafe, raises: [].}, user: pointer) {.importc: "vterm_screen_visit_hyperlinks".}
 proc isEol*(screen: ptr VTermScreen; pos: VTermPos): cint {.importc: "vterm_screen_is_eol".}
 proc convertColorToRgb*(screen: ptr VTermScreen; col: ptr VTermColor) {.importc: "vterm_screen_convert_color_to_rgb".}
 proc setDefaultColors*(screen: ptr VTermScreen; default_fg: ptr VTermColor; default_bg: ptr VTermColor) {.importc: "vterm_screen_set_default_colors".}

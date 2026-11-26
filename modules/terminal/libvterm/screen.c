@@ -40,6 +40,7 @@ typedef struct
 {
   uint32_t chars[VTERM_MAX_CHARS_PER_CELL];
   ScreenPen pen;
+  uint32_t hyperlink;
 } ScreenCell;
 
 struct VTermScreen
@@ -72,12 +73,14 @@ struct VTermScreen
   VTermScreenCell *sb_buffer;
 
   ScreenPen pen;
+  uint32_t hyperlink;
 };
 
 static inline void clearcell(const VTermScreen *screen, ScreenCell *cell)
 {
   cell->chars[0] = 0;
   cell->pen = screen->pen;
+  cell->hyperlink = 0;
 }
 
 static inline ScreenCell *getcell(const VTermScreen *screen, int row, int col)
@@ -179,6 +182,7 @@ static int putglyph(VTermGlyphInfo *info, VTermPos pos, void *user)
   if(!cell)
     return 0;
 
+  cell->hyperlink = screen->hyperlink;
   int i;
   for(i = 0; i < VTERM_MAX_CHARS_PER_CELL && info->chars[i]; i++) {
     cell->chars[i] = info->chars[i];
@@ -187,8 +191,10 @@ static int putglyph(VTermGlyphInfo *info, VTermPos pos, void *user)
   if(i < VTERM_MAX_CHARS_PER_CELL)
     cell->chars[i] = 0;
 
-  for(int col = 1; col < info->width; col++)
+  for(int col = 1; col < info->width; col++) {
     getcell(screen, pos.row, pos.col + col)->chars[0] = (uint32_t)-1;
+    getcell(screen, pos.row, pos.col + col)->hyperlink = screen->hyperlink;
+  }
 
   VTermRect rect = {
     .start_row = pos.row,
@@ -282,6 +288,7 @@ static int erase_internal(VTermRect rect, int selective, void *user)
         continue;
 
       cell->chars[0] = 0;
+      cell->hyperlink = 0;
       cell->pen = (ScreenPen){
         /* Only copy .fg and .bg; leave things like rv in reset state */
         .fg = screen->pen.fg,
@@ -713,9 +720,12 @@ static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new
 
         dst->pen.fg = src->fg;
         dst->pen.bg = src->bg;
+        dst->hyperlink = src->hyperlink;
 
-        if(src->width == 2 && pos.col < (new_cols-1))
+        if(src->width == 2 && pos.col < (new_cols-1)) {
           (dst + 1)->chars[0] = (uint32_t) -1;
+          (dst + 1)->hyperlink = src->hyperlink;
+        }
       }
       for( ; pos.col < new_cols; pos.col++)
         clearcell(screen, &new_buffer[pos.row * new_cols + pos.col]);
@@ -1006,6 +1016,7 @@ int vterm_screen_get_cell(const VTermScreen *screen, VTermPos pos, VTermScreenCe
 
   cell->fg = intcell->pen.fg;
   cell->bg = intcell->pen.bg;
+  cell->hyperlink = intcell->hyperlink;
 
   if(pos.col < (screen->cols - 1) &&
      getcell(screen, pos.row, pos.col + 1)->chars[0] == (uint32_t)-1)
@@ -1037,6 +1048,22 @@ VTermScreen *vterm_obtain_screen(VTerm *vt)
   vt->screen = screen;
 
   return screen;
+}
+
+void vterm_screen_set_hyperlink(VTermScreen *screen, uint32_t hyperlink)
+{
+  screen->hyperlink = hyperlink;
+}
+
+void vterm_screen_visit_hyperlinks(const VTermScreen *screen, void (*visit)(uint32_t, void *), void *user)
+{
+  for(int buffer = 0; buffer < 2; buffer++) {
+    if(!screen->buffers[buffer])
+      continue;
+    for(int i = 0; i < screen->rows * screen->cols; i++)
+      if(screen->buffers[buffer][i].hyperlink)
+        visit(screen->buffers[buffer][i].hyperlink, user);
+  }
 }
 
 void vterm_screen_enable_reflow(VTermScreen *screen, bool reflow)

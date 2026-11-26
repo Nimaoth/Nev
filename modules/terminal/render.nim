@@ -1,4 +1,4 @@
-import std/[options, tables, math]
+import std/[options, tables, math, uri, strutils, nativesockets]
 import vmath, bumpy, chroma
 import pixie
 import misc/[util, custom_logger, custom_unicode, tui]
@@ -8,6 +8,7 @@ import app/theme_styles
 import types_impl, core_settings
 import layout/layout
 import document_editor
+import vfs
 
 from std/colors as colors import nil
 
@@ -46,6 +47,52 @@ type TerminalInputNuiStorage = ref object of UiNodeStorageData
   requestedFollowTail: bool
   fontId: UiFontId
   fontSize: float32
+  hoveredLink: uint32
+  pressedLink: uint32
+  linkDragged: bool
+
+proc terminalFileLink(uriText: string): string {.gcsafe, raises: [].} =
+  try:
+    let parsed = parseUri(uriText)
+    if parsed.scheme.toLowerAscii != "file" or parsed.query.len > 0 or parsed.anchor.len > 0 or
+        parsed.username.len > 0 or parsed.password.len > 0 or parsed.port.len > 0:
+      return ""
+    if parsed.hostname.len > 0 and parsed.hostname.toLowerAscii != "localhost":
+      try:
+        if parsed.hostname.toLowerAscii != getHostname().toLowerAscii:
+          return ""
+      except OSError as e:
+        log lvlWarn, "Cannot verify terminal hyperlink host: ", e.msg
+        return ""
+    let path = parsed.path.decodeUrl(decodePlus = false)
+    if path.len == 0 or '\0' in path:
+      return ""
+    when defined(windows):
+      if path.len < 4 or path[0] != '/' or path[2] != ':':
+        return ""
+    else:
+      if path[0] != '/':
+        return ""
+    return path.normalizeNativePath
+  except ValueError:
+    return ""
+
+proc terminalLinkAt(storage: TerminalInputNuiStorage, col: int, y: float32): uint32 =
+  if storage.list == nil or storage.view == nil or storage.view.terminal == nil:
+    return 0
+  let terminal = storage.view.terminal
+  if terminal.mouseTracking or terminal.ssh.isSome or col < 0 or col >= terminal.terminalBuffer.width:
+    return 0
+  let absoluteRow = ((y + storage.list.scrollOffsetY) / storage.cellHeight).floor.int
+  let cachedRow = absoluteRow - terminal.bufferFirstRow
+  if cachedRow < 0 or cachedRow >= terminal.terminalBuffer.height:
+    return 0
+  let index = cachedRow * terminal.terminalBuffer.width + col
+  if index >= terminal.hyperlinkCells.len:
+    return 0
+  let id = terminal.hyperlinkCells[index]
+  if id != 0 and terminalFileLink(terminal.hyperlinks.getOrDefault(id)).len > 0:
+    return id
 
 proc terminalInputModifiers(mods: UiModifiers): input_api.Modifiers {.gcsafe, raises: [].} =
   if ModShift in mods: result.incl input_api.Shift
@@ -89,7 +136,26 @@ proc handleTerminalInputNui(b: var UiBuilder, nodeIdx: int, userData: int) {.nim
   let col = (pos.x / storage.cellWidth).floor.int
   let row = (pos.y / storage.cellHeight).floor.int
   let moved = input.mouseDelta.x != 0 or input.mouseDelta.y != 0
+  let link = if hovered: storage.terminalLinkAt(col, pos.y) else: 0'u32
+  if storage.hoveredLink != link:
+    storage.hoveredLink = link
+    view.markDirtyBase()
   for button in UiMouseButton:
+    if button == MouseLeft and hovered and button in input.mousePressed and link != 0 and view.onOpenHyperlink != nil:
+      storage.pressedLink = link
+      storage.linkDragged = false
+    if button == MouseLeft and storage.pressedLink != 0:
+      if link != storage.pressedLink:
+        storage.linkDragged = true
+      if button in input.mouseReleased:
+        if not storage.linkDragged and link == storage.pressedLink:
+          let path = terminalFileLink(view.terminal.hyperlinks.getOrDefault(link))
+          let openLink = view.onOpenHyperlink
+          b.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} =
+            if openLink != nil:
+              openLink(view, path))
+        storage.pressedLink = 0
+      continue
     if hovered and button in input.mousePressed and view.onClick != nil:
       storage.pressedButtons.incl button
       view.onClick(view, terminalMouseButton(button), true, modifiers, col, row)
@@ -145,6 +211,7 @@ proc buildTerminalRowNui(nui: var UiBuilder, itemIndex, userData: int) {.nimcall
     var fgCol = color(0,0,0,0)
     var runLen = 0
     var textFlags = 0
+    var lastLinked = false
 
     template `!=`(a, b: colors.Color): bool =
       not colors.`==`(a, b)
@@ -185,6 +252,9 @@ proc buildTerminalRowNui(nui: var UiBuilder, itemIndex, userData: int) {.nimcall
 
     for col in 0..<width:
       let cell {.cursor.} = self.terminal.terminalBuffer[col, row]
+      let linkIndex = row * width + col
+      let linked = storage.hoveredLink != 0 and linkIndex < self.terminal.hyperlinkCells.len and
+        self.terminal.hyperlinkCells[linkIndex] == storage.hoveredLink
       defer: lastCell = cell
       if drawCursor and itemIndex == self.terminal.historyLength + self.terminal.cursor.row and col == self.terminal.cursor.col:
         flushNui()
@@ -208,6 +278,8 @@ proc buildTerminalRowNui(nui: var UiBuilder, itemIndex, userData: int) {.nimcall
         if not cell.isEmpty and styleHidden notin cell.style:
           var txt = newString(cell.chsLen)
           for i in 0..<cell.chsLen: txt[i] = cell.chs[i]
+          if linked and nui.backendType == UiBackendType.Terminal:
+            txt.add "\xCC\xB2"
           if txt.len > 0:
             let idx = block:
               let i = nui.frame.texts.len
@@ -228,14 +300,20 @@ proc buildTerminalRowNui(nui: var UiBuilder, itemIndex, userData: int) {.nimcall
       elif cell.isEmpty != lastCell.isEmpty:
         flushNui()
         boundsAccX = col.float32 * charW.float32
+      elif nui.backendType == UiBackendType.Terminal and linked != lastLinked:
+        flushNui()
+        boundsAccX = col.float32 * charW.float32
       elif cell.fg != lastCell.fg or cell.fgColor != lastCell.fgColor or cell.bg != lastCell.bg or cell.bgColor != lastCell.bgColor or cell.style != lastCell.style:
         flushNui()
         boundsAccX = col.float32 * charW.float32
 
       if not cell.isEmpty:
         cell.writeCharsTo(self.renderBuffer)
+        if linked and nui.backendType == UiBackendType.Terminal:
+          self.renderBuffer.add "\xCC\xB2"
       else:
         self.renderBuffer.add "\0"
+      lastLinked = linked
       boundsAccW = (col + 1).float32 * charW.float32 - boundsAccX
       inc runLen
       if runLen == 1:
@@ -284,6 +362,20 @@ proc buildTerminalRowNui(nui: var UiBuilder, itemIndex, userData: int) {.nimcall
         if styleBlink in cell.style: textFlags = textFlags or 4
         if styleDim in cell.style: fgCol = fgCol.darken(0.2)
     flushNui()
+    if storage.hoveredLink != 0 and nui.backendType != UiBackendType.Terminal:
+      var start = -1
+      for col in 0..width:
+        let index = row * width + col
+        let linked = col < width and index < self.terminal.hyperlinkCells.len and
+          self.terminal.hyperlinkCells[index] == storage.hoveredLink
+        if linked and start < 0:
+          start = col
+        elif not linked and start >= 0:
+          cmds.add UiRenderCommand(kind: CmdRectFill,
+            pos: nuiMath.vec2(start.float32 * charW, charH * 0.9'f32),
+            size: nuiMath.vec2((col - start).float32 * charW, max(1.0'f32, charH * 0.06'f32)),
+            color: toUiColor(textColor))
+          start = -1
     discard nui.customRenderCommands(cmds)
 
 proc requestTerminalViewportNui(b: var UiBuilder, nodeIdx, userData: int) {.nimcall, gcsafe, raises: [].} =
@@ -332,6 +424,8 @@ proc renderLiveTerminalNui(self: TerminalView, nui: var UiBuilder,
       TerminalInputNuiStorage()
     if storage.view != self:
       storage.pressedButtons = {}
+      storage.hoveredLink = 0
+      storage.pressedLink = 0
       storage.initialized = false
       storage.followTail = true
     storage.view = self

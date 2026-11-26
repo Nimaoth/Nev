@@ -72,6 +72,16 @@ proc captureClicks(view: TerminalView): ref seq[(int, int)] =
       events[].add (col, row)
 
 suite "Terminal active view styles":
+  test "terminal cells use the monospace family":
+    let view = newTerminalListView()
+    view.terminal.cacheRows(0, 1, "X")
+    var builder = newBuilder(measureTerminalListText)
+    builder.themeTextStyle(UiStyleIndexDefaultText)[].fontId = UiFontId(1)
+    builder.themeTextStyle(UiStyleIndexDefaultMono)[].fontId = UiFontId(2)
+    let storage = view.terminalListFrame(builder)
+    require storage != nil
+    check storage.fontId == UiFontId(2)
+
   test "active surfaces and headers select theme slots without tinting":
     let view = newTerminalListView()
     var builder = newBuilder(measureTerminalListText)

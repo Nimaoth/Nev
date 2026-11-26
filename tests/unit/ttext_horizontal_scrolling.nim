@@ -22,6 +22,11 @@ proc measureScrollTestText(text: openArray[char], fontId: UiFontId,
     fontSize, maxWidth: float32, textFlags: UiTextFlags): UiTextArrangement {.raises: [].} =
   result.size = nuiMath.vec2(text.runeLen.int.float32 * 10.0'f32, 20.0'f32)
 
+proc measureFontSwitchText(text: openArray[char], fontId: UiFontId,
+    fontSize, maxWidth: float32, textFlags: UiTextFlags): UiTextArrangement {.raises: [].} =
+  let charWidth = if fontId == UiFontId(1): 10.0'f32 else: 5.0'f32
+  result.size = nuiMath.vec2(text.runeLen.int.float32 * charWidth, 20)
+
 type HorizontalTextFixture = object
   builder: UiBuilder
   editor: TextDocumentEditor
@@ -144,6 +149,33 @@ proc checkDiffLists(fixture: var HorizontalTextFixture) =
     check currentRow.size.y == oldRow.size.y
 
 suite "Text horizontal scrolling":
+  test "editor and diff content use the monospace family":
+    var fixture = newHorizontalTextFixture("current")
+    fixture.enableDiff("previous")
+    fixture.builder.themeTextStyle(UiStyleIndexDefaultText)[].fontId = UiFontId(1)
+    fixture.builder.themeTextStyle(UiStyleIndexDefaultMono)[].fontId = UiFontId(2)
+    fixture.builder.themeTextStyle(UiStyleIndexDefaultMono)[].fontSize = 19
+    fixture.renderFrame()
+    var current, previous: bool
+    for text in fixture.builder.frame.texts:
+      if text.text == "current".uiString or text.text == "previous".uiString:
+        check text.fontId == UiFontId(2)
+        check text.fontSize == 19
+        if text.text == "current".uiString: current = true
+        else: previous = true
+    check current
+    check previous
+
+  test "changing the monospace font invalidates cached line widths":
+    var fixture = newHorizontalTextFixture("x".repeat(100))
+    fixture.builder.measureText = measureFontSwitchText
+    fixture.builder.themeTextStyle(UiStyleIndexDefaultMono)[].fontId = UiFontId(1)
+    fixture.renderFrame()
+    check fixture.storage.listStorage.maxItemWidth == 1000
+    fixture.builder.themeTextStyle(UiStyleIndexDefaultMono)[].fontId = UiFontId(2)
+    fixture.renderFrame()
+    check fixture.storage.listStorage.maxItemWidth == 500
+
   test "diff lists synchronize both axes from wheel input in either pane":
     var fixture = newHorizontalTextFixture(("x".repeat(100) & "\n").repeat(100))
     fixture.enableDiff("old\n".repeat(100))

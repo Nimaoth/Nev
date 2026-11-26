@@ -536,6 +536,7 @@ typedef struct {
   char     width;
   VTermScreenCellAttrs attrs;
   VTermColor fg, bg;
+  uint32_t hyperlink;
 } VTermScreenCell;
 
 typedef struct {
@@ -552,6 +553,8 @@ typedef struct {
 } VTermScreenCallbacks;
 
 VTermScreen *vterm_obtain_screen(VTerm *vt);
+void vterm_screen_set_hyperlink(VTermScreen *screen, uint32_t hyperlink);
+void vterm_screen_visit_hyperlinks(const VTermScreen *screen, void (*visit)(uint32_t, void *), void *user);
 
 void  vterm_screen_set_callbacks(VTermScreen *screen, const VTermScreenCallbacks *callbacks, void *user);
 void *vterm_screen_get_cbdata(VTermScreen *screen);

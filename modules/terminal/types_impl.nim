@@ -146,6 +146,8 @@ type
       historyStart*: int64
       alternateScreen*: bool
       mouseTracking*: bool
+      hyperlinkCells*: seq[uint32]
+      hyperlinks*: Table[uint32, string]
     of OutputEventKind.Size:
       width*: int
       height*: int
@@ -262,6 +264,11 @@ type
     handles*: OsHandles
     sizeRequested*: bool # Whether the size was requested use CSI 14/15/16/18 t
     processStdoutBuffer*: string
+    hyperlinkFragment*: string
+    hyperlinkFragmentOverflow*: bool
+    hyperlinkNextId*: uint32
+    hyperlinkSinceCleanup*: int
+    hyperlinks*: Table[uint32, string]
     when defined(windows):
       outputOverlapped*: OVERLAPPED
       waitingForOvelapped*: bool
@@ -279,6 +286,8 @@ type
     historyLength*: int
     alternateScreen*: bool
     mouseTracking*: bool
+    hyperlinkCells*: seq[uint32]
+    hyperlinks*: Table[uint32, string]
     pendingScrollRows*: int
     sixels*: seq[tuple[contentHash: Hash, row, col: int, px, py: int, width, height: int]]
     images*: seq[PlacedImage]
@@ -327,6 +336,8 @@ type
     onScroll*: proc(view: TerminalView, deltaY: int, modifiers: Modifiers) {.gcsafe, raises: [].}
     onDrag*: proc(view: TerminalView, button: input_api.MouseButton, col: int, row: int, modifiers: Modifiers) {.gcsafe, raises: [].}
     onMove*: proc(view: TerminalView, col: int, row: int) {.gcsafe, raises: [].}
+    onOpenHyperlink*: proc(view: TerminalView, uri: string) {.gcsafe, raises: [].}
+    hyperlinkTarget*: View
     isInPreview*: bool = false
     renderBuffer*: string
     backgroundRenderCommands*: ref RenderCommands
