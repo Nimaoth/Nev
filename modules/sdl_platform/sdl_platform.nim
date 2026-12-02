@@ -11,6 +11,7 @@ when implModule:
   import std/[options, strformat, strutils, unicode, tables, hashes, os, math]
   import vmath as nevMath except Vec2, vec2, IVec2, ivec2, Vec3, Vec4, Mat4
   import chroma
+  from pixie import decodeImage, Image
   import nuigi/core/vecmath as nuiMath
   import misc/[custom_logger, util, event, timer, custom_async, custom_unicode]
   from misc/render_command import FontInfo, UINodeFlag, UINodeFlags, contains, `==`
@@ -24,6 +25,7 @@ when implModule:
   import nuigi/core/[array_view, arena]
   import nuigi/text/fonts
   import nuigi/rendering/mesh
+  import nuigi/rendering/render2d
   import nuigi/widgets, nuigi/widgets/[windows, plot]
   import nuigi/debug/[debug_panel, profiler, profiler_ui, frame_dump]
   import nuigi/styling/theme_editor
@@ -80,7 +82,13 @@ when implModule:
 
     SdlPlatform* = ref object of Platform
       window: Window
-      renderer: Renderer
+      gpu: GPUDevice
+      windowClaimed: bool
+      render2D: Render2D
+      cacheMsaa: Table[uint64, GPUTexture]
+      cacheSampleCount: GPUSampleCount
+      cacheLcdEnabled: bool
+        ## LCD state the widget caches were painted with; a change clears them.
       lastTitleBarColor: uint32
       hasLastTitleBarColor: bool
       running*: bool
@@ -116,10 +124,8 @@ when implModule:
       # Nuigi state – all demo globals moved onto the platform (nui now stored in Platform base)
       nuiInitialized: bool
       fontRender: FontRender
-      fontAtlasTexture: Texture
-      uiRenderTexture: Texture
-      uiRenderTextureWidth: cint
-      uiRenderTextureHeight: cint
+      # Render2D owns the font atlas texture and the main UI frame target
+      # (render2D.target); the UI is presented to the swapchain from there.
       debugPanel: DebugPanel
       debugPanel2: DebugPanel
       themeEditor: ThemeEditor
@@ -168,13 +174,6 @@ when implModule:
   proc setActivePlatform(self: SdlPlatform) {.inline, gcsafe.} =
     gcsafeb:
       gActiveNuiPlatform = self
-
-  func intersectRect(a, b: sdl3.Rect): sdl3.Rect =
-    let x1 = max(a.x, b.x)
-    let y1 = max(a.y, b.y)
-    let x2 = min(a.x + a.w, b.x + b.w)
-    let y2 = min(a.y + a.h, b.y + b.h)
-    sdl3.Rect(x: x1, y: y1, w: max(0, x2 - x1), h: max(0, y2 - y1))
 
   func toUiColor(c: chroma.Color): UiColor =
     rgba(c.r.float32, c.g.float32, c.b.float32, c.a.float32)
@@ -395,12 +394,17 @@ when implModule:
     return fr.arrangeText(text, fontSize, fontId, maxWidth)
 
   proc uiSdlBuildTextMesh(arrangement: UiTextArrangement, pos, screenOffset: nuiMath.Vec2,
-      color: UiColor, transform: UiAffine2): tuple[data: nil ptr UncheckedArray[UiVertex], count: int] {.gcsafe, raises: [].} =
+      color: UiColor, transform: UiAffine2, mode: UiTextRenderMode):
+      tuple[data: nil ptr UncheckedArray[UiVertex], count: int, mode: UiTextRenderMode] {.gcsafe, raises: [].} =
+    # The requested mode is passed through and the effective mode returned,
+    # per the UiBuildTextMeshFn contract. buildTextMesh falls back to Gray for
+    # transformed placement, color glyphs, or when LcdSubpixel is disabled;
+    # the GPU renderer composites LCD meshes with its LCD blend pipelines.
     {.cast(gcsafe).}:
       if activePlatform() != nil:
-        let mesh = activePlatform().fontRender.buildTextMesh(arrangement, pos, screenOffset, color, transform)
-        return (cast[nil ptr UncheckedArray[UiVertex]](mesh.data), mesh.count)
-    return (nil, 0)
+        let mesh = activePlatform().fontRender.buildTextMesh(arrangement, pos, screenOffset, color, transform, mode)
+        return (cast[nil ptr UncheckedArray[UiVertex]](mesh.data), mesh.count, mesh.mode)
+    return (nil, 0, UiTextRenderMode.Gray)
 
   proc themeEditorListFonts(): seq[(string, UiFontId)] {.raises: [], gcsafe.} =
     gcsafeb:
@@ -652,20 +656,139 @@ when implModule:
     self.processingVal = processingTimeMs
     self.pushPlotHistory()
 
+  # ----- GPU helpers -----
+  func toFColor(c: UiColor): FColor =
+    FColor(r: c.r, g: c.g, b: c.b, a: c.a)
+
+  func toRender2DSampler(mode: TextureSamplerMode): Render2DSamplerMode =
+    if mode == TextureSamplerMode.Linear: Render2DSamplerMode.Linear
+    else: Render2DSamplerMode.Nearest
+
+  proc findShaderDirectory(): string {.gcsafe, raises: [].} =
+    ## Render2D loads its compiled basic shaders from this directory. Prefer
+    ## assets next to the executable, then the working directory, then the
+    ## repository checkout (tests run from the repo root).
+    let fileName = extractFilename(basicVertShaderPath)
+    let exeDir = getAppDir() / "assets"
+    if fileExists(exeDir / fileName):
+      return exeDir
+    try:
+      let cwdDir = getCurrentDir() / "assets"
+      if fileExists(cwdDir / fileName):
+        return cwdDir
+    except CatchableError:
+      discard
+    currentSourcePath2.parentDir.parentDir.parentDir / "assets"
+
+  proc drawUiVertices(self: SdlPlatform, vertices: ptr UncheckedArray[UiVertex],
+      count: int, image = UiImageId(0), mode = TextureSamplerMode.Linear,
+      materialId: MaterialId = 0,
+      materialUniform: ArrayView[uint8] = default(ArrayView[uint8]),
+      premultipliedAlpha = false,
+      textMode: UiTextRenderMode = UiTextRenderMode.Gray,
+      blendConstant: FColor = FColor()): bool {.gcsafe, raises: [].} =
+    if count <= 0:
+      return false
+    # UiVertex and Render2DVertex share the same packed layout. Image id 1 is
+    # the font atlas slot and 2 the previous frame; Render2D resolves both.
+    self.render2D.drawVertices(cast[ptr UncheckedArray[Render2DVertex]](vertices)
+      .toOpenArray(0, count - 1), cast[GPUTexture](image), toRender2DSampler(mode),
+      materialId, materialUniform, premultipliedAlpha, textMode, blendConstant)
+
+  proc drawQuad(self: SdlPlatform, transform: UiAffine2, pos, size: nuiMath.Vec2,
+      color: UiColor, image = UiImageId(0), uv0 = nuiMath.vec2(0, 0),
+      uv1 = nuiMath.vec2(1, 1), mode = TextureSamplerMode.Linear,
+      premultipliedAlpha = false) {.gcsafe, raises: [].} =
+    if size.x <= 0 or size.y <= 0:
+      return
+    let points = [pos, pos + nuiMath.vec2(size.x, 0), pos + size, pos + nuiMath.vec2(0, size.y)]
+    let uvs = [uv0, nuiMath.vec2(uv1.x, uv0.y), uv1, nuiMath.vec2(uv0.x, uv1.y)]
+    const indices = [0, 1, 2, 0, 2, 3]
+    var vertices = default(array[6, UiVertex])
+    for i, index in indices:
+      vertices[i] = UiVertex(pos: transform.transformPoint2(points[index]),
+        uv: uvs[index], color: color)
+    discard self.drawUiVertices(cast[ptr UncheckedArray[UiVertex]](vertices[0].addr),
+      6, image, mode, premultipliedAlpha = premultipliedAlpha)
+
+  proc readUiSurface(self: SdlPlatform): ptr Surface {.gcsafe, raises: [].} =
+    ## Read the rendered UI frame (render2D.target) back into a BGRA32 surface
+    ## for the capture workers. Blocks until the copy fence completes.
+    if self.gpu == nil or self.render2D.target == nil or
+        self.render2D.targetWidth == 0 or self.render2D.targetHeight == 0:
+      return nil
+    let w = self.render2D.targetWidth
+    let h = self.render2D.targetHeight
+    let byteCount = w * h * 4
+    var transferInfo = GPUTransferBufferCreateInfo(
+      usage: GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, size: byteCount, props: 0)
+    let transfer = createGPUTransferBuffer(self.gpu, transferInfo.addr)
+    if transfer == nil:
+      log lvlError, "Failed to create capture transfer buffer: ", sdl3.getError()
+      return nil
+    let cmd = acquireGPUCommandBuffer(self.gpu)
+    if cmd == nil:
+      releaseGPUTransferBuffer(self.gpu, transfer)
+      return nil
+    let copyPass = beginGPUCopyPass(cmd)
+    if copyPass == nil:
+      discard cancelGPUCommandBuffer(cmd)
+      releaseGPUTransferBuffer(self.gpu, transfer)
+      return nil
+    var src = GPUTextureRegion(texture: self.render2D.target,
+      mip_level: 0, layer: 0, x: 0, y: 0, z: 0, w: w, h: h, d: 1)
+    var dst = GPUTextureTransferInfo(transfer_buffer: transfer, offset: 0,
+      pixels_per_row: w, rows_per_layer: h)
+    downloadFromGPUTexture(copyPass, src.addr, dst.addr)
+    endGPUCopyPass(copyPass)
+    let fence = submitGPUCommandBufferAndAcquireFence(cmd)
+    if fence == nil:
+      releaseGPUTransferBuffer(self.gpu, transfer)
+      return nil
+    discard waitForGPUFences(self.gpu, true, fence.addr, 1)
+    releaseGPUFence(self.gpu, fence)
+    let mapped = cast[ptr UncheckedArray[uint8]](mapGPUTransferBuffer(self.gpu, transfer, false))
+    if mapped != nil:
+      result = createSurface(w.cint, h.cint, PIXELFORMAT_BGRA32)
+      if result != nil:
+        for row in 0 ..< h.int:
+          copyMem(result.pixels[row * result.pitch].addr, mapped[row * w.int * 4].addr, w.int * 4)
+      unmapGPUTransferBuffer(self.gpu, transfer)
+    releaseGPUTransferBuffer(self.gpu, transfer)
+
   # ----- nui init -----
   proc createNuiCacheTexture(context: pointer, width, height: int): UiImageId
       {.nimcall, gcsafe, raises: [].} =
     let self = cast[SdlPlatform](context)
-    let texture = createTexture(self.renderer, PIXELFORMAT_RGBA32,
-      TEXTUREACCESS_TARGET, width.cint, height.cint)
+    var info = GPUTextureCreateInfo(`type`: GPU_TEXTURETYPE_2D,
+      format: self.render2D.pipelineFormat,
+      usage: (GPU_TEXTUREUSAGE_COLOR_TARGET or GPU_TEXTUREUSAGE_SAMPLER).uint32,
+      width: width.uint32, height: height.uint32, layer_count_or_depth: 1,
+      num_levels: 1, sample_count: GPU_SAMPLECOUNT_1)
+    let texture = createGPUTexture(self.gpu, info.addr)
     if texture == nil:
       log lvlError, "Failed to create SDL widget cache texture: ", sdl3.getError()
       return UiImageId(0)
-    cast[UiImageId](texture)
+    result = cast[UiImageId](texture)
+    if self.settings.sampleCount != GPU_SAMPLECOUNT_1:
+      info.usage = GPU_TEXTUREUSAGE_COLOR_TARGET.uint32
+      info.sample_count = self.settings.sampleCount
+      let msaa = createGPUTexture(self.gpu, info.addr)
+      if msaa == nil:
+        releaseGPUTexture(self.gpu, texture)
+        log lvlError, "Failed to create SDL widget cache MSAA texture: ", sdl3.getError()
+        return UiImageId(0)
+      self.cacheMsaa[result.uint64] = msaa
 
   proc freeNuiCacheTexture(context: pointer, image: UiImageId)
       {.nimcall, gcsafe, raises: [].} =
-    destroyTexture(cast[Texture](image))
+    let self = cast[SdlPlatform](context)
+    if self.gpu == nil:
+      return
+    if self.cacheMsaa.hasKey(image.uint64):
+      releaseGPUTexture(self.gpu, self.cacheMsaa.getOrQuit(image.uint64))
+      self.cacheMsaa.del(image.uint64)
+    releaseGPUTexture(self.gpu, cast[GPUTexture](image))
 
   proc ensureNuiInitialized(self: SdlPlatform) {.raises: [Exception].} =
     if self.nuiInitialized:
@@ -686,6 +809,10 @@ when implModule:
 
     self.nui = newBuilder(uiSdlArrangeText, uiSdlBuildTextMesh,
       antialiasMeshWidth = self.settings.antialiasMeshWidth)
+    # The SDL GPU renderer expresses the per-channel LCD composite through
+    # dedicated blend pipelines, so LCD text is enabled with the font flag.
+    self.cacheLcdEnabled = FontRenderFlag.LcdSubpixel in self.fontRender.flags
+    self.nui.textLcdEnabled = self.cacheLcdEnabled
     self.nui.openUrlFn = openUrl
     self.nui.readClipboardFn = readClipboard
     self.nui.writeClipboardFn = writeClipboard
@@ -719,40 +846,9 @@ when implModule:
       if not self.window.textInputActive():
         discard self.window.startTextInput()
 
-  proc syncFontAtlas(self: SdlPlatform) {.raises: [Exception].} =
-    prof("syncFontAtlas")
-    if self.fontAtlasTexture == nil:
-      self.fontAtlasTexture = createTexture(self.renderer, PIXELFORMAT_RGBA32, TEXTUREACCESS_STATIC,
-        self.fontRender.fontAtlasWidth.cint, self.fontRender.fontAtlasHeight.cint)
-      if self.fontAtlasTexture != nil:
-        discard self.fontAtlasTexture.setTextureBlendMode(BLENDMODE_BLEND)
-    if self.fontRender.fontAtlasNeedsReset:
-      let shouldGrow = self.fontRender.fontAtlasNeedsResize and self.fontRender.canGrowFontAtlas()
-      if not shouldGrow:
-        self.fontRender.resetFontAtlas(false)
-      else:
-        let nextSize = self.fontRender.nextFontAtlasSize()
-        if self.fontAtlasTexture != nil:
-          destroyTexture(self.fontAtlasTexture)
-        self.fontAtlasTexture = createTexture(self.renderer, PIXELFORMAT_RGBA32, TEXTUREACCESS_STATIC,
-          nextSize.width.cint, nextSize.height.cint)
-        if self.fontAtlasTexture != nil:
-          discard self.fontAtlasTexture.setTextureBlendMode(BLENDMODE_BLEND)
-        self.fontRender.resetFontAtlas(true)
-    if self.fontRender.fontAtlasDirty and self.fontAtlasTexture != nil:
-      let dirtyX = self.fontRender.fontAtlasDirtyMinX
-      let dirtyY = self.fontRender.fontAtlasDirtyMinY
-      let dirtyWidth = self.fontRender.fontAtlasDirtyMaxX - dirtyX
-      let dirtyHeight = self.fontRender.fontAtlasDirtyMaxY - dirtyY
-      if dirtyWidth > 0 and dirtyHeight > 0:
-        var rect = sdl3.Rect(x: dirtyX.cint, y: dirtyY.cint, w: dirtyWidth.cint, h: dirtyHeight.cint)
-        let srcOffset = (dirtyY * self.fontRender.fontAtlasWidth + dirtyX) * 4
-        if srcOffset + dirtyWidth * dirtyHeight * 4 <= self.fontRender.fontAtlasPixels.len:
-          discard updateTexture(self.fontAtlasTexture, rect.addr,
-            cast[ptr UncheckedArray[uint8]](self.fontRender.fontAtlasPixels[srcOffset].addr),
-            (self.fontRender.fontAtlasWidth * 4).cint)
-      self.fontRender.clearFontAtlasDirty()
-    self.nui.fontAtlasImageId = cast[UiImageId](self.fontAtlasTexture)
+  # The font atlas texture is owned by Render2D: it uploads dirty regions in
+  # flush (uploadFontAtlasGPU) and handles atlas resets/growth in endRender
+  # (resetFontAtlasAfterFrame).
 
   proc beginNuiInputFrame(self: SdlPlatform) =
     self.inputAccum.frameIndex += 1
@@ -909,6 +1005,14 @@ when implModule:
             b.node():
               discard b.fit()
               discard b.copyTextStyleIndex(UiStyleIndexLabelText)
+              discard b.text("MSAA Samples")
+            if b.dropdown(["1x", "2x", "4x", "8x"], self.settings.msaaSelected):
+              self.settings.sampleCount = GPUSampleCount(self.settings.msaaSelected)
+              self.requestRender()
+
+            b.node():
+              discard b.fit()
+              discard b.copyTextStyleIndex(UiStyleIndexLabelText)
               discard b.text("Mesh AA Width")
             var antialias = self.nui.antialiasMeshWidth
             discard b.dragFloat(antialias, defaultAntialiasMeshWidth, 0.0'f32, 4.0'f32)
@@ -993,10 +1097,27 @@ when implModule:
               discard b.copyTextStyleIndex(UiStyleIndexLabelText)
               discard b.text("Font Hinting")
             if b.dropdown(["Subpixel", "Pixel snapped", "Fractional"], self.settings.fontSelected):
+              # Preserve the LCD opt-in; hinting only selects placement modes.
+              let lcdFlags = self.fontRender.flags * {FontRenderFlag.LcdSubpixel}
               case self.settings.fontSelected
-              of 0: self.fontRender.flags = {FontRenderFlag.SubpixelPhasing, FontRenderFlag.PixelSnapping}
-              of 1: self.fontRender.flags = {FontRenderFlag.PixelSnapping}
-              else: self.fontRender.flags = {}
+              of 0: self.fontRender.flags = {FontRenderFlag.SubpixelPhasing, FontRenderFlag.PixelSnapping} + lcdFlags
+              of 1: self.fontRender.flags = {FontRenderFlag.PixelSnapping} + lcdFlags
+              else: self.fontRender.flags = lcdFlags
+              self.requestRender()
+
+            b.node():
+              discard b.fit()
+              discard b.copyTextStyleIndex(UiStyleIndexLabelText)
+              discard b.text("LCD Subpixel Text")
+            var lcdEnabled = FontRenderFlag.LcdSubpixel in self.fontRender.flags
+            if b.checkbox("", lcdEnabled):
+              if lcdEnabled:
+                self.fontRender.flags.incl FontRenderFlag.LcdSubpixel
+              else:
+                self.fontRender.flags.excl FontRenderFlag.LcdSubpixel
+              # Widget caches bake text compositing; repaint them all.
+              self.nui.clearWidgetCaches()
+              self.requestRender()
 
   proc buildNuiUi(self: SdlPlatform) {.raises: [Exception].} =
     prof("buildNuiUi")
@@ -1048,6 +1169,17 @@ when implModule:
       self.nui.fonts.clear()
       for (name, id) in faces:
         self.nui.fonts[name] = id
+      self.nui.fontAtlasImageId = cast[UiImageId](self.render2D.fontTexture)
+      # Widget caches bake MSAA sample count and text compositing; a changed
+      # state invalidates them (mirrors sdl3_app.tick).
+      if self.cacheSampleCount != self.settings.sampleCount:
+        self.nui.clearWidgetCaches()
+        self.cacheSampleCount = self.settings.sampleCount
+      let lcdEnabled = FontRenderFlag.LcdSubpixel in self.fontRender.flags
+      self.nui.textLcdEnabled = lcdEnabled
+      if lcdEnabled != self.cacheLcdEnabled:
+        self.nui.clearWidgetCaches()
+        self.cacheLcdEnabled = lcdEnabled
       self.fontRender.beginFontRenderFrame()
       {.cast(gcsafe).}:
         discard self.nui.beginUiFrame(outputWidth.float32, outputHeight.float32, self.makeInputSnapshot())
@@ -1096,7 +1228,8 @@ when implModule:
       (self.captureDir.len > 0 and self.captureDebugFrames)
 
   proc captureFrame(self: SdlPlatform) =
-    ## Must be called while the UI render texture is the render target.
+    ## Must be called after the UI frame was submitted (renderNui/endRender);
+    ## reads render2D.target back through a fenced GPU copy.
     if self.captureDir.len > 0 and not self.captureDebugFrames:
       # Only the frame counter, so tools can wait for frames/idle without the
       # cost of reading back every frame. Not atomic: readers may see an empty file.
@@ -1114,7 +1247,7 @@ when implModule:
         return
 
     prof("captureFrame")
-    let surface = self.renderer.renderReadPixels(nil)
+    let surface = self.readUiSurface()
     if surface == nil:
       log lvlError, &"Failed to read back frame for capture: {sdl3.getError()}"
       return
@@ -1253,7 +1386,7 @@ when implModule:
           self.updateTitleBarColor(self.nui.themeStyle(UiStyleIndexWindowTitleBar)[].fillColor)
         self.nui.endUiFrame(buildMeshRenderCommands = true)
 
-        if self.renderer == nil or self.window == nil or self.redrawingUi:
+        if self.gpu == nil or self.window == nil or self.redrawingUi:
           return
 
         var outputWidth, outputHeight: cint = 0
@@ -1261,28 +1394,15 @@ when implModule:
         if outputWidth <= 0 or outputHeight <= 0:
           return
 
-        if self.uiRenderTexture == nil or
-            self.uiRenderTextureWidth != outputWidth or
-            self.uiRenderTextureHeight != outputHeight:
-          prof("createUiRenderTexture")
-          if self.uiRenderTexture != nil:
-            destroyTexture(self.uiRenderTexture)
-          self.uiRenderTexture = createTexture(self.renderer, PIXELFORMAT_RGBA32,
-            TEXTUREACCESS_TARGET, outputWidth, outputHeight)
-          self.uiRenderTextureWidth = outputWidth
-          self.uiRenderTextureHeight = outputHeight
-          if self.uiRenderTexture == nil:
-            log lvlError, &"Failed to create SDL UI render texture: {sdl3.getError()}"
-            return
-          discard self.uiRenderTexture.setTextureBlendMode(BLENDMODE_NONE)
+        # Render the completed UI frame into Render2D's main target texture;
+        # renderSdlPlatform presents that texture to the swapchain.
+        if not self.render2D.beginRender(nil, outputWidth.uint32, outputHeight.uint32,
+            sample_count = self.settings.sampleCount):
+          log lvlError, &"Failed to begin SDL GPU UI render: {sdl3.getError()}"
+          return
 
         self.redrawingUi = true
         defer: self.redrawingUi = false
-        if not self.renderer.setRenderTarget(self.uiRenderTexture):
-          log lvlError, &"Failed to set SDL UI render target: {sdl3.getError()}"
-          return
-        defer:
-          discard self.renderer.setRenderTarget(nil)
 
         self.renderNui()
         self.captureFrame()
@@ -1292,145 +1412,122 @@ when implModule:
 
   proc renderNuiCommands(self: SdlPlatform) {.gcsafe, raises: [Exception].} =
     prof("renderNuiCommands")
-    # render nuigi commands via SDL Renderer
+    # Translate nuigi render commands into Render2D (SDL GPU) draws, mirroring
+    # sdl3_app.renderCommands. Render2D restores the main target itself.
     let frameOut = self.nui.frameOutput
-    # inline renderNewUiRenderer logic using self.renderer and self.nui
-    block:
-      proc drawRawVertices(renderer: Renderer, texture: nil Texture, first: ptr UiVertex,
-          count: int, premultipliedAlpha = false,
-          samplerMode = TextureSamplerMode.Linear) {.raises: [IOError].} =
-        if count <= 0: return
-        if texture != nil:
-          let blend = if premultipliedAlpha: BLENDMODE_BLEND_PREMULTIPLIED else: BLENDMODE_BLEND
-          if not texture.setTextureBlendMode(blend):
-            raise newException(IOError, "Failed to set SDL texture blending: " & $sdl3.getError())
-          let scale = if samplerMode == TextureSamplerMode.Linear: SCALEMODE_LINEAR else: SCALEMODE_NEAREST
-          if not texture.setTextureScaleMode(scale):
-            raise newException(IOError, "Failed to set SDL texture filtering: " & $sdl3.getError())
-        let xy = cast[ptr cfloat](first)
-        let color = cast[ptr FColor](cast[uint](first) + 16)
-        let uv = cast[ptr cfloat](cast[uint](first) + 8)
-        let stride = cint(sizeof(UiVertex))
-        discard renderer.renderGeometryRaw(texture, xy, stride, color, stride, uv, stride, cint(count), nil, 0, 0)
-      proc renderFilled(renderer: Renderer, transform: UiAffine2, pos, size: nuiMath.Vec2,
-          color: UiColor, texture: nil Texture = nil, premultipliedAlpha = false,
-          samplerMode = TextureSamplerMode.Linear) {.raises: [IOError].} =
-        if size.x <= 0 or size.y <= 0: return
-        let p0 = transform.transformPoint2(pos)
-        let p1 = transform.transformPoint2(pos + nuiMath.vec2(size.x, 0))
-        let p2 = transform.transformPoint2(pos + size)
-        let p3 = transform.transformPoint2(pos + nuiMath.vec2(0, size.y))
-        var verts = [
-          UiVertex(pos: p0, uv: nuiMath.vec2(0,0), color: color),
-          UiVertex(pos: p1, uv: nuiMath.vec2(1,0), color: color),
-          UiVertex(pos: p2, uv: nuiMath.vec2(1,1), color: color),
-          UiVertex(pos: p0, uv: nuiMath.vec2(0,0), color: color),
-          UiVertex(pos: p2, uv: nuiMath.vec2(1,1), color: color),
-          UiVertex(pos: p3, uv: nuiMath.vec2(0,1), color: color),
-        ]
-        drawRawVertices(renderer, texture, verts[0].addr, 6, premultipliedAlpha, samplerMode)
-
-      var transformStack: seq[UiAffine2] = @[identityAffine2()]
-      var clipStack: seq[sdl3.Rect] = @[]
-      let frameTarget = self.renderer.getRenderTarget()
-      defer:
-        discard self.renderer.setRenderTarget(frameTarget)
-      for cmd in frameOut.commands:
-        let transform = transformStack[^1]
-        case cmd.kind
-        of CmdRenderTarget:
-          assert transformStack.len == 1 and clipStack.len == 0,
-            "Render target switches require balanced transforms and clips"
-          let target = if cmd.imageId.uint64 == 0: frameTarget else: cast[Texture](cmd.imageId)
-          if not self.renderer.setRenderTarget(target):
-            raise newException(IOError, "Failed to bind SDL widget cache texture: " & $sdl3.getError())
-          if cmd.imageId.uint64 != 0:
-            if not self.renderer.setRenderDrawColor(0, 0, 0, 0) or
-                not self.renderer.renderClear():
-              raise newException(IOError, "Failed to clear SDL widget cache texture: " & $sdl3.getError())
-        of CmdTransformPush:
-          transformStack.add applyNodeRenderTransform(transform, cmd.pivot, cmd.offset, cmd.rotation, cmd.scale)
-        of CmdTransformPop:
-          if transformStack.len > 1: discard transformStack.pop()
-        of CmdRectFill:
-          discard self.renderer.setRenderDrawColorFloat(cmd.color.r, cmd.color.g, cmd.color.b, cmd.color.a)
-          renderFilled(self.renderer, transform, cmd.pos, cmd.size, cmd.color)
-        of CmdRawVertices:
-          if cmd.vertexData != nil and cmd.vertexCount > 0:
-            var texture: nil Texture = nil
-            if cmd.imageId.uint64 == 1:
-              texture = self.fontAtlasTexture
+    var transformStack: seq[UiAffine2] = @[identityAffine2()]
+    # Parallel render-target stack: the base entry is the main framebuffer;
+    # each cache section records whether it asserts opaque LCD text.
+    var opaqueLcdTargets = @[false]
+    for cmd in frameOut.commands:
+      let transform = transformStack[^1]
+      case cmd.kind
+      of CmdRenderTarget:
+        assert transformStack.len == 1,
+          "Render target switches require balanced transforms"
+        if cmd.imageId.uint64 != 0:
+          opaqueLcdTargets.add cmd.opaqueLcd
+        elif opaqueLcdTargets.len > 1:
+          discard opaqueLcdTargets.pop()
+        self.render2D.bindRenderTarget(cast[GPUTexture](cmd.imageId),
+          self.cacheMsaa.getOrDefault(cmd.imageId.uint64),
+          cmd.size.x.uint32, cmd.size.y.uint32)
+      of CmdTransformPush:
+        transformStack.add applyNodeRenderTransform(transform, cmd.pivot, cmd.offset, cmd.rotation, cmd.scale)
+      of CmdTransformPop:
+        if transformStack.len > 1: discard transformStack.pop()
+      of CmdRectFill:
+        self.drawQuad(transform, cmd.pos, cmd.size, cmd.color)
+      of CmdRawVertices:
+        if cmd.vertexData != nil and cmd.vertexCount > 0:
+          discard self.drawUiVertices(cast[ptr UncheckedArray[UiVertex]](cmd.vertexData),
+            cmd.vertexCount, cmd.imageId, cmd.samplerMode, cmd.materialId, cmd.materialUniform,
+            cmd.premultipliedAlpha, cmd.textRenderMode, toFColor(cmd.color))
+      of CmdRectStroke:
+        let thickness = min(max(1.0'f32, cmd.thickness), min(cmd.size.x, cmd.size.y) * 0.5'f32)
+        if thickness > 0:
+          let innerH = max(0.0'f32, cmd.size.y - thickness * 2.0'f32)
+          self.drawQuad(transform, cmd.pos, nuiMath.vec2(cmd.size.x, thickness), cmd.color)
+          self.drawQuad(transform, nuiMath.vec2(cmd.pos.x, cmd.pos.y + cmd.size.y - thickness), nuiMath.vec2(cmd.size.x, thickness), cmd.color)
+          self.drawQuad(transform, nuiMath.vec2(cmd.pos.x, cmd.pos.y + thickness), nuiMath.vec2(thickness, innerH), cmd.color)
+          self.drawQuad(transform, nuiMath.vec2(cmd.pos.x + cmd.size.x - thickness, cmd.pos.y + thickness), nuiMath.vec2(thickness, innerH), cmd.color)
+      of CmdText:
+        var text: ptr UiNodeText = nil
+        if cmd.textIndex > 0 and self.nui.frame.texts[cmd.textIndex - 1].text.len > 0:
+          text = self.nui.frame.texts[cmd.textIndex - 1].addr
+        if text != nil:
+          let arrangement = self.nui.getTextArrangement(text, -1)
+          const textTransformEpsilon = 1e-5'f32
+          let translationOnly =
+            abs(transform.m00 - 1.0'f32) <= textTransformEpsilon and
+            abs(transform.m01) <= textTransformEpsilon and
+            abs(transform.m10) <= textTransformEpsilon and
+            abs(transform.m11 - 1.0'f32) <= textTransformEpsilon
+          let screenOffset = if translationOnly: nuiMath.vec2(transform.tx, transform.ty)
+            else: nuiMath.vec2(0.0'f32, 0.0'f32)
+          var mode = UiTextRenderMode.Gray
+          if translationOnly and FontRenderFlag.LcdSubpixel in self.fontRender.flags:
+            if opaqueLcdTargets.len > 1:
+              if opaqueLcdTargets[^1]:
+                mode = UiTextRenderMode.LcdOpaque
             else:
-              texture = cast[Texture](cmd.imageId)
-            drawRawVertices(self.renderer, texture, cast[ptr UiVertex](cmd.vertexData),
-              cmd.vertexCount, cmd.premultipliedAlpha, cmd.samplerMode)
-        of CmdRectStroke:
-          discard self.renderer.setRenderDrawColorFloat(cmd.color.r, cmd.color.g, cmd.color.b, cmd.color.a)
-          let thickness = min(max(1.0'f32, cmd.thickness), min(cmd.size.x, cmd.size.y) * 0.5'f32)
-          if thickness > 0:
-            let innerH = max(0.0'f32, cmd.size.y - thickness * 2.0'f32)
-            renderFilled(self.renderer, transform, cmd.pos, nuiMath.vec2(cmd.size.x, thickness), cmd.color)
-            renderFilled(self.renderer, transform, nuiMath.vec2(cmd.pos.x, cmd.pos.y + cmd.size.y - thickness), nuiMath.vec2(cmd.size.x, thickness), cmd.color)
-            renderFilled(self.renderer, transform, nuiMath.vec2(cmd.pos.x, cmd.pos.y + thickness), nuiMath.vec2(thickness, innerH), cmd.color)
-            renderFilled(self.renderer, transform, nuiMath.vec2(cmd.pos.x + cmd.size.x - thickness, cmd.pos.y + thickness), nuiMath.vec2(thickness, innerH), cmd.color)
-        of CmdText:
-          var text: ptr UiNodeText = nil
-          if cmd.textIndex > 0 and self.nui.frame.texts[cmd.textIndex - 1].text.len > 0:
-            text = self.nui.frame.texts[cmd.textIndex - 1].addr
-          if text != nil:
-            let arrangement = self.nui.getTextArrangement(text, -1)
-            if self.nui.buildTextMesh != nil:
-              let (vertexData, vertexCount) = self.nui.buildTextMesh(arrangement[], cmd.pos, nuiMath.vec2(0,0), text.textColor, transform)
-              if vertexData != nil and vertexCount > 0:
-                drawRawVertices(self.renderer, self.fontAtlasTexture, cast[ptr UiVertex](vertexData), vertexCount)
-        of CmdClipPush:
-          let tr = transformedRectAabb(transform, cmd.pos, cmd.size)
-          let left = floor(tr.pos.x)
-          let top = floor(tr.pos.y)
-          let right = if tr.size.x > 0: ceil(tr.pos.x + tr.size.x) else: left
-          let bottom = if tr.size.y > 0: ceil(tr.pos.y + tr.size.y) else: top
-          var clipRect = sdl3.Rect(x: left.cint, y: top.cint,
-            w: max(0.0'f32, right - left).cint, h: max(0.0'f32, bottom - top).cint)
-          if clipStack.len > 0:
-            clipRect = intersectRect(clipStack[^1], clipRect)
-          clipStack.add clipRect
-          discard self.renderer.setRenderClipRect(clipRect)
-        of CmdClipPop:
-          if clipStack.len > 0: discard clipStack.pop()
-          if clipStack.len > 0: discard self.renderer.setRenderClipRect(clipStack[^1])
-          else: discard self.renderer.setRenderClipRect(nil)
-        of CmdLine:
-          let p0 = transform.transformPoint2(cmd.pos)
-          let p1 = transform.transformPoint2(cmd.pos2)
-          let dx = p1.x - p0.x
-          let dy = p1.y - p0.y
-          let len = sqrt(dx*dx + dy*dy)
-          let nx = if len > 0: -dy / len * cmd.thickness * 0.5'f32 else: 0
-          let ny = if len > 0: dx / len * cmd.thickness * 0.5'f32 else: 0
-          var verts = [
-            UiVertex(pos: nuiMath.vec2(p0.x + nx, p0.y + ny), uv: nuiMath.vec2(0,0), color: cmd.color),
-            UiVertex(pos: nuiMath.vec2(p1.x + nx, p1.y + ny), uv: nuiMath.vec2(1,0), color: cmd.color),
-            UiVertex(pos: nuiMath.vec2(p1.x - nx, p1.y - ny), uv: nuiMath.vec2(1,1), color: cmd.color),
-            UiVertex(pos: nuiMath.vec2(p0.x + nx, p0.y + ny), uv: nuiMath.vec2(0,0), color: cmd.color),
-            UiVertex(pos: nuiMath.vec2(p1.x - nx, p1.y - ny), uv: nuiMath.vec2(1,1), color: cmd.color),
-            UiVertex(pos: nuiMath.vec2(p0.x - nx, p0.y - ny), uv: nuiMath.vec2(0,1), color: cmd.color),
-          ]
-          drawRawVertices(self.renderer, nil, verts[0].addr, 6)
-        of CmdImage:
-          var texture: nil Texture = nil
-          if cmd.imageId.uint64 == 1: texture = self.fontAtlasTexture
-          else: texture = cast[Texture](cmd.imageId)
-          renderFilled(self.renderer, transform, cmd.pos, cmd.size, cmd.color, texture,
-            cmd.premultipliedAlpha, cmd.samplerMode)
-        else: discard
+              mode = UiTextRenderMode.Lcd
+          let mesh = self.fontRender.buildTextMesh(arrangement[], cmd.pos,
+            screenOffset, text.textColor, transform, mode)
+          if mesh.count > 0:
+            let samplerMode = if mesh.mode == UiTextRenderMode.Gray: cmd.samplerMode
+              else: TextureSamplerMode.Nearest
+            discard self.drawUiVertices(cast[ptr UncheckedArray[UiVertex]](mesh.data),
+              mesh.count, UiImageId(1), samplerMode, textMode = mesh.mode,
+              blendConstant = toFColor(text.textColor))
+      of CmdClipPush:
+        # Round left/top down and right/bottom up independently so fractional
+        # node positions do not clip pixel-snapped text (Ubuntu underscores).
+        let tr = transformedRectAabb(transform, cmd.pos, cmd.size)
+        let left = floor(tr.pos.x)
+        let top = floor(tr.pos.y)
+        let right = if tr.size.x > 0: ceil(tr.pos.x + tr.size.x) else: left
+        let bottom = if tr.size.y > 0: ceil(tr.pos.y + tr.size.y) else: top
+        self.render2D.pushClipRect(left.cint, top.cint,
+          max(0.0'f32, right - left).cint, max(0.0'f32, bottom - top).cint)
+      of CmdClipPop:
+        self.render2D.popClipRect()
+      of CmdLine:
+        let p0 = transform.transformPoint2(cmd.pos)
+        let p1 = transform.transformPoint2(cmd.pos2)
+        discard self.render2D.drawLine(p0, p1, cmd.thickness, toFColor(cmd.color))
+      of CmdImage:
+        self.drawQuad(transform, cmd.pos, cmd.size, cmd.color, cmd.imageId,
+          cmd.uv0, cmd.uv1, cmd.samplerMode, cmd.premultipliedAlpha)
+      of CmdCircleFill:
+        var vertices = default(array[72, UiVertex])
+        for i in 0 ..< 24:
+          vertices[i * 3] = UiVertex(pos: transform.transformPoint2(cmd.pos), color: cmd.color)
+          for j in 0 .. 1:
+            let angle = 2 * PI.float32 * (i + j).float32 / 24
+            vertices[i * 3 + j + 1] = UiVertex(pos: transform.transformPoint2(
+              cmd.pos + nuiMath.vec2(cos(angle), sin(angle)) * cmd.radius), color: cmd.color)
+        discard self.drawUiVertices(cast[ptr UncheckedArray[UiVertex]](vertices[0].addr), 72)
+      else: discard
 
   proc renderNui(self: SdlPlatform) {.gcsafe, raises: [Exception].} =
     prof("renderNui")
     self.syncSdlTextInput()
-    self.syncFontAtlas()
-    discard self.renderer.setRenderDrawColorFloat(0, 0, 0, 1)
-    discard self.renderer.renderClear()
+    self.render2D.clear()
+    # Opaque black background, matching the previous SDL render-target clear.
+    var background: array[6, Render2DVertex]
+    let w = self.render2D.targetWidth.float32
+    let h = self.render2D.targetHeight.float32
+    background[0] = Render2DVertex(x: 0, y: 0, a: 1)
+    background[1] = Render2DVertex(x: w, y: 0, a: 1)
+    background[2] = Render2DVertex(x: w, y: h, a: 1)
+    background[3] = Render2DVertex(x: 0, y: 0, a: 1)
+    background[4] = Render2DVertex(x: w, y: h, a: 1)
+    background[5] = Render2DVertex(x: 0, y: h, a: 1)
+    discard self.render2D.drawVertices(background)
     self.renderNuiCommands()
+    if not self.render2D.endRender():
+      raise newException(IOError, "Failed to submit SDL GPU UI render: " & $sdl3.getError())
 
   proc initSdlPlatform(self: SdlPlatform, options: AppOptions) {.gcsafe, raises: [].} =
     log lvlInfo, "Init SDL platform (nuigi/sdl3)"
@@ -1472,17 +1569,23 @@ when implModule:
 
       discard setCurrentThreadPriority(THREAD_PRIORITY_TIME_CRITICAL)
 
-      self.renderer = sdl3.createRenderer(self.window, nil)
-      if self.renderer == nil:
-        log lvlWarn, &"SDL_CreateRenderer failed: {sdl3.getError()}, continuing without renderer"
+      # SDL GPU device + Render2D (mirrors sdl3_app.init). The GPU renderer
+      # provides the blend pipelines needed for LCD subpixel text.
+      when defined(linux):
+        self.gpu = createGPUDevice(render2DShaderFormat, defined(sdlDebug), "vulkan")
       else:
-        if not self.renderer.setRenderVSync(1):
-          self.vsync = false
-          log lvlWarn, &"Failed to enable SDL renderer VSync: {sdl3.getError()}"
-        discard self.renderer.setRenderDrawBlendMode(BLENDMODE_BLEND)
-        discard self.renderer.setRenderDrawColor(30, 30, 46, 255)
-        discard self.renderer.renderClear()
-        discard self.renderer.renderPresent()
+        self.gpu = createGPUDevice(render2DShaderFormat, defined(sdlDebug), "direct3d12")
+      if self.gpu == nil:
+        log lvlError, &"SDL_CreateGPUDevice failed: {sdl3.getError()}"
+        quit(1)
+      if not claimWindowForGPUDevice(self.gpu, self.window):
+        log lvlError, &"SDL_ClaimWindowForGPUDevice failed: {sdl3.getError()}"
+        quit(1)
+      self.windowClaimed = true
+      if not setGPUSwapchainParameters(self.gpu, self.window,
+          GPU_SWAPCHAINCOMPOSITION_SDR, GPU_PRESENTMODE_VSYNC):
+        self.vsync = false
+        log lvlWarn, &"Failed to enable SDL GPU VSync: {sdl3.getError()}"
 
       # Default font config – mirrors gui_platform defaults
       self.fontRegular = "app://fonts/DejaVuSansMono.ttf"
@@ -1543,8 +1646,15 @@ when implModule:
       self.debugPanel2 = DebugPanel()
       self.themeEditor = ThemeEditor()
       self.fps = 60.0
+      self.cacheSampleCount = self.settings.sampleCount
 
-      discard self.fontRender.init({FontRenderFlag.PixelSnapping, FontRenderFlag.SubpixelPhasing}, glyphPackingBudgetNs = 100_000_000'u64)
+      discard self.fontRender.init({FontRenderFlag.PixelSnapping, FontRenderFlag.SubpixelPhasing, FontRenderFlag.LcdSubpixel}, glyphPackingBudgetNs = 100_000_000'u64)
+
+      {.cast(gcsafe).}:
+        if not self.render2D.initRender2D(self.fontRender.addr, self.gpu,
+            shaderDirectory = findShaderDirectory()):
+          log lvlError, &"Failed to initialize Render2D: {sdl3.getError()}"
+          quit(1)
 
       # Load default/configured fonts (mirrors gui_platform.setFont logic)
       # Use sync path where possible, fallback to async VFS for app:// mounts
@@ -1609,16 +1719,17 @@ when implModule:
         sdl3.removeEventWatch(sdlExposeWatch, cast[pointer](self))
         sdlExposeWatchInstalled = false
       if self.nuiInitialized:
+        # Releases widget cache GPU textures through freeNuiCacheTexture.
         self.nui.clearWidgetCaches()
-      if self.fontAtlasTexture != nil:
-        destroyTexture(self.fontAtlasTexture)
-        self.fontAtlasTexture = nil
-      if self.uiRenderTexture != nil:
-        destroyTexture(self.uiRenderTexture)
-        self.uiRenderTexture = nil
-      if self.renderer != nil:
-        sdl3.destroyRenderer(self.renderer)
-        self.renderer = nil
+      self.cacheMsaa.clear()
+      if self.gpu != nil:
+        discard waitForGPUIdle(self.gpu)
+        self.render2D.deinitRender2D()
+        if self.windowClaimed:
+          releaseWindowFromGPUDevice(self.gpu, self.window)
+          self.windowClaimed = false
+        destroyGPUDevice(self.gpu)
+        self.gpu = nil
       if self.window != nil:
         sdl3.destroyWindow(self.window)
         self.window = nil
@@ -1802,14 +1913,14 @@ when implModule:
 
   proc renderSdlPlatform(self: SdlPlatform, rerender: bool) {.gcsafe, raises: [].} =
     try:
-      if self.renderer == nil or self.window == nil or self.uiRenderTexture == nil:
+      if self.gpu == nil or self.window == nil or self.render2D.target == nil:
         return
-      # The UI was rendered into this texture by endNuiFrameSdlPlatform.
-      discard self.renderer.renderTexture(self.uiRenderTexture, nil, nil)
+      # The UI was rendered into render2D.target by endNuiFrameSdlPlatform;
+      # copy it to the swapchain and submit. Fails silently while minimized.
       let processingTimeMs = self.frameTimer.elapsed.ms
       block:
         prof("present")
-        discard self.renderer.renderPresent()
+        discard self.render2D.presentToSwapchain(self.window)
       if rerender:
         self.finishFrameMetrics(self.frameTimer.elapsed.ms, processingTimeMs)
     except CatchableError as e:
@@ -1913,14 +2024,14 @@ when implModule:
   proc charGapSdlPlatform(self: SdlPlatform): float = self.charGapVal
 
   proc setVsyncSdlPlatform(self: SdlPlatform, enabled: bool) {.gcsafe, raises: [].} =
-    if self.renderer == nil:
+    if self.gpu == nil or self.window == nil:
       self.vsync = enabled
       return
-    let interval = if enabled: 1.cint else: RENDERER_VSYNC_DISABLED.cint
-    if self.renderer.setRenderVSync(interval):
+    let presentMode = if enabled: GPU_PRESENTMODE_VSYNC else: GPU_PRESENTMODE_IMMEDIATE
+    if setGPUSwapchainParameters(self.gpu, self.window, GPU_SWAPCHAINCOMPOSITION_SDR, presentMode):
       self.vsync = enabled
     else:
-      log lvlError, &"Failed to set SDL renderer VSync to {enabled}: {sdl3.getError()}"
+      log lvlError, &"Failed to set SDL GPU VSync to {enabled}: {sdl3.getError()}"
 
   proc moveToMonitorSdlPlatform(self: SdlPlatform, index: int) {.gcsafe, raises: [].} =
     discard
@@ -1947,6 +2058,83 @@ when implModule:
       return string.none
     except:
       return string.none
+
+  proc loadImageSdlPlatform(self: SdlPlatform, data: string): LoadedImage {.gcsafe, raises: [].} =
+    if self.gpu == nil or data.len == 0:
+      return LoadedImage()
+    try:
+      var surface: ptr Surface = nil
+      # SDL3 natively decodes PNG and BMP. Fall back to pixie for formats SDL
+      # can't decode (JPEG, GIF, QOI, ...). The pixie image must stay alive
+      # until the surface pixels have been copied, because createSurfaceFrom
+      # does not copy them.
+      var pixieImage: Image
+      let io = ioFromConstMem(data[0].addr, data.len.csize_t)
+      if io != nil:
+        surface = loadSurface_IO(io, true)
+      if surface == nil:
+        pixieImage = decodeImage(data)
+        if pixieImage != nil and pixieImage.width > 0 and pixieImage.height > 0 and
+            pixieImage.data.len >= pixieImage.width * pixieImage.height * 4:
+          surface = createSurfaceFrom(pixieImage.width.cint, pixieImage.height.cint,
+            PIXELFORMAT_RGBA32, pixieImage.data[0].addr, (pixieImage.width * 4).cint)
+      if surface == nil:
+        log lvlError, "Failed to decode image: ", sdl3.getError()
+        return LoadedImage()
+      defer: destroySurface(surface)
+      # Match the Render2D target/sampler format (B8G8R8A8_UNORM).
+      let pixels = convertSurface(surface, PIXELFORMAT_BGRA32)
+      if pixels == nil:
+        log lvlError, "Failed to convert image surface: ", sdl3.getError()
+        return LoadedImage()
+      defer: destroySurface(pixels)
+      var info = GPUTextureCreateInfo(`type`: GPU_TEXTURETYPE_2D,
+        format: render2DTargetFormat, usage: GPU_TEXTUREUSAGE_SAMPLER.uint32,
+        width: pixels.w.uint32, height: pixels.h.uint32, layer_count_or_depth: 1,
+        num_levels: 1, sample_count: GPU_SAMPLECOUNT_1)
+      let texture = createGPUTexture(self.gpu, info.addr)
+      if texture == nil:
+        log lvlError, "Failed to create SDL image texture: ", sdl3.getError()
+        return LoadedImage()
+      let rowBytes = pixels.w.int * 4
+      var transferInfo = GPUTransferBufferCreateInfo(
+        usage: GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+        size: (rowBytes * pixels.h.int).uint32, props: 0)
+      let transfer = createGPUTransferBuffer(self.gpu, transferInfo.addr)
+      if transfer == nil:
+        releaseGPUTexture(self.gpu, texture)
+        log lvlError, "Failed to create image transfer buffer: ", sdl3.getError()
+        return LoadedImage()
+      let mapped = cast[ptr UncheckedArray[uint8]](mapGPUTransferBuffer(self.gpu, transfer, true))
+      if mapped == nil:
+        releaseGPUTransferBuffer(self.gpu, transfer)
+        releaseGPUTexture(self.gpu, texture)
+        return LoadedImage()
+      for row in 0 ..< pixels.h.int:
+        copyMem(mapped[row * rowBytes].addr, pixels.pixels[row * pixels.pitch].addr, rowBytes)
+      unmapGPUTransferBuffer(self.gpu, transfer)
+      let cmd = acquireGPUCommandBuffer(self.gpu)
+      if cmd == nil:
+        releaseGPUTransferBuffer(self.gpu, transfer)
+        releaseGPUTexture(self.gpu, texture)
+        return LoadedImage()
+      let copyPass = beginGPUCopyPass(cmd)
+      var src = GPUTextureTransferInfo(transfer_buffer: transfer, offset: 0,
+        pixels_per_row: pixels.w.uint32, rows_per_layer: pixels.h.uint32)
+      var dst = GPUTextureRegion(texture: texture, mip_level: 0, layer: 0,
+        x: 0, y: 0, z: 0, w: pixels.w.uint32, h: pixels.h.uint32, d: 1)
+      uploadToGPUTexture(copyPass, src.addr, dst.addr, false)
+      endGPUCopyPass(copyPass)
+      discard submitGPUCommandBuffer(cmd)
+      releaseGPUTransferBuffer(self.gpu, transfer)
+      return LoadedImage(image: cast[UiImageId](texture), width: surface.w.int, height: surface.h.int)
+    except CatchableError as e:
+      log lvlError, "Failed to load image: ", e.msg
+      return LoadedImage()
+
+  proc destroyImageSdlPlatform(self: SdlPlatform, image: UiImageId) {.gcsafe, raises: [].} =
+    if self.gpu != nil:
+      releaseGPUTexture(self.gpu, cast[GPUTexture](image))
 
   {.pop: raises.}
   {.pop: gcsafe.}
@@ -1976,6 +2164,8 @@ when implModule:
     res.focusWindowImpl = proc(self: Platform) = self.SdlPlatform.focusWindowSdlPlatform()
     res.setClipboardTextImpl = proc(self: Platform, str: string) = self.SdlPlatform.setClipboardTextSdlPlatform(str)
     res.getClipboardTextImpl = proc(self: Platform): Future[Option[string]] {.async: (raises: [])} = self.SdlPlatform.getClipboardTextSdlPlatform().await
+    res.loadImageImpl = proc(self: Platform, data: string): LoadedImage = self.SdlPlatform.loadImageSdlPlatform(data)
+    res.destroyImageImpl = proc(self: Platform, image: UiImageId) = self.SdlPlatform.destroyImageSdlPlatform(image)
     res.setTitleImpl = proc(self: Platform, title: string) = self.SdlPlatform.setTitleSdlPlatform(title)
     res.shouldRenderImpl = proc(self: Platform): bool = self.SdlPlatform.shouldRenderSdlPlatform()
     res.beginNuiFrameImpl = proc(self: Platform) = self.SdlPlatform.beginNuiFrameSdlPlatform()

@@ -71,6 +71,16 @@ type
   EndNuiFrameImpl* = proc(self: Platform) {.gcsafe, raises: [].}
   BuildSettingsImpl* = proc(self: Platform, builder: var UiBuilder) {.gcsafe, raises: [].}
 
+  LoadedImage* = object
+    ## A decoded image uploaded to the platform. `image` is a `UiImageId` that
+    ## can be used in `CmdImage` render commands; 0 means loading failed.
+    image*: UiImageId
+    width*: int
+    height*: int
+
+  LoadImageImpl* = proc(self: Platform, data: string): LoadedImage {.gcsafe, raises: [].}
+  DestroyImageImpl* = proc(self: Platform, image: UiImageId) {.gcsafe, raises: [].}
+
   Platform* = ref object of RootObj
     nui*: UiBuilder
     redrawEverything*: bool
@@ -129,6 +139,8 @@ type
     beginNuiFrameImpl*: BeginNuiFrameImpl
     endNuiFrameImpl*: EndNuiFrameImpl
     buildSettingsImpl*: BuildSettingsImpl
+    loadImageImpl*: LoadImageImpl
+    destroyImageImpl*: DestroyImageImpl
 
   PlatformService* = ref object of Service
     platform*: Platform
@@ -270,6 +282,17 @@ proc beginNuiFrame*(self: Platform) =
 proc endNuiFrame*(self: Platform) =
   if self.endNuiFrameImpl != nil:
     self.endNuiFrameImpl(self)
+
+proc loadImage*(self: Platform, data: string): LoadedImage =
+  ## Decode an image file's bytes and upload it as a texture usable in `CmdImage`.
+  ## Must be called on the main thread. Returns a zero `image` if unsupported/failed.
+  if self.loadImageImpl != nil:
+    return self.loadImageImpl(self, data)
+  return LoadedImage()
+
+proc destroyImage*(self: Platform, image: UiImageId) =
+  if self.destroyImageImpl != nil and image.uint64 != 0:
+    self.destroyImageImpl(self, image)
 
 include misc/dynlib_export
 
