@@ -2851,8 +2851,16 @@ when implModule:
     self.updateNextPossibleInputs()
 
   proc handleDropFile*(self: App, path, content: string) =
-    let document = self.editors.createDocument("text", path, load = false, %%*{})
-    document.getTextComponent().get.content = content
+    let path = self.vfs.normalize(path)
+    # Use the factory-selected open path so image files get an image document/editor
+    # (the image factory outranks the catch-all text factory) instead of always text.
+    let document = self.editors.getOrOpenDocument(path, load = content.len == 0).getOr:
+      log lvlError, &"[handleDropFile] Failed to open dropped file '{path}'"
+      return
+    if content.len > 0 and document.getTextComponent().getSome(text):
+      text.content = content
+    elif document.requiresLoad:
+      document.load()
     discard self.layout.createAndAddView(document)
 
   proc changeAnimationSpeed*(self: App, factor: float) =
