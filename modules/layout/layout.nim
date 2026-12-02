@@ -43,6 +43,7 @@ proc layoutServiceOpenFile(self: LayoutService, path: string, slot: string = "",
 proc layoutServiceIsViewVisible(self: LayoutService, view: View): bool
 proc layoutServiceTryActivateEditor(self: LayoutService, editor: DocumentEditor)
 proc layoutServiceTryActivateView(self: LayoutService, view: View)
+proc layoutServiceAdjacentView(self: LayoutService, view: View): View
 proc layoutServiceNewEditorView(editor: DocumentEditor, document: Document, id: Option[Id] = Id.none): EditorView
 proc layoutServiceGetActiveEditor(self: LayoutService, includeCommandLine: bool = true, includePopups: bool = true): Option[DocumentEditor]
 proc layoutServiceShowEditor(self: LayoutService, editorId: EditorId, slot: string = "", focus: bool = true)
@@ -109,6 +110,7 @@ proc promptString*(self: LayoutService, title: string = ""): Future[Option[strin
 proc prompt*(self: LayoutService, choices: seq[string], title: string = ""): Future[Option[string]] {.gcsafe, async: (raises: [])} = await layoutServicePrompt(self, choices, title)
 proc tryActivateEditor*(self: LayoutService, editor: DocumentEditor) = layoutServiceTryActivateEditor(self, editor)
 proc tryActivateView*(self: LayoutService, view: View) = layoutServiceTryActivateView(self, view)
+proc adjacentView*(self: LayoutService, view: View): View = layoutServiceAdjacentView(self, view)
 proc newEditorView*(editor: DocumentEditor, document: Document, id: Option[Id] = Id.none): EditorView = layoutServiceNewEditorView(editor, document, id)
 proc getActiveEditor*(self: LayoutService, includeCommandLine: bool = true, includePopups: bool = true): Option[DocumentEditor] = layoutServiceGetActiveEditor(self, includeCommandLine, includePopups)
 proc showEditor*(self: LayoutService, editorId: EditorId, slot: string = "", focus: bool = true) = layoutServiceShowEditor(self, editorId, slot, focus)
@@ -745,6 +747,18 @@ when implModule:
       self.recordFocusHistoryEntry(prevActiveView)
 
     self.platform.requestRender()
+
+  proc layoutServiceAdjacentView(self: LayoutService, view: View): View =
+    let self = self.LayoutServiceImpl
+    if not self.isViewVisible(view):
+      return nil
+    self.tryActivateView(view)
+    if self.tryGetCurrentView().get(nil) != view:
+      return nil
+    for candidate in [self.layout.tryGetViewRight(), self.layout.tryGetViewLeft(),
+        self.layout.tryGetViewDown(), self.layout.tryGetViewUp()]:
+      if candidate != nil and candidate != view and self.isViewVisible(candidate):
+        return candidate
 
   proc layoutServiceTryActivateEditor(self: LayoutService, editor: DocumentEditor) =
     let self = self.LayoutServiceImpl

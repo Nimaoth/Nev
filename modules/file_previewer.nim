@@ -1,4 +1,4 @@
-#use vfs_service workspace
+#use vfs_service workspace layout
 import document_editor
 import previewer
 import vfs, service
@@ -16,10 +16,11 @@ proc editor*(self: Previewer): DocumentEditor = filePreviewerEditor(self)
 when implModule:
   import std/[tables, json, options, strformat, strutils]
   import nimsumtree/[rope]
-  import misc/[util, custom_logger, delayed_task, custom_async, myjsonutils, array_set, jsonex, rope_utils]
+  import misc/[util, custom_logger, delayed_task, custom_async, myjsonutils, array_set, jsonex, rope_utils, id, event]
   import scripting_api except DocumentEditor, TextDocumentEditor, AstDocumentEditor
   import vcs, finder
   import document, text_component, move_component, text_editor_component, command_component
+  import view, layout/layout
   from nuigi import UiBuilder
 
   logCategory "file-previewer"
@@ -41,6 +42,10 @@ when implModule:
       currentStaged: bool
       currentDiff: bool
       currentLoadTask: Future[void]
+      customPreviewEditor: DocumentEditor
+      customPreviewView: EditorView
+      customPreviewPath: string
+      customPreviewDirtyHandle: Id
 
   proc filePreviewerEditor(self: Previewer): DocumentEditor =
     return self.FilePreviewer.editor
@@ -48,6 +53,7 @@ when implModule:
   proc filePreviewerDeinit*(self: Previewer) {.gcsafe, raises: [].}
   proc filePreviewerDelayPreview*(self: Previewer) {.gcsafe, raises: [].}
   proc filePreviewerPreviewItem*(self: Previewer, item: FinderItem, editor: DocumentEditor) {.gcsafe, raises: [].}
+  proc filePreviewerPreviewItemView*(self: Previewer, item: FinderItem): View {.gcsafe, raises: [].}
 
   proc newFilePreviewer*(vfs: VFS, services: Services, openNewDocuments: bool = false, reuseExistingDocuments: bool = true): Previewer =
     let res = FilePreviewer()
@@ -65,6 +71,7 @@ when implModule:
 
     res.editors.pinnedDocuments.incl res.tempDocument
     res.previewItemImpl = filePreviewerPreviewItem
+    res.previewItemImpl2 = filePreviewerPreviewItemView
     res.delayPreviewImpl = filePreviewerDelayPreview
     res.deinitImpl = filePreviewerDeinit
     res.renderNuiImpl = proc(self: Previewer, nui: var UiBuilder) =
@@ -74,9 +81,32 @@ when implModule:
 
     return res
 
+  proc closePreviewEditorDeferred(editors: DocumentEditorService, editor: DocumentEditor) {.async: (raises: []).} =
+    # Close on the next async poll, i.e. after the current frame has been
+    # rendered. Closing synchronously would release the document's GPU texture
+    # while render commands referencing it may still be pending, which crashes
+    # the renderer when switching between two image previews.
+    try:
+      await sleepAsync(0.milliseconds)
+    except CancelledError:
+      return
+    editors.closeEditor(editor)
+
+  proc closeCustomPreview(self: FilePreviewer) {.gcsafe, raises: [].} =
+    ## Destroys the editor/view created for a non-text preview, if any. The
+    ## underlying document is only closed if no other editor still uses it.
+    if self.customPreviewEditor.isNotNil:
+      self.customPreviewEditor.onMarkedDirty.unsubscribe(self.customPreviewDirtyHandle)
+      asyncSpawn closePreviewEditorDeferred(self.editors, self.customPreviewEditor)
+    self.customPreviewEditor = nil
+    self.customPreviewView = nil
+    self.customPreviewPath = ""
+
   proc filePreviewerDeinit*(self: Previewer) =
     let self = self.FilePreviewer
     logScope lvlInfo, &"[deinit] Destroying file previewer"
+
+    self.closeCustomPreview()
 
     self.editors.pinnedDocuments.excl self.tempDocument
 
@@ -103,9 +133,24 @@ when implModule:
     else:
       self.editors.getDocumentByPath(path)
 
-    if document.getSome(document):
-      log lvlInfo, &"[loadAsync] Show preview using existing document for '{path}'"
-      editor.setDocument(document)
+    if document.getSome(doc):
+      if doc.getTextComponent().isSome:
+        log lvlInfo, &"[loadAsync] Show preview using existing document for '{path}'"
+        editor.setDocument(doc)
+      else:
+        # Non-text document (e.g. an image): the preview editor is a text editor,
+        # so show a placeholder instead of loading the raw file content.
+        log lvlInfo, &"[loadAsync] Show placeholder preview for non-text document '{path}'"
+        if self.tempDocument.isNil or not self.tempDocument.isInitialized:
+          log lvlInfo, fmt"Discard file load of '{path}' because preview editor was destroyed"
+          return
+
+        if self.revision > revision or editor.currentDocument.isNil:
+          log lvlInfo, fmt"Discard file load of '{path}' because a newer one was requested"
+          return
+
+        self.tempDocument.getTextComponent().get.setFileAndContent(path, Rope.new("[No text preview available for this file type]"))
+        editor.setDocument(self.tempDocument)
 
     elif self.tempDocument.isNotNil:
       logScope lvlInfo, &"[loadAsync] Show preview using temp document for '{path}'"
@@ -190,9 +235,95 @@ when implModule:
     if self.triggerLoadTask.isNotNil and self.triggerLoadTask.isActive:
       self.triggerLoadTask.reschedule()
 
+  proc filePreviewerPreviewItemView*(self: Previewer, item: FinderItem): View =
+    ## Previews non-text files (e.g. images) by opening them through the document
+    ## factories and rendering the resulting editor in its own view. Returns nil
+    ## for text files and directories so the regular text preview is used instead.
+    let self = self.FilePreviewer
+
+    var path: string
+    var isFile = bool.none
+
+    let fileInfo = item.data.parseJson.jsonTo(VCSFileInfo, Joptions(allowExtraKeys: true)).some.catch: VCSFileInfo.none
+    if fileInfo.isSome:
+      path = fileInfo.get.path
+      isFile = true.some
+    else:
+      let infos = item.parsePathAndLocationFromItemData.getOr:
+        return nil
+      path = infos.path
+      isFile = infos.isFile
+
+    # Directories are previewed as text listings by the regular preview.
+    if isFile.isSome and not isFile.get:
+      self.closeCustomPreview()
+      return nil
+
+    # A file is not a text file if any non-text document factory can open it.
+    var isNonText = false
+    for factory in self.editors.getDocumentFactoriesForFile(path):
+      if factory.kind != "text":
+        isNonText = true
+        break
+
+    if not isNonText:
+      self.closeCustomPreview()
+      return nil
+
+    # The text preview editor is not used for non-text files, so don't let a
+    # pending text load run against a stale path.
+    if self.triggerLoadTask.isNotNil:
+      self.triggerLoadTask.pause()
+
+    # Reuse the preview if it already shows this file.
+    if self.customPreviewView.isNotNil and self.customPreviewPath == path:
+      return self.customPreviewView
+
+    self.closeCustomPreview()
+
+    var document = Document.none
+    var opened = false
+    if self.reuseExistingDocuments:
+      document = self.editors.getDocumentByPath(path)
+    if document.isNone:
+      document = self.editors.openDocument(path)
+      opened = true
+
+    let doc = document.getOr:
+      log lvlError, &"[previewItemView] Failed to open document for '{path}'"
+      return nil
+
+    if opened:
+      doc.usage = "temp-preview"
+
+    if doc.getTextComponent().isSome:
+      # The factory produced a text document after all; use the regular text
+      # preview. tryCloseDocument only closes it if no other editor uses it.
+      self.editors.tryCloseDocument(doc)
+      return nil
+
+    let editor = self.editors.createEditorForDocument(doc, %%*{
+      "usage": "preview",
+    }).getOr:
+      log lvlError, &"[previewItemView] Failed to create editor for '{path}'"
+      self.editors.tryCloseDocument(doc)
+      return nil
+
+    let view = newEditorView(editor, doc)
+    self.customPreviewEditor = editor
+    self.customPreviewView = view
+    self.customPreviewPath = path
+    self.customPreviewDirtyHandle = editor.onMarkedDirty.subscribe proc() {.gcsafe, raises: [].} =
+      view.markDirtyBase()
+
+    log lvlInfo, &"[previewItemView] Show non-text preview for '{path}'"
+    return view
+
   proc filePreviewerPreviewItem*(self: Previewer, item: FinderItem, editor: DocumentEditor) =
     let self = self.FilePreviewer
     # logScope lvlInfo, &"previewItem {item}"
+
+    self.closeCustomPreview()
 
     inc self.revision
     self.editor = editor

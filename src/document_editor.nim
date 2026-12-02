@@ -159,6 +159,7 @@ proc documentEditorCreateDocument*(self: DocumentEditorService, kind: string, pa
 proc documentEditorSetActive(self: DocumentEditor, newActive: bool)
 proc documentEditorGetOrOpenDocument(self: DocumentEditorService, path: string, load: bool = true, id = Id.none): Option[Document] {.gcsafe, raises: [].}
 proc documentEditorAddDocumentFactory(self: DocumentEditorService, factory: DocumentFactory)
+proc documentEditorGetDocumentFactoriesForFile(self: DocumentEditorService, path: string): seq[DocumentFactory]
 proc documentEditorAddDocumentEditorFactory(self: DocumentEditorService, factory: DocumentEditorFactory)
 proc documentEditorGetExistingEditor(self: DocumentEditorService, path: string): Option[EditorId]
 proc documentEditorGetAllEditors(self: DocumentEditorService): seq[EditorId]
@@ -177,6 +178,7 @@ proc documentEditorUnregisterEditor(self: DocumentEditorService, editor: Documen
 proc createDocument*(self: DocumentEditorService, kind: string, path: string, load: bool, options: JsonNodeEx = nil, id = Id.none): Document = documentEditorCreateDocument(self, kind, path, load, options, id)
 proc getOrOpenDocument*(self: DocumentEditorService, path: string, load = true, id = Id.none): Option[Document] = documentEditorGetOrOpenDocument(self, path, load, id)
 proc addDocumentFactory*(self: DocumentEditorService, factory: DocumentFactory) = documentEditorAddDocumentFactory(self, factory)
+proc getDocumentFactoriesForFile*(self: DocumentEditorService, path: string): seq[DocumentFactory] = documentEditorGetDocumentFactoriesForFile(self, path)
 proc addDocumentEditorFactory*(self: DocumentEditorService, factory: DocumentEditorFactory) = documentEditorAddDocumentEditorFactory(self, factory)
 proc getExistingEditor*(self: DocumentEditorService, path: string): Option[EditorId] = documentEditorGetExistingEditor(self, path)
 proc getAllEditors*(self: DocumentEditorService): seq[EditorId] = documentEditorGetAllEditors(self)
@@ -308,6 +310,13 @@ when implModule:
   proc documentEditorAddDocumentFactory(self: DocumentEditorService, factory: DocumentFactory) =
     self.documentFactories.add(factory)
     self.documentFactories.sort(proc(a, b: DocumentFactory): int = cmp(a.priority, b.priority), Descending)
+
+  proc documentEditorGetDocumentFactoriesForFile(self: DocumentEditorService, path: string): seq[DocumentFactory] =
+    ## Returns all document factories that can open the given file, ordered by
+    ## descending priority (the same order used when opening a document).
+    for factory in self.documentFactories:
+      if factory.canOpenFile(path):
+        result.add factory
 
   proc documentEditorAddDocumentEditorFactory(self: DocumentEditorService, factory: DocumentEditorFactory) =
     self.editorFactories.add(factory)

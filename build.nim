@@ -274,7 +274,16 @@ proc buildDirtyModules(modules: Table[string, ModuleInfo]) =
             &"-d:feat{f}"
       let allFeatures = features.join(" ")
       let opt = if not debug or name == "text" or name == "profiler" or name == "sdl_platform": "speed" else: "none"
-      let cmd = &"{nimCompiler.quoteShell} c --colors:on --hints:off -o:native_plugins/{name}.dll --nimcache:nimcache/{name} --app:lib -d:useDynlib -d:nevModuleName={name} -d:nevDeps={dependenciesStr} {allFeatures} --path:modules --cc:clang --passC:-Wno-incompatible-function-pointer-types --passL:-ladvapi32.lib --passL:-luser32.lib --passC:-std=gnu11 --opt:{opt} --lineDir:off -d:mallocImport -d:exposeScriptingApi=true {m.path}"
+      # Modules must link the same static FreeType as the executable. Loading the
+      # shipped libfreetype.dll instead gives a FreeType binary whose struct layout
+      # differs from nuigi's vendored headers, so FT_Render_Glyph fails and the font
+      # atlas stays empty (invisible text) in dynamic builds.
+      let freetypeLib = "nimcache" / "nuigi-static" / "libs" / "freetype.lib"
+      let freetypeArgs = if fileExists(freetypeLib):
+          " -d:freetypeStatic --passL:" & freetypeLib.absolutePath.quoteShell
+        else:
+          ""
+      let cmd = &"{nimCompiler.quoteShell} c --colors:on --hints:off -o:native_plugins/{name}.dll --nimcache:nimcache/{name} --app:lib -d:useDynlib -d:nevModuleName={name} -d:nevDeps={dependenciesStr} {allFeatures} --path:modules --cc:clang --passC:-Wno-incompatible-function-pointer-types --passL:-ladvapi32.lib --passL:-luser32.lib --passC:-std=gnu11 --opt:{opt} --lineDir:off -d:mallocImport -d:exposeScriptingApi=true{freetypeArgs} {m.path}"
       if parallel:
         while cmds.len >= 10:
           for i in countdown(cmds.high, 0):

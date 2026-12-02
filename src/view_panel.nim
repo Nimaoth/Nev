@@ -90,7 +90,14 @@ proc reuseViewPanel(builder: var UiBuilder, active, showHeader: bool,
     storage.textStyles = @[]
     for style in builder.themeTextStyles:
       storage.textStyles.add style
-  builder.reuseCachedNode(dirty)
+  # LCD subpixel text inside the cache needs an opaque destination behind all
+  # text. The root panel fill covers the whole subtree (header and content
+  # composite on top of it), so a fully opaque panel color satisfies the
+  # opaque-cache assertion; rounded-corner texels stay outside the padded text.
+  # Nuigi repaints the cache when the assertion or the global LCD state changes.
+  let panelStyle = if active: UiStyleIndexPanelActive else: UiStyleIndexPanel
+  let opaqueLcd = builder.themeStyle(panelStyle)[].fillColor.a >= 1.0'f32
+  builder.reuseCachedNode(dirty, opaqueLcd)
 
 proc withConfiguredViewPanelSettings(config: ConfigStore,
     options: ViewPanelOptions): ViewPanelOptions =
