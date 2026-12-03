@@ -1,4 +1,4 @@
-import std/[options, strutils, sugar, sequtils]
+import std/[math, options, strutils, sugar, sequtils]
 import vmath, bumpy, chroma
 import misc/[util, custom_logger, disposable_ref]
 import platform
@@ -171,11 +171,12 @@ proc selectorPopupCreateUINui*(self: SelectorPopupImpl, nui: var UiBuilder) =
 
         nui.node("selector-popup-body"):
           discard nui.fillX().fillY()
+          let bodyWidth = max(0.0'f32, nui.currentNode.size.x -
+            2 * nui.nodeStyle(nui.currentNode).paddingX)
+          let previewSplit = round(bodyWidth * (1.0'f32 - previewScale))
           nui.node("selector-popup-left"):
             if showPreview:
-              discard nui.anchors(0.0'f32, 0.0'f32,
-                1.0'f32 - previewScale, 1.0'f32).offsets(0, 0, -2, 0)
-                .finishAnchors()
+              discard nui.width(max(0.0'f32, previewSplit - 2)).fillY()
             else:
               discard nui.fillX().fillY()
             nui.layoutVertical("selector-popup-content"):
@@ -240,8 +241,8 @@ proc selectorPopupCreateUINui*(self: SelectorPopupImpl, nui: var UiBuilder) =
 
           if showPreview:
             nui.node("selector-popup-preview"):
-              discard nui.anchors(1.0'f32 - previewScale, 0.0'f32,
-                1.0'f32, 1.0'f32).offsets(2, 0, 0, 0).finishAnchors()
+              discard nui.position(previewSplit + 2, 0)
+                .width(max(0.0'f32, bodyWidth - previewSplit - 2)).fillY()
                 .styleIndex(UiStyleIndexPanel).fillBackground().backendPadding(4)
                 .maskChildren()
               if self.previewView != nil:
@@ -268,6 +269,12 @@ proc selectorPopupCreateUINui*(self: SelectorPopupImpl, nui: var UiBuilder) =
       nui.node("selector-popup"):
         let insetX = max(0.0'f32, (1.0'f32 - self.scale.x.float32) * 0.5'f32)
         let insetY = max(0.0'f32, (1.0'f32 - self.scale.y.float32) * 0.5'f32)
+        let parent = nui.currentParent
+        let parentStyle = nui.nodeStyle(parent)
+        let availableWidth = max(0.0'f32, parent.size.x - 2 * parentStyle.paddingX)
+        let availableHeight = max(0.0'f32, parent.size.y - 2 * parentStyle.paddingY)
+        let left = round(availableWidth * insetX)
+        let right = round(availableWidth * (1.0'f32 - insetX))
         if not showPreview and self.sizeToContentY:
           let titleHeight = rowHeight
           let desiredHeight = titleHeight + editorHeight +
@@ -275,12 +282,13 @@ proc selectorPopupCreateUINui*(self: SelectorPopupImpl, nui: var UiBuilder) =
           let maxHeight = max(rowHeight,
             nui.frame.nodes[0].size.y * self.scale.y.float32)
           let popupHeight = min(desiredHeight, maxHeight)
-          discard nui.anchors(insetX, 0.5'f32, 1.0'f32 - insetX, 0.5'f32)
-            .offsets(0, -popupHeight * 0.5'f32, 0, popupHeight * 0.5'f32)
-            .finishAnchors()
+          let top = round((availableHeight - popupHeight) * 0.5'f32)
+          let bottom = round((availableHeight + popupHeight) * 0.5'f32)
+          discard nui.position(left, top).size(right - left, bottom - top)
         else:
-          discard nui.anchors(insetX, insetY, 1.0'f32 - insetX,
-            1.0'f32 - insetY).finishAnchors()
+          let top = round(availableHeight * insetY)
+          let bottom = round(availableHeight * (1.0'f32 - insetY))
+          discard nui.position(left, top).size(right - left, bottom - top)
         discard nui.styleIndex(UiStyleIndexMenu).fillBackground().backendPadding(4, 1)
           .maskChildren()
         buildPopupContents()
