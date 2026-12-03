@@ -100,16 +100,16 @@
     (setting font-family-bold-italic "string" "app://fonts/DejaVuSansMono-BoldOblique.ttf"
       "Full path to the monospace bold italic font file.")
 
-    (setting ui-font-family "string" "app://fonts/Ubuntu/Ubuntu-Regular.ttf"
+    (setting ui-font-family "string" "app://fonts/Noto_Sans/static/NotoSans-Regular.ttf"
       "Full path to the regular UI font file.")
 
-    (setting ui-font-family-bold "string" "app://fonts/Ubuntu/Ubuntu-Bold.ttf"
+    (setting ui-font-family-bold "string" "app://fonts/Noto_Sans/static/NotoSans-Bold.ttf"
       "Full path to the bold UI font file.")
 
-    (setting ui-font-family-italic "string" "app://fonts/Ubuntu/Ubuntu-Italic.ttf"
+    (setting ui-font-family-italic "string" "app://fonts/Noto_Sans/static/NotoSans-Italic.ttf"
       "Full path to the italic UI font file.")
 
-    (setting ui-font-family-bold-italic "string" "app://fonts/Ubuntu/Ubuntu-BoldItalic.ttf"
+    (setting ui-font-family-bold-italic "string" "app://fonts/Noto_Sans/static/NotoSans-BoldItalic.ttf"
       "Full path to the bold italic UI font file.")
 
     (setting which-key-delay "int" 250
