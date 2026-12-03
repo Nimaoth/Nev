@@ -42,6 +42,10 @@ const releaseLinux = &"nev-{version}-x86_64-unknown-linux-gnu"
 const releaseLinuxMusl = &"nev-{version}-x86_64-unknown-linux-musl"
 
 proc copySharedFilesTo(dir: string) =
+  mkDir dir / "assets"
+  for shader in ["basic.vert.dxil", "basic.frag.dxil",
+      "basic.vert.spv", "basic.frag.spv"]:
+    cpFile2 "assets" / shader, dir / "assets"
   cpDir2 "config", dir
   cpDir2 "fonts", dir
   cpDir2 "languages", dir
