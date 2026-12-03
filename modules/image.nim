@@ -18,7 +18,7 @@ when implModule:
   from nuigi import UiBuilder, UiImageId, UiRenderCommand, CmdImage, UiStyleIndex, UiTextStyleIndex,
     layoutHorizontalReverse, node, text, textStyleIndex, fit, fitY, fillX, fillY,
     size, anchors, pivot, offsets, finishAnchors, customRenderCommands, nodeStyle, rgba, MouseLeft,
-    absoluteNodePos, currentNodeIndex, maskChildren, TextureSamplerMode, enqueueNextFrame
+    absoluteNodePos, currentNodeIndex, maskChildren, scrollable, TextureSamplerMode, enqueueNextFrame, `==`
   from nuigi/widgets import button
 
   {.push gcsafe.}
@@ -284,7 +284,7 @@ when implModule:
           nui.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} = self.zoomActual())
       do:
         # Clip zoomed/panned image to the body so it can't spill over the header.
-        discard nui.maskChildren()
+        discard nui.maskChildren().scrollable()
         if doc == nil or doc.requiresLoad or doc.isLoadingAsync:
           nui.node:
             discard nui.fit().textStyleIndex(int(UiStyleIndexDefaultText)).text("Loading image...")
@@ -317,7 +317,7 @@ when implModule:
             let inside = mouseRel.x >= 0 and mouseRel.y >= 0 and
               mouseRel.x <= avail.x and mouseRel.y <= avail.y
             if inside:
-              if input.wheel.y != 0:
+              if nui.previousOutput.scrolledId == nui.currentNode.id and input.wheel.y != 0:
                 self.zoomAt(pow(zoomStep, input.wheel.y), mouseRel, avail)
               if MouseLeft in input.mousePressed:
                 if input.mouseClickCount >= 2:
