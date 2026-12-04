@@ -9,6 +9,8 @@ It combines ideas from Neovim, Helix, and Zed with builtin developer tools like 
 
 **I'm developing Nev for fun and only work on it in my free time. Use at your own risk!**
 
+There is an [Online Demo](https://nimaoth.github.io/Nev/), but keep in mind that some features don't work, and performance is worse.
+
 ## Table of Contents
 
 - [Features](#features)
