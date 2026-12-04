@@ -17,9 +17,9 @@ when implModule:
     fillX, fillY, fit, fitY, fillBackground, styleIndex, textStyleIndex,
     text, padding, gap, layoutVertical, layoutHorizontal,
     layoutHorizontalReverse, node, wasClicked, size, alignCenter,
-    UiBackendType, absoluteNodePosPrev, previousNodeIndex, svg, themeTextStyle,
+    UiBackendType, svg, themeTextStyle,
     height, currentNode, UiColor, rgba
-  from nuigi/widgets import button, menu, menuItem, tableColumnFill,
+  from nuigi/widgets import button, tableColumnFill,
     tableColumnFit
   import nuigi/widgets/tree_table
 
@@ -33,6 +33,7 @@ when implModule:
     VirtualFileSystemEntry = object
       name: string
       kind: FileKind
+      fullPath: string
 
     VirtualFileSystemCursorCache = ref object
       vfs: VFS
@@ -57,9 +58,10 @@ when implModule:
       workspace: Workspace
       vfs: VFS
       cursor: VirtualFileSystemCursor
+      cursorVersion: int
       rootPath: string
       root: FileExplorerRoot = WorkspaceRoot
-      rootMenuOpen: bool
+      rootFolders: seq[string]
 
   var gFileExplorerView: FileExplorerView
 
@@ -217,7 +219,7 @@ when implModule:
       index: int): VirtualFileSystemCursorLocation =
     VirtualFileSystemCursorLocation(
       parent: parent,
-      fullPath: parent.fullPath // entry.name,
+      fullPath: if entry.fullPath.len > 0: entry.fullPath else: parent.fullPath // entry.name,
       parentPath: parent.fullPath,
       fieldName: entry.name,
       path: pathWithIndex(parent.path, index),
@@ -298,11 +300,13 @@ when implModule:
     let entries = cursor.cache.requestListing(cursor.fullPath)
     var foundIndex = -1
     if expected.index >= 0 and expected.index < entries[].len and
-        entries[][expected.index].name == expected.fieldName:
+        cursor.listedChild(cursor.location, entries[][expected.index],
+          expected.index).fullPath == expected.fullPath:
       foundIndex = expected.index
     else:
       for index, entry in entries[]:
-        if entry.name == expected.fieldName and entry.kind == expected.kind:
+        if cursor.listedChild(cursor.location, entry, index).fullPath ==
+            expected.fullPath and entry.kind == expected.kind:
           foundIndex = index
           break
     if foundIndex < 0:
@@ -371,40 +375,43 @@ when implModule:
     of VirtualFileSystemRoot:
       result = ""
     of WorkspaceRoot:
-      if view.workspace != nil and view.workspace.getWorkspacePath().len > 0:
-        return "ws0://"
-      try:
-        result = getCurrentDir()
-      except OSError:
-        result = "."
+      result = "file-explorer-workspaces://"
 
-  proc workspaceDisplayName(view: FileExplorerView): string =
+  proc workspaceFolderPaths(view: FileExplorerView): seq[string] =
     if view.workspace != nil:
-      let workspacePath = view.workspace.getWorkspacePath()
-      if workspacePath.len > 0:
-        let name = workspacePath.splitPath.tail
-        if name.len > 0:
-          return name
-    result = "Workspace"
+      result.add view.workspace.path
+      result.add view.workspace.additionalPaths
 
   proc selectedRootDisplayName(view: FileExplorerView): string =
     case view.root
     of VirtualFileSystemRoot:
       result = "Virtual File System"
     of WorkspaceRoot:
-      result = view.workspaceDisplayName()
+      result = "Workspaces"
 
   proc resetCursor(view: FileExplorerView) =
     let root = view.selectedRootPath()
     view.rootPath = root
+    inc view.cursorVersion
+    view.rootFolders = view.workspaceFolderPaths()
     view.cursor = virtualFileSystemCursor(
       view.vfs,
       root,
       view.selectedRootDisplayName(),
       proc() {.gcsafe, raises: [].} = view.markDirty())
+    if view.root == WorkspaceRoot:
+      var entries: seq[VirtualFileSystemEntry]
+      for index, path in view.rootFolders:
+        if path.len == 0:
+          continue
+        let name = path.normalizedPath.splitPath.tail
+        entries.add VirtualFileSystemEntry(
+          name: if name.len > 0: name else: path,
+          kind: FileKind.Directory,
+          fullPath: "ws" & $index & "://")
+      view.cursor.cache.listings[root] = entries
 
   proc selectRoot(view: FileExplorerView, root: FileExplorerRoot) =
-    view.rootMenuOpen = false
     if view.root == root:
       return
     view.root = root
@@ -468,18 +475,9 @@ when implModule:
     {.cast(gcsafe).}:
       self.resetDirty()
       let root = self.selectedRootPath()
-      if self.cursor == nil or self.rootPath != root:
+      if self.cursor == nil or self.rootPath != root or
+          self.rootFolders != self.workspaceFolderPaths():
         self.resetCursor()
-
-      template rootMenuItem(label: string, root: FileExplorerRoot) =
-        nui.menuItem:
-          nui.node:
-            discard nui.fillX().fitY().backendPadding(1)
-              .textStyleIndex(int(UiStyleIndexMenuItemText)).text(label)
-        do:
-          discard
-        do:
-          self.selectRoot(root)
 
       nui.viewPanel("file-explorer", self.active, true,
           getServiceChecked(ConfigService).runtime,
@@ -491,22 +489,14 @@ when implModule:
           discard nui.fillX().fitY().backendGap(4)
           if nui.button("Refresh"):
             self.fileExplorerRefresh()
-          let rootMenuButtonIndex = nui.frame.nodes.len
-          if nui.button("…"):
-            self.rootMenuOpen = not self.rootMenuOpen
-          let rootMenuButtonNode = nui.frame.nodes[rootMenuButtonIndex]
-          let rootMenuPosition = nui.absoluteNodePosPrev(
-            rootMenuButtonNode.id, rootMenuButtonIndex)
-          nui.menu(self.rootMenuOpen,
-              rootMenuPosition.x,
-              rootMenuPosition.y + rootMenuButtonNode.size.y):
-            rootMenuItem("Virtual File System", VirtualFileSystemRoot)
-            rootMenuItem("Workspace", WorkspaceRoot)
+          if nui.button(if self.root == WorkspaceRoot: "Show VFS" else: "Show Workspaces"):
+            self.selectRoot(if self.root == WorkspaceRoot:
+              VirtualFileSystemRoot else: WorkspaceRoot)
       do:
         if nui.wasClicked(includeChildren = true):
           getServiceChecked(LayoutService).tryActivateView(self)
 
-        nui.layoutVertical("file-explorer-tree"):
+        nui.layoutVertical("file-explorer-tree-" & $self.cursorVersion):
           discard nui.fillX().fillY()
           if self.cursor != nil:
             var options = defaultTreeTableOptions()
@@ -514,7 +504,7 @@ when implModule:
               tableColumnFill(),
               tableColumnFit(),
             ]
-            options.hideRoot = false
+            options.hideRoot = self.root == WorkspaceRoot
             options.showIndentationLines = true
             options.highlightHoveredRow = true
             options.expandCollapseButtons = false
