@@ -138,11 +138,11 @@ when implModule:
         let point = hint.hint.location.toPoint
         let bias = hint.hint.getBias
         if hint.hint.paddingLeft:
-          overlaysToAdd.add (point...point, " " & hint.hint.label, "comment", bias, 0, OverlayRenderLocation.Inline)
+          overlaysToAdd.add (point...point, " " & hint.hint.label, "comment", bias, 0'i64, OverlayRenderLocation.Inline)
         elif hint.hint.paddingRight:
-          overlaysToAdd.add (point...point, hint.hint.label & " ", "comment", bias, 0, OverlayRenderLocation.Inline)
+          overlaysToAdd.add (point...point, hint.hint.label & " ", "comment", bias, 0'i64, OverlayRenderLocation.Inline)
         else:
-          overlaysToAdd.add (point...point, hint.hint.label, "comment", bias, 0, OverlayRenderLocation.Inline)
+          overlaysToAdd.add (point...point, hint.hint.label, "comment", bias, 0'i64, OverlayRenderLocation.Inline)
 
       if overlaysToAdd.len > 0:
         if self.overlayId.isNone:

@@ -21,6 +21,8 @@ when implModule:
   import misc/[custom_async, custom_logger, myjsonutils, util, custom_regex]
   import command_service, vfs_config, app_options
   import vfs_local
+  when defined(emscripten):
+    import vfs_embedded
 
   logCategory "vfs-service"
 
@@ -45,12 +47,18 @@ when implModule:
     self.vfs.mount("", newVFS())
     self.vfs.mount("local://", localVfs2)
     self.vfs.mount("", newVFSLink(localVfs2, ""))
-    self.vfs.mount("app://", newVFSLink(localVfs2, getAppDir().normalizeNativePath))
+    when defined(emscripten):
+      self.vfs.mount("app://", newVFSEmbedded())
+    else:
+      self.vfs.mount("app://", newVFSLink(localVfs2, getAppDir().normalizeNativePath))
     self.vfs.mount("data://", newVFSLink(localVfs2, getDataDir().normalizeNativePath // "Nev"))
     self.vfs.mount("config://", newVFSLink(localVfs2, getConfigDir().normalizeNativePath // "Nev"))
     self.vfs.mount("cache://", newVFSLink(localVfs2, getCacheDir().normalizeNativePath // "Nev"))
     self.vfs.mount("state://", newVFSLink(localVfs2, getStateDir().normalizeNativePath // "Nev"))
-    self.vfs.mount("unsaved://", newVFSLink(self.vfs.getVFS("app://", 1).vfs, "unsaved"))
+    when defined(emscripten):
+      self.vfs.mount("unsaved://", newVFSInMemory())
+    else:
+      self.vfs.mount("unsaved://", newVFSLink(self.vfs.getVFS("app://", 1).vfs, "unsaved"))
     self.vfs.mount("temp://", newVFSLink(localVfs2, getTempDir().normalizeNativePath))
     self.vfs.mount("settings://", newVFSConfig())
     let edVFs = newVFSInMemory()
@@ -62,7 +70,8 @@ when implModule:
   !*.json
   """
 
-    localVfs2.cacheDir(self.localizePath("app://config"), ignore)
+    when not defined(emscripten):
+      localVfs2.cacheDir(self.localizePath("app://config"), ignore)
 
     let homeDir = getHomeDir().normalizePathUnix.catch:
       log lvlError, &"Failed to get home directory: {getCurrentExceptionMsg()}"

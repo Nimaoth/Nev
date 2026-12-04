@@ -11,7 +11,10 @@ include ../../modules/text/widget_builder_text_document
 {.pop.}
 {.pop.}
 
-import std/[unittest, importutils, sequtils]
+import std/[unittest, importutils, sequtils, json, tables, options, strutils]
+import text/text_editor {.all.}
+from scripting_api as api import nil
+import command_service, command_component
 import nuigi/core/vecmath as nuiMath
 import nuigi/core/array_view
 import text_component, inlay_hint_component
@@ -264,3 +267,35 @@ suite "Text editor whole-root cache":
     check not f.cached
     check f.editor.textEditorComponent.nuiPendingScrollDeltaY == 0
     f.builder.clearWidgetCaches()
+
+suite "64-bit editor IDs":
+  test "text editor JSON preserves the generation bits":
+    let original = api.TextDocumentEditor(id: 4294967296'u64)
+    let encoded = original.toJson()
+    check encoded["id"].getBiggestInt == 4294967296'i64
+    var decoded: api.TextDocumentEditor
+    decoded.fromJsonHook(encoded)
+    check decoded.id == original.id
+
+  test "typed command arguments preserve distinct ID generation bits":
+    let arguments = newJexArray()
+    arguments.add newJexInt(4294967296'i64)
+    let id = getArg[EditorIdNew](arguments, nil, 0, "editor")
+    check id.uint64 == 4294967296'u64
+    check newJInt(4294967296'i64).jsonTo(EditorIdNew).uint64 == id.uint64
+
+  test "active commands receive the full editor ID as context":
+    let commands = CommandServiceImpl(services: Services())
+    commands.commands["text.capture-id"] = command_service.Command(
+      name: "capture-id",
+      active: true,
+      execute: proc(args: string): string {.gcsafe, raises: [CatchableError].} = args,
+    )
+    let editor = TextDocumentEditor(
+      id: 4294967296'u64.EditorIdNew,
+      commands: commands,
+      commandComponent: CommandComponent(),
+    )
+    let response = editor.textEditorHandleAction("capture-id", "", record = false)
+    require response.isSome
+    check response.get.getStr.strip == $editor.id

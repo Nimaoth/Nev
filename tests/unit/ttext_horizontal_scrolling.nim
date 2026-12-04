@@ -104,7 +104,7 @@ proc renderFrame(fixture: var HorizontalTextFixture, fitContentY = false,
 proc addHeightOverlay(fixture: var HorizontalTextFixture, overlayHeight: ref float32,
     row = 7) =
   let renderId = fixture.editor.decorations.addCustomRenderer(
-    proc(id: int, size: vmath.Vec2, localOffset: int,
+    proc(id: int64, size: vmath.Vec2, localOffset: int,
         builder: var UiBuilder): vmath.Vec2 {.gcsafe, raises: [].} =
       builder.node:
         discard builder.size(size.x, overlayHeight[])
@@ -113,7 +113,7 @@ proc addHeightOverlay(fixture: var HorizontalTextFixture, overlayHeight: ref flo
   let overlayId = overlays.allocateId().get
   let oldSnapshot = overlays.snapshot.clone()
   let patch = overlays.snapshot.addOverlay(point(row, 0)...point(row, 0),
-    " ", overlayId, renderId = renderId.uint64.int,
+    " ", overlayId, renderId = renderId.int64,
     location = overlay_map.OverlayRenderLocation.Below)
   overlays.onUpdated.invoke((overlays, oldSnapshot, patch, @[overlayId]))
 

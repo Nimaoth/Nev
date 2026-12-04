@@ -20,7 +20,7 @@ when implModule:
   proc fromJsonExHook*(t: var TextDocumentEditor, jsonNode: JsonNodeEx) =
     if getServices().getService(DocumentEditorService).getSome(editors):
       if jsonNode.kind == JInt:
-        if editors.getEditor(jsonNode.getInt().EditorIdNew).getSome(editor):
+        if editors.getEditor(jsonNode.getBiggestInt().EditorIdNew).getSome(editor):
           if editor of TextDocumentEditor:
             t = editor.TextDocumentEditor
             return

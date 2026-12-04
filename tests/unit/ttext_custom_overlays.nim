@@ -42,7 +42,7 @@ proc newOverlayFixture(): OverlayFixture =
 
 proc addTestOverlay(fixture: var OverlayFixture,
     location: overlay_map.OverlayRenderLocation, height: float32): CustomRendererId =
-  let renderer = proc(id: int, size: vmath.Vec2, localOffset: int,
+  let renderer = proc(id: int64, size: vmath.Vec2, localOffset: int,
       builder: var UiBuilder): vmath.Vec2 {.gcsafe, raises: [].} =
     builder.node:
       discard builder.size(size.x, height)
@@ -52,7 +52,7 @@ proc addTestOverlay(fixture: var OverlayFixture,
   let overlayId = overlayMap.allocateId().get
   let oldSnapshot = overlayMap.snapshot.clone()
   let patch = overlayMap.snapshot.addOverlay(point(0, 0)...point(0, 0),
-    " ", overlayId, renderId = result.uint64.int, location = location)
+    " ", overlayId, renderId = result.int64, location = location)
   overlayMap.onUpdated.invoke((overlayMap, oldSnapshot, patch, @[overlayId]))
 
 proc render(fixture: var OverlayFixture, renderDiff = false) =

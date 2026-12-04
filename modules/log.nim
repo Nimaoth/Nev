@@ -67,7 +67,69 @@ template logCategory2*(name: string) =
     logImpl(channel, level, category, message)
 
 # Implementation
-when implModule:
+when implModule and defined(emscripten):
+  import std/locks
+  import nimsumtree/arc
+  import misc/channel
+
+  proc emscriptenConsoleLog(message: cstring) {.importc: "emscripten_console_log", header: "<emscripten/console.h>".}
+  proc emscriptenConsoleWarn(message: cstring) {.importc: "emscripten_console_warn", header: "<emscripten/console.h>".}
+  proc emscriptenConsoleError(message: cstring) {.importc: "emscripten_console_error", header: "<emscripten/console.h>".}
+
+  type LogChannelObjImpl = object of LogChannelObj
+    name: string
+    flags: set[LogChannelFlag]
+
+  var logLock: Lock
+  var categories: seq[string]
+  logLock.initLock()
+
+  proc logAddChannel(name: string, flags: set[LogChannelFlag]): LogChannel =
+    let channel = create(LogChannelObjImpl)
+    channel[] = LogChannelObjImpl(name: name, flags: flags)
+    cast[LogChannel](channel)
+
+  let defaultChannel = newLogChannel("main-channel")
+
+  proc logAddCategory(name: string): LogCategory =
+    {.cast(gcsafe).}:
+      withLock logLock:
+        result = categories.len.LogCategory
+        categories.add name
+
+  proc logImpl(channel: LogChannel, level: LogLevel, category: LogCategory, message: string) =
+    {.cast(gcsafe).}:
+      let channel = cast[ptr LogChannelObjImpl](if channel == nil: defaultChannel else: channel)
+      if channel.flags * {LogStdout, LogStderr, LogFile, LogInMemory} == {}:
+        return
+      var categoryName: string
+      withLock logLock:
+        categoryName = if category.int in 0 .. categories.high: categories[category.int] else: "unknown"
+      let levelName = case level
+        of lvlDebug: "DEB"
+        of lvlInfo: "INF"
+        of lvlWarn: "WRN"
+        of lvlError: "ERR"
+      let line = "[" & levelName & "] [" & categoryName & " " & channel.name & "] " & message
+      case level
+      of lvlDebug, lvlInfo: emscriptenConsoleLog(line.cstring)
+      of lvlWarn: emscriptenConsoleWarn(line.cstring)
+      of lvlError: emscriptenConsoleError(line.cstring)
+
+  var memChannelsWarningLogged = false
+
+  proc getMemChannels*(): seq[tuple[name: string, stdin: Arc[BaseChannel], stdout: Arc[BaseChannel]]] =
+    {.cast(gcsafe).}:
+      withLock logLock:
+        if not memChannelsWarningLogged:
+          emscriptenConsoleWarn("In-memory log channels are unavailable on Emscripten")
+          memChannelsWarningLogged = true
+    @[]
+
+  proc init_module_log*() {.cdecl, exportc, dynlib.} = discard
+  proc shutdown_module_log*() {.cdecl, exportc, dynlib.} = discard
+
+elif implModule:
   import std/[atomics, strformat, typedthreads, terminal, colors, locks]
   import nimsumtree/[arc]
   import misc/[util, custom_async]

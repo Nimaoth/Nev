@@ -5,20 +5,22 @@ import app_options
 const currentSourcePath2 = currentSourcePath()
 include module_base
 
-when defined(appCommandServer):
+const commandServerEnabled = defined(appCommandServer) and not defined(wasm)
+
+when commandServerEnabled:
   # DLL API
   proc commandServerTryAttach(options: AppOptions, processId: int) {.rtl, gcsafe, raises: [].}
 
   # Nice wrappers
   proc tryAttach*(options: AppOptions, processId: int) = commandServerTryAttach(options, processId)
 
-when not defined(appCommandServer):
+else:
   static:
     echo "DONT build command server"
   proc tryAttach*(options: AppOptions, processId: int) = discard
 
 # Implementation
-when implModule and defined(appCommandServer):
+when implModule and commandServerEnabled:
   import std/[json, strformat, options, strutils]
   import misc/[custom_logger, util, myjsonutils, rope_utils]
   import asynctools/asyncipc

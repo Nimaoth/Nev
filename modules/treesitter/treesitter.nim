@@ -65,8 +65,9 @@ var tsFreed* {.modrtlvar.}: uint64 = 0
 when implModule:
   import std/[dynlib]
   import compilation_config
-  import wasm_engine
-  import wasmtime
+  when defined(treesitterFeatureWasm):
+    import wasm_engine
+    import wasmtime
 
   when useBuiltinTreesitterLanguage("nim"):
     import treesitter_nim/treesitter_nim/nim
@@ -112,10 +113,13 @@ when implModule:
     import treesitter_json/treesitter_json/json
   when useBuiltinTreesitterLanguage("markdown"):
     import treesitter_markdown/treesitter_markdown/markdown
+  when useBuiltinTreesitterLanguage("markdown_inline"):
+    import treesitter_markdown/treesitter_markdown/markdown_inline
 
   var gTreesitterDllCache = initTable[string, LibHandle]()
-  var gEngine = getGlobalWasmEngine()
-  var gWasmStore: ptr ts.TSWasmStore = nil
+  when defined(treesitterFeatureWasm):
+    var gEngine = getGlobalWasmEngine()
+    var gWasmStore: ptr ts.TSWasmStore = nil
   var gLoadedLanguages: Table[string, TSLanguage]
   var gLoadedLanguagesSnapshots: Table[string, TSLanguageSnapshot]
   var gLoadedLanguagesLock: Lock
@@ -129,18 +133,19 @@ when implModule:
   proc getParsers*(): ptr seq[TSParser] = ({.gcsafe.}: gParsers.addr)
   proc getParsersLock*(): ptr Lock = ({.gcsafe.}: gParsersLock.addr)
 
-  proc getLanguageWasmStore(): ptr ts.TSWasmStore =
-    {.gcsafe.}:
-      if gWasmStore == nil:
-        if gEngine == nil:
-          return nil
-        var err: ts.TSWasmError
-        gWasmStore = ts.tsWasmStoreNew(cast[ptr ts.TSWasmEngine](gEngine), err.addr)
-        if err.kind != ts.TSWasmErrorKindNone:
-          log lvlError, &"Failed to create wasm store: {err}"
-          gWasmStore = nil
-          return nil
-      return gWasmStore
+  when defined(treesitterFeatureWasm):
+    proc getLanguageWasmStore(): ptr ts.TSWasmStore =
+      {.gcsafe.}:
+        if gWasmStore == nil:
+          if gEngine == nil:
+            return nil
+          var err: ts.TSWasmError
+          gWasmStore = ts.tsWasmStoreNew(cast[ptr ts.TSWasmEngine](gEngine), err.addr)
+          if err.kind != ts.TSWasmErrorKindNone:
+            log lvlError, &"Failed to create wasm store: {err}"
+            gWasmStore = nil
+            return nil
+        return gWasmStore
 
   proc freeDynamicLibraries() =
     {.gcsafe.}:
@@ -176,8 +181,9 @@ when implModule:
         await addCandidate path
       else:
         # todo: rename directory from languages to treesitter
-        await addCandidate &"languages/tree-sitter-{languageId}.wasm"
-        await addCandidate &"languages/{languageId}.wasm"
+        when defined(treesitterFeatureWasm):
+          await addCandidate &"languages/tree-sitter-{languageId}.wasm"
+          await addCandidate &"languages/{languageId}.wasm"
         await addCandidate &"languages/tree-sitter-{languageId}.{fileExtension}"
         await addCandidate &"languages/{languageId}.{fileExtension}"
 
@@ -185,41 +191,45 @@ when implModule:
         log lvlInfo, &"Trying to load treesitter from '{path}' using function '{ctorSymbolName}'"
 
         if path.endsWith(".wasm"):
-          let wasmStore = getLanguageWasmStore()
-          if wasmStore == nil:
-            continue
-
-          let wasmBytes = try:
-            let wasmBytes = await vfs.read(path, {Binary})
-            if wasmBytes.len == 0:
-              log lvlError, &"Failed to load wasm file {path}"
+          when defined(treesitterFeatureWasm):
+            let wasmStore = getLanguageWasmStore()
+            if wasmStore == nil:
               continue
-            wasmBytes
-          except IOError as e:
-            log lvlError, &"Failed to load wasm file {path}: {e.msg}"
+
+            let wasmBytes = try:
+              let wasmBytes = await vfs.read(path, {Binary})
+              if wasmBytes.len == 0:
+                log lvlError, &"Failed to load wasm file {path}"
+                continue
+              wasmBytes
+            except IOError as e:
+              log lvlError, &"Failed to load wasm file {path}: {e.msg}"
+              continue
+
+            logScope lvlInfo, &"Create wasm language from module for {languageId}"
+
+            # proc loadLanguageThread(args: (ptr WasmStoreT, cstring, cstring, uint32, ptr ts.TSWasmError)): ptr ts.TSLanguage {.thread.} =
+            #   ts.tsWasmStoreLoadLanguage(args[0], args[1], args[2], args[3], args[4])
+
+            var err: ts.TSWasmError
+            let language = block:
+              # todo: load in separate thread
+              # let res = await spawnAsync(loadLanguageThread, (wasmStore, ctorSymbolName.cstring, wasmBytes.cstring, wasmBytes.len.uint32, err.addr))
+              # res
+              ts.tsWasmStoreLoadLanguage(wasmStore, ctorSymbolName.cstring, wasmBytes.cstring, wasmBytes.len.uint32, err.addr)
+
+            if err.kind != ts.TSWasmErrorKindNone:
+              log lvlError, &"Failed to create wasm language: {err}"
+              continue
+
+            if language == nil:
+              log lvlError, &"Failed to create wasm language"
+              continue
+
+            return TSLanguage(languageId: languageId, impl: language).some
+          else:
+            log lvlWarn, &"Cannot load wasm treesitter language '{path}': wasm grammar support is disabled"
             continue
-
-          logScope lvlInfo, &"Create wasm language from module for {languageId}"
-
-          # proc loadLanguageThread(args: (ptr WasmStoreT, cstring, cstring, uint32, ptr ts.TSWasmError)): ptr ts.TSLanguage {.thread.} =
-          #   ts.tsWasmStoreLoadLanguage(args[0], args[1], args[2], args[3], args[4])
-
-          var err: ts.TSWasmError
-          let language = block:
-            # todo: load in separate thread
-            # let res = await spawnAsync(loadLanguageThread, (wasmStore, ctorSymbolName.cstring, wasmBytes.cstring, wasmBytes.len.uint32, err.addr))
-            # res
-            ts.tsWasmStoreLoadLanguage(wasmStore, ctorSymbolName.cstring, wasmBytes.cstring, wasmBytes.len.uint32, err.addr)
-
-          if err.kind != ts.TSWasmErrorKindNone:
-            log lvlError, &"Failed to create wasm language: {err}"
-            continue
-
-          if language == nil:
-            log lvlError, &"Failed to create wasm language"
-            continue
-
-          return TSLanguage(languageId: languageId, impl: language).some
 
         else:
           let cache = ({.gcsafe.}: gTreesitterDllCache.addr)
@@ -291,6 +301,7 @@ when implModule:
     of "zig": tryGetLanguage(treeSitterZig)
     of "json": tryGetLanguage(treeSitterJson)
     of "markdown": tryGetLanguage(treeSitterMarkdown)
+    of "markdown_inline": tryGetLanguage(treeSitterMarkdownInline)
     else:
       TSLanguage.none
 
@@ -335,23 +346,25 @@ when implModule:
     return language
 
   proc createTsParser*(): TSParser =
-    let wasmStore: ptr ts.TSWasmStore = if gEngine != nil:
-      var err: ts.TSWasmError
-      let wasmStore = ts.tsWasmStoreNew(cast[ptr ts.TSWasmEngine](gEngine), err.addr)
-      if err.kind != ts.TSWasmErrorKindNone:
-        log lvlError, &"Failed to create wasm store: {err}"
-      wasmStore
-    else:
-      nil
+    when defined(treesitterFeatureWasm):
+      let wasmStore: ptr ts.TSWasmStore = if gEngine != nil:
+        var err: ts.TSWasmError
+        let wasmStore = ts.tsWasmStoreNew(cast[ptr ts.TSWasmEngine](gEngine), err.addr)
+        if err.kind != ts.TSWasmErrorKindNone:
+          log lvlError, &"Failed to create wasm store: {err}"
+        wasmStore
+      else:
+        nil
 
     let parser = ts.tsParserNew()
     if parser.isNil:
       log lvlError, &"Failed to create treesitter parser"
       return
 
-    if wasmStore != nil:
-      log lvlInfo, &"Use wasm store"
-      ts.tsParserSetWasmStore(parser, wasmStore)
+    when defined(treesitterFeatureWasm):
+      if wasmStore != nil:
+        log lvlInfo, &"Use wasm store"
+        ts.tsParserSetWasmStore(parser, wasmStore)
 
     return TSParser(impl: parser)
 

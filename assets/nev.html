@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Nev</title>
+    <style>
+      html, body {
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        overflow: hidden;
+        background: black;
+        color: white;
+        font-family: sans-serif;
+      }
+      canvas {
+        display: block;
+        width: 100%;
+        height: 100%;
+        border: 0;
+        touch-action: none;
+      }
+      #status {
+        position: absolute;
+        top: 50%;
+        left: 50%;
+        transform: translate(-50%, -50%);
+        text-align: center;
+      }
+      #spinner {
+        width: 30px;
+        height: 30px;
+        margin: 0 auto 1em;
+        border: 5px solid #ebebeb;
+        border-top-color: #787878;
+        border-radius: 50%;
+        animation: rotation 0.8s linear infinite;
+      }
+      @keyframes rotation {
+        to { transform: rotate(360deg); }
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas>
+    <div id="status" role="status">
+      <div id="spinner"></div>
+      <span id="status-text">Loading Nev...</span>
+    </div>
+    <script>
+      const canvas = document.getElementById("canvas");
+      const status = document.getElementById("status");
+      const statusText = document.getElementById("status-text");
+      const spinner = document.getElementById("spinner");
+
+      canvas.addEventListener("webglcontextlost", (event) => {
+        event.preventDefault();
+        alert("WebGL context lost. You will need to reload the page.");
+      });
+
+      function showError(message) {
+        spinner.hidden = true;
+        status.hidden = false;
+        statusText.textContent = message;
+      }
+
+      var Module = {
+        canvas,
+        setStatus(text) {
+          status.hidden = !text;
+          statusText.textContent = text;
+        },
+        onAbort(reason) {
+          showError("Nev failed to start: " + reason);
+        }
+      };
+      window.addEventListener("error", (event) => {
+        showError("Nev failed to start: " + event.message);
+      });
+    </script>
+    <script async src="nev.js"></script>
+  </body>
+</html>

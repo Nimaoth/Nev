@@ -160,7 +160,7 @@ when implModule:
 
     proc handleEditorRegistered(event, payload: string) {.gcsafe, raises: [].} =
       try:
-        let id = payload.parseInt.EditorIdNew
+        let id = payload.parseBiggestUInt.EditorIdNew
         if documents.getEditor(id).getSome(editor):
           let doc = editor.currentDocument
           if doc.isNil:

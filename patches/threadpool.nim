@@ -341,7 +341,7 @@ type
 var
   currentPoolSize {.apprtl.}: int
   maxPoolSize {.apprtl.} = MaxThreadPoolSize
-  minPoolSize {.apprtl.} = 4
+  minPoolSize {.apprtl.} = min(4, MaxThreadPoolSize)
   gSomeReady {.apprtl.}: Semaphore
   readyWorker {.apprtl.}: ptr Worker
 

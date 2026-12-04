@@ -49,7 +49,9 @@ when implModule:
   import prof
   import chroma, pixie, pixie/fileformats/png
   import nimsumtree/[rope]
-  import misc/[custom_logger, util, custom_unicode, custom_async, event, timer, myjsonutils, render_command, async_process, wrap, case_swap, jsonex, array_set, tui]
+  import misc/[custom_logger, util, custom_unicode, custom_async, event, timer, myjsonutils, render_command, wrap, case_swap, jsonex, array_set, tui]
+  when not defined(wasm):
+    import misc/async_process
   from nuigi import UiBuilder, UiStyleIndexTerminalAnsiBlackText,
     UiStyleIndexTerminalAnsiBrightWhiteText, themeTextStyle
   import app/theme_styles
@@ -101,7 +103,7 @@ when implModule:
     proc ClosePseudoConsole*(hPC: HPCON) {.winapi, stdcall, dynlib: "kernel32", importc.}
     proc ResizePseudoConsole*(phPC: HPCON, size: wincon.COORD): HRESULT {.winapi, stdcall, dynlib: "kernel32", importc.}
 
-  else:
+  elif not defined(wasm):
     import posix/posix except Id
     import posix/termios
 
@@ -491,8 +493,10 @@ when implModule:
           if bytesWritten.int < len.int:
             echo "--------------------------------------------"
             echo "failed to write all bytes to shell"
-        else:
+        elif not defined(wasm):
           discard write(state.handles.masterFd, s[0].addr, len.int)
+        else:
+          log lvlError, "Native terminal output is unavailable on WASM"
 
   proc flushOutput(s: var TerminalThreadState) =
     if s.outputBuffer.len > 0:
@@ -541,7 +545,7 @@ when implModule:
       text: string
       action: InputAction
 
-  proc inputToKittyKey(input: int): (uint32, char) =
+  proc inputToKittyKey(input: int64): (uint32, char) =
     case input
     of INPUT_ENTER: (13, 'u')
     of INPUT_ESCAPE: (27, 'u')
@@ -817,9 +821,11 @@ when implModule:
             if not state.useChannels and not state.processTerminated:
               when defined(windows):
                 ResizePseudoConsole(state.handles.hpcon, wincon.COORD(X: state.width.SHORT, Y: state.height.SHORT))
-              else:
+              elif not defined(wasm):
                 var winp: IOctl_WinSize = IOctl_WinSize(ws_row: state.height.cushort, ws_col: state.width.cushort, ws_xpixel: 500.cushort, ws_ypixel: 500.cushort)
                 discard termios.ioctl(state.handles.masterFd, TIOCSWINSZ, winp.addr)
+              else:
+                log lvlError, "Native terminal resizing is unavailable on WASM"
             else:
               let msg = ""
               handleOutput(msg.cstring, msg.len.csize_t, state.addr)
@@ -916,7 +922,7 @@ when implModule:
         else:
           raiseOSError(error)
 
-      else:
+      elif not defined(wasm):
         buffer.setLen(bufferSize)
         let n = read(state.handles.masterFd, buffer[0].addr, buffer.len)
         if n > 0:
@@ -930,6 +936,8 @@ when implModule:
           state.dirty = true
         elif n == 0:
           state.processTerminated = true
+      else:
+        raise newException(OSError, "Native terminal output is unavailable on WASM")
 
   proc log*(state: TerminalThreadState, str: string) =
     if state.enableLog:
@@ -2008,7 +2016,7 @@ when implModule:
             state.handleProcessOutput(buffer)
             state.handleInputEvents()
 
-          else:
+          elif not defined(wasm):
             var fds = [
               TPollfd(fd: state.handles.masterFd, events: POLLIN),
               TPollfd(fd: state.handles.inputWriteEventFd, events: POLLIN),
@@ -2050,6 +2058,9 @@ when implModule:
               var b: uint64 = 0
               discard read(state.handles.inputWriteEventFd, b.addr, sizeof(typeof(b)))
               state.handleInputEvents()
+          else:
+            log lvlError, "Native terminal processes are unavailable on WASM"
+            break
 
         if state.terminateRequested:
           break
@@ -2073,12 +2084,14 @@ when implModule:
         when defined(windows):
           if WaitForSingleObject(state.handles.inputWriteEvent, INFINITE) == WAIT_FAILED:
             raiseOSError(osLastError())
-        else:
+        elif not defined(wasm):
           var fd = TPollfd(fd: state.handles.inputWriteEventFd, events: POLLIN)
           if poll(fd.addr, 1.Tnfds, -1) < 0:
             raiseOSError(osLastError())
           var signal: uint64
           discard read(state.handles.inputWriteEventFd, signal.addr, sizeof(signal))
+        else:
+          raise newException(OSError, "Native terminal processes are unavailable on WASM")
         state.handleInputEvents()
         if state.dirty:
           state.dirty = false
@@ -2098,7 +2111,7 @@ when implModule:
     if not self.useChannels:
       when defined(windows):
         ClosePseudoConsole(self.handles.hpcon)
-      else:
+      elif not defined(wasm):
         discard close(self.handles.masterFd)
 
     while not self.threadTerminated:
@@ -2119,7 +2132,7 @@ when implModule:
         CloseHandle(self.handles.inputWriteHandle)
         CloseHandle(self.handles.outputReadHandle)
         HeapFree(GetProcessHeap(), 0, self.handles.startupInfo.lpAttributeList)
-      else:
+      elif not defined(wasm):
         discard close(self.handles.inputWriteEventFd)
 
     self.inputChannel[].close()
@@ -2130,13 +2143,14 @@ when implModule:
 
   proc createTerminal*(self: TerminalServiceImpl, width: int, height: int, writeChannel: Arc[BaseChannel], readChannel: Arc[BaseChannel], autoRunCommand: string = "", kittyPathPrefix: string = ""): Terminal {.raises: [OSError, IOError, ResourceExhaustedError].}
 
-  proc logErrors(process: AsyncProcess): Future[void] {.async.} =
-    try:
-      while true:
-        let line = await process.recvErrorLine()
-        log lvlError, "[stderr] ", line
-    except CatchableError:
-      discard
+  when not defined(wasm):
+    proc logErrors(process: AsyncProcess): Future[void] {.async.} =
+      try:
+        while true:
+          let line = await process.recvErrorLine()
+          log lvlError, "[stderr] ", line
+      except CatchableError:
+        discard
 
   when defined(enableLibssh):
     when defined(windows):
@@ -2305,221 +2319,229 @@ when implModule:
       except CatchableError as e:
         log lvlError, &"Failed to create ssh connection: {e.msg}"
 
-  proc createTerminal*(self: TerminalServiceImpl, width: int, height: int, command: string, args: seq[string] = @[], autoRunCommand: string = "", createPty: bool = true, kittyPathPrefix: string = "", ssh: Option[SshOptions]): Terminal {.raises: [IOError, OSError, ResourceExhaustedError].} =
-    if ssh.isSome:
-      var stdin = newInMemoryChannel()
-      var stdout = newInMemoryChannel()
-      result = self.createTerminal(width, height, stdin, stdout, autoRunCommand, kittyPathPrefix)
-      when defined(enableLibssh):
-        asyncSpawn self.createSshSession(result, stdin, stdout, command, args, ssh.get)
+  when defined(wasm):
+    proc createTerminal*(self: TerminalServiceImpl, width: int, height: int, command: string, args: seq[string] = @[], autoRunCommand: string = "", createPty: bool = true, kittyPathPrefix: string = "", ssh: Option[SshOptions]): Terminal {.raises: [IOError, OSError, ResourceExhaustedError].} =
+      raise newException(IOError, "Native terminal processes are unavailable on WASM")
+  else:
+    proc createTerminal*(self: TerminalServiceImpl, width: int, height: int, command: string, args: seq[string] = @[], autoRunCommand: string = "", createPty: bool = true, kittyPathPrefix: string = "", ssh: Option[SshOptions]): Terminal {.raises: [IOError, OSError, ResourceExhaustedError].} =
+      if ssh.isSome:
+        var stdin = newInMemoryChannel()
+        var stdout = newInMemoryChannel()
+        result = self.createTerminal(width, height, stdin, stdout, autoRunCommand, kittyPathPrefix)
+        when defined(enableLibssh):
+          asyncSpawn self.createSshSession(result, stdin, stdout, command, args, ssh.get)
+        else:
+          log lvlError, &"Direct ssh terminals not supported in this build. Use 'ssh' as a shell instead."
+        return
+
+      if not createPty:
+        try:
+          var process = startAsyncProcess(command, args, killOnExit = true, autoStart = false, errToOut = false)
+          asyncSpawn process.logErrors()
+          discard process.start()
+          return self.createTerminal(width, height, process.stdin, process.stdout, autoRunCommand, kittyPathPrefix)
+        except ValueError as e:
+          log lvlError, &"Failed to start process {command}: {e.msg}"
+
+      let id = self.idCounter
+      inc self.idCounter
+
+      let command = if command.len > 0:
+        command
       else:
-        log lvlError, &"Direct ssh terminals not supported in this build. Use 'ssh' as a shell instead."
-      return
+        self.config.runtime.get("terminal.shell", "powershell.exe")
 
-    if not createPty:
-      try:
-        var process = startAsyncProcess(command, args, killOnExit = true, autoStart = false, errToOut = false)
-        asyncSpawn process.logErrors()
-        discard process.start()
-        return self.createTerminal(width, height, process.stdin, process.stdout, autoRunCommand, kittyPathPrefix)
-      except ValueError as e:
-        log lvlError, &"Failed to start process {command}: {e.msg}"
+      when defined(windows):
+        var
+          inputReadHandle: HANDLE
+          outputWriteHandle: HANDLE
 
-    let id = self.idCounter
-    inc self.idCounter
+        var
+          outputReadHandle: HANDLE
+          inputWriteHandle: HANDLE
 
-    let command = if command.len > 0:
-      command
-    else:
-      self.config.runtime.get("terminal.shell", "powershell.exe")
+        var sa: SECURITY_ATTRIBUTES
+        sa.nLength = sizeof(sa).DWORD
+        sa.lpSecurityDescriptor = nil
+        sa.bInheritHandle = true
+        if CreatePipe(addr(inputReadHandle), addr(inputWriteHandle), sa.addr, 0) == 0:
+          raiseOSError(osLastError(), "Failed to create pipes")
 
-    when defined(windows):
-      var
-        inputReadHandle: HANDLE
-        outputWriteHandle: HANDLE
+        let processId = GetProcessID(GetCurrentProcess()).int
+        let readPipeName = newWideCString(r"\\.\pipe\nev-terminal-" & $processId & "-" & $id)
+        outputReadHandle = CreateNamedPipe(readPipeName, PIPE_ACCESS_INBOUND or FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE or PIPE_WAIT, 1, bufferSize, bufferSize, 0, sa.addr)
+        if outputReadHandle == INVALID_HANDLE_VALUE:
+          raiseOSError(osLastError(), "Failed to create named pipe for terminal")
 
-      var
-        outputReadHandle: HANDLE
-        inputWriteHandle: HANDLE
+        outputWriteHandle = CreateFile(readPipeName, GENERIC_WRITE, 0, sa.addr, OPEN_EXISTING, 0, 0)
+        if outputWriteHandle == INVALID_HANDLE_VALUE:
+          raiseOSError(osLastError(), "Failed to open write end of terminal pipe")
 
-      var sa: SECURITY_ATTRIBUTES
-      sa.nLength = sizeof(sa).DWORD
-      sa.lpSecurityDescriptor = nil
-      sa.bInheritHandle = true
-      if CreatePipe(addr(inputReadHandle), addr(inputWriteHandle), sa.addr, 0) == 0:
-        raiseOSError(osLastError(), "Failed to create pipes")
+        var flags: DWORD = 0
+        if self.config.runtime.get("experimental.terminal.enablePassthrough", false):
+          log lvlWarn, &"Enabling very experimental ContPTY passthrough mode."
+          # From windows terminal: Enable passthrough mode. This doesn't seem to be in the current windows version yet though.
+          flags = flags or PSEUDOCONSOLE_RESIZE_QUIRK
+          flags = flags or PSEUDOCONSOLE_WIN32_INPUT_MODE
+          flags = flags or PSEUDOCONSOLE_PASSTHROUGH_MODE
 
-      let processId = GetProcessID(GetCurrentProcess()).int
-      let readPipeName = newWideCString(r"\\.\pipe\nev-terminal-" & $processId & "-" & $id)
-      outputReadHandle = CreateNamedPipe(readPipeName, PIPE_ACCESS_INBOUND or FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE or PIPE_WAIT, 1, bufferSize, bufferSize, 0, sa.addr)
-      if outputReadHandle == INVALID_HANDLE_VALUE:
-        raiseOSError(osLastError(), "Failed to create named pipe for terminal")
+        var hPC: HPCON
+        if CreatePseudoConsole(wincon.COORD(X: width.SHORT, Y: height.SHORT), inputReadHandle, outputWriteHandle, flags, addr(hPC)) != S_OK:
+          raiseOSError(osLastError(), "Failed to create pseude console")
 
-      outputWriteHandle = CreateFile(readPipeName, GENERIC_WRITE, 0, sa.addr, OPEN_EXISTING, 0, 0)
-      if outputWriteHandle == INVALID_HANDLE_VALUE:
-        raiseOSError(osLastError(), "Failed to open write end of terminal pipe")
+        var pi: PROCESS_INFORMATION
+        ZeroMemory(addr(pi), sizeof((pi)))
 
-      var flags: DWORD = 0
-      if self.config.runtime.get("experimental.terminal.enablePassthrough", false):
-        log lvlWarn, &"Enabling very experimental ContPTY passthrough mode."
-        # From windows terminal: Enable passthrough mode. This doesn't seem to be in the current windows version yet though.
-        flags = flags or PSEUDOCONSOLE_RESIZE_QUIRK
-        flags = flags or PSEUDOCONSOLE_WIN32_INPUT_MODE
-        flags = flags or PSEUDOCONSOLE_PASSTHROUGH_MODE
+        var commandLine = command
+        for arg in args:
+          commandLine.add " "
+          commandLine.add arg.quoteShellWindows
+        let cmd = newWideCString(commandLine)
+        var siEx: STARTUPINFOEX
+        ZeroMemory(addr(siEx), sizeof((siEx)))
+        siEx.StartupInfo.cb = sizeof((STARTUPINFOEX)).DWORD
+        siEx = prepareStartupInformation(hPC)
 
-      var hPC: HPCON
-      if CreatePseudoConsole(wincon.COORD(X: width.SHORT, Y: height.SHORT), inputReadHandle, outputWriteHandle, flags, addr(hPC)) != S_OK:
-        raiseOSError(osLastError(), "Failed to create pseude console")
+        if CreateProcessW(nil, cmd, nil, nil, FALSE, EXTENDED_STARTUPINFO_PRESENT, nil, nil, siEx.StartupInfo.addr, pi.addr) == 0:
+          raiseOSError(osLastError(), "Failed to start sub process")
 
-      var pi: PROCESS_INFORMATION
-      ZeroMemory(addr(pi), sizeof((pi)))
+        CloseHandle(inputReadHandle)
+        CloseHandle(outputWriteHandle)
 
-      var commandLine = command
-      for arg in args:
-        commandLine.add " "
-        commandLine.add arg.quoteShellWindows
-      let cmd = newWideCString(commandLine)
-      var siEx: STARTUPINFOEX
-      ZeroMemory(addr(siEx), sizeof((siEx)))
-      siEx.StartupInfo.cb = sizeof((STARTUPINFOEX)).DWORD
-      siEx = prepareStartupInformation(hPC)
+        let inputWriteEvent = CreateEvent(nil, FALSE, FALSE, nil)
+        let outputReadEvent = CreateEvent(sa.addr, FALSE, FALSE, nil)
 
-      if CreateProcessW(nil, cmd, nil, nil, FALSE, EXTENDED_STARTUPINFO_PRESENT, nil, nil, siEx.StartupInfo.addr, pi.addr) == 0:
-        raiseOSError(osLastError(), "Failed to start sub process")
+        if inputWriteEvent == INVALID_HANDLE_VALUE or outputReadEvent == INVALID_HANDLE_VALUE:
+          raiseOSError(osLastError(), "Failed to create events")
 
-      CloseHandle(inputReadHandle)
-      CloseHandle(outputWriteHandle)
+        let handles = OsHandles(
+          hpcon: hPC,
+          inputWriteHandle: inputWriteHandle,
+          outputReadHandle: outputReadHandle,
+          inputEventSignal: ThreadSignalPtr.new().value,
+          inputWriteEvent: inputWriteEvent,
+          outputReadEvent: outputReadEvent,
+          processInfo: pi,
+          startupInfo: siEx,
+        )
 
-      let inputWriteEvent = CreateEvent(nil, FALSE, FALSE, nil)
-      let outputReadEvent = CreateEvent(sa.addr, FALSE, FALSE, nil)
+      else: # not windows
+        var master_fd: cint
+        var slave_fd: cint
+        var termp: Termios
 
-      if inputWriteEvent == INVALID_HANDLE_VALUE or outputReadEvent == INVALID_HANDLE_VALUE:
-        raiseOSError(osLastError(), "Failed to create events")
+        # mostly copied from neovim
+        termp.c_iflag = Cflag(ICRNL or IXON) # or IUTF8
+        termp.c_oflag = Cflag(OPOST or ONLCR or NL0 or BS0 or VT0 or FF0)
+        termp.c_cflag = Cflag(CS8 or CREAD)
+        termp.c_lflag = Cflag(ISIG or ICANON or IEXTEN or ECHO or ECHOE or ECHOK)
+        termp.c_cc[VINTR] = (0x1f and 'C'.int).char
+        termp.c_cc[VQUIT] = (0x1f and '\\'.int).char
+        termp.c_cc[VERASE] = 0x7f.char
+        termp.c_cc[VKILL] = (0x1f and 'U'.int).char
+        termp.c_cc[VEOF] = (0x1f and 'D'.int).char
+        termp.c_cc[VEOL] = 0.char
+        # termp.c_cc[VEOL2] = 0.char
+        termp.c_cc[VSTART] = (0x1f and 'Q'.int).char
+        termp.c_cc[VSTOP] = (0x1f and 'S'.int).char
+        termp.c_cc[VSUSP] = (0x1f and 'Z'.int).char
+        # termp.c_cc[VREPRINT] = (0x1f and 'R'.int).char
+        # termp.c_cc[VWERASE] = (0x1f and 'W'.int).char
+        # termp.c_cc[VLNEXT] = (0x1f and 'V'.int).char
+        termp.c_cc[VMIN] = 1.char
+        termp.c_cc[VTIME] = 0.char
 
-      let handles = OsHandles(
-        hpcon: hPC,
-        inputWriteHandle: inputWriteHandle,
-        outputReadHandle: outputReadHandle,
-        inputEventSignal: ThreadSignalPtr.new().value,
-        inputWriteEvent: inputWriteEvent,
-        outputReadEvent: outputReadEvent,
-        processInfo: pi,
-        startupInfo: siEx,
-      )
+        var winp: IOctl_WinSize = IOctl_WinSize(ws_row: height.cushort, ws_col: width.cushort)
+        if openpty(addr(master_fd), addr(slave_fd), nil, addr(termp), addr(winp)) == -1:
+          raise newOSError(osLastError(), "openpty")
 
-    else: # not windows
-      var master_fd: cint
-      var slave_fd: cint
-      var termp: Termios
+        # Allocate before forking. Without args the command is ignored and bash is started, as before.
+        let argv = if args.len > 0: allocCStringArray(@[command] & args) else: nil
 
-      # mostly copied from neovim
-      termp.c_iflag = Cflag(ICRNL or IXON) # or IUTF8
-      termp.c_oflag = Cflag(OPOST or ONLCR or NL0 or BS0 or VT0 or FF0)
-      termp.c_cflag = Cflag(CS8 or CREAD)
-      termp.c_lflag = Cflag(ISIG or ICANON or IEXTEN or ECHO or ECHOE or ECHOK)
-      termp.c_cc[VINTR] = (0x1f and 'C'.int).char
-      termp.c_cc[VQUIT] = (0x1f and '\\'.int).char
-      termp.c_cc[VERASE] = 0x7f.char
-      termp.c_cc[VKILL] = (0x1f and 'U'.int).char
-      termp.c_cc[VEOF] = (0x1f and 'D'.int).char
-      termp.c_cc[VEOL] = 0.char
-      # termp.c_cc[VEOL2] = 0.char
-      termp.c_cc[VSTART] = (0x1f and 'Q'.int).char
-      termp.c_cc[VSTOP] = (0x1f and 'S'.int).char
-      termp.c_cc[VSUSP] = (0x1f and 'Z'.int).char
-      # termp.c_cc[VREPRINT] = (0x1f and 'R'.int).char
-      # termp.c_cc[VWERASE] = (0x1f and 'W'.int).char
-      # termp.c_cc[VLNEXT] = (0x1f and 'V'.int).char
-      termp.c_cc[VMIN] = 1.char
-      termp.c_cc[VTIME] = 0.char
+        let pid = fork()
+        if pid < 0:
+          if argv != nil:
+            deallocCStringArray(argv)
+          raise newOSError(osLastError(), "fork")
 
-      var winp: IOctl_WinSize = IOctl_WinSize(ws_row: height.cushort, ws_col: width.cushort)
-      if openpty(addr(master_fd), addr(slave_fd), nil, addr(termp), addr(winp)) == -1:
-        raise newOSError(osLastError(), "openpty")
+        let inputWriteEventFd = eventfd(0, EFD_NONBLOCK)
 
-      # Allocate before forking. Without args the command is ignored and bash is started, as before.
-      let argv = if args.len > 0: allocCStringArray(@[command] & args) else: nil
+        if pid == 0:
+          discard login_tty(slave_fd)
+          if argv != nil:
+            discard execvp(command.cstring, argv)
+            raise newOSError(osLastError(), "execvp")
+          discard execlp("/bin/bash", "bash", nil)
+          raise newOSError(osLastError(), "execlp")
 
-      let pid = fork()
-      if pid < 0:
         if argv != nil:
           deallocCStringArray(argv)
-        raise newOSError(osLastError(), "fork")
 
-      let inputWriteEventFd = eventfd(0, EFD_NONBLOCK)
+        let handles = OsHandles(
+          inputEventSignal: ThreadSignalPtr.new().value,
+          masterFd: master_fd,
+          slaveFd: slave_fd,
+          inputWriteEventFd: inputWriteEventFd,
+          childPid: pid,
+        )
 
-      if pid == 0:
-        discard login_tty(slave_fd)
-        if argv != nil:
-          discard execvp(command.cstring, argv)
-          raise newOSError(osLastError(), "execvp")
-        discard execlp("/bin/bash", "bash", nil)
-        raise newOSError(osLastError(), "execlp")
+      let vterm = VTerm.new(height.cint, width.cint)
+      if vterm == nil:
+        raise newException(IOError, "Failed to init VTerm")
 
-      if argv != nil:
-        deallocCStringArray(argv)
+      vterm.setUtf8(1)
 
-      let handles = OsHandles(
-        inputEventSignal: ThreadSignalPtr.new().value,
-        masterFd: master_fd,
-        slaveFd: slave_fd,
-        inputWriteEventFd: inputWriteEventFd,
-        childPid: pid,
+      let screen = vterm.screen()
+      screen.reset(1)
+      screen.setDamageMerge(VTERM_DAMAGE_SCROLL)
+
+      result = Terminal(
+        id: id,
+        command: command,
+        autoRunCommand: autoRunCommand,
+        handles: handles,
+        createPty: createPty,
+        kittyPathPrefix: kittyPathPrefix,
+        width: width,
+        height: height,
       )
 
-    let vterm = VTerm.new(height.cint, width.cint)
-    if vterm == nil:
-      raise newException(IOError, "Failed to init VTerm")
+      proc createChannel[T](channel: var ptr[system.Channel[T]]) =
+        channel = cast[ptr system.Channel[T]](allocShared0(sizeof(system.Channel[T])))
+        channel[].open()
 
-    vterm.setUtf8(1)
+      result.inputChannel.createChannel()
+      result.outputChannel.createChannel()
 
-    let screen = vterm.screen()
-    screen.reset(1)
-    screen.setDamageMerge(VTERM_DAMAGE_SCROLL)
+      asyncSpawn self.handleOutputChannel(result)
 
-    result = Terminal(
-      id: id,
-      command: command,
-      autoRunCommand: autoRunCommand,
-      handles: handles,
-      createPty: createPty,
-      kittyPathPrefix: kittyPathPrefix,
-      width: width,
-      height: height,
-    )
-
-    proc createChannel[T](channel: var ptr[system.Channel[T]]) =
-      channel = cast[ptr system.Channel[T]](allocShared0(sizeof(system.Channel[T])))
-      channel[].open()
-
-    result.inputChannel.createChannel()
-    result.outputChannel.createChannel()
-
-    asyncSpawn self.handleOutputChannel(result)
-
-    var threadState = TerminalThreadState(
-      vtermInternal: vterm,
-      screenInternal: screen,
-      inputChannel: result.inputChannel,
-      outputChannel: result.outputChannel,
-      width: width,
-      height: height,
-      cursor: (0, 0, true, true),
-      autoRunCommand: autoRunCommand,
-      handles: handles,
-      kitty: KittyState(
-        pathPrefix: kittyPathPrefix,
+      var threadState = TerminalThreadState(
+        vtermInternal: vterm,
+        screenInternal: screen,
+        inputChannel: result.inputChannel,
+        outputChannel: result.outputChannel,
+        width: width,
+        height: height,
+        cursor: (0, 0, true, true),
+        autoRunCommand: autoRunCommand,
+        handles: handles,
+        kitty: KittyState(
+          pathPrefix: kittyPathPrefix,
+        )
       )
-    )
 
-    result.thread.createThread(terminalThread, threadState)
+      result.thread.createThread(terminalThread, threadState)
 
   proc createTerminal*(self: TerminalServiceImpl, width: int, height: int, writeChannel: Arc[BaseChannel], readChannel: Arc[BaseChannel], autoRunCommand: string = "", kittyPathPrefix: string = ""): Terminal {.raises: [OSError, IOError, ResourceExhaustedError].} =
+    let signal = ThreadSignalPtr.new()
+    if signal.isErr:
+      raise newException(IOError, "Failed to create terminal input signal: " & signal.error)
+
     let id = self.idCounter
     inc self.idCounter
 
     let handles = OsHandles(
-      inputEventSignal: ThreadSignalPtr.new().value,
+      inputEventSignal: signal.get(),
     )
 
     let vterm = VTerm.new(height.cint, width.cint)

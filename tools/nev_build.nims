@@ -1,4 +1,4 @@
-import std/[algorithm, os, parseopt, compilesettings, strformat, strutils, json, tables]
+import std/[algorithm, os, parseopt, compilesettings, strformat, strutils, json, tables, hashes]
 
 # Helper functions
 
@@ -575,6 +575,86 @@ proc buildNev(output = "", extraArgs = "", cacheDir = "nimcache/nev-static") =
   let buildType = if extraArgs.contains("-d:useDynlib"): "dynamic" else: "static"
   recordSuccessfulBuild(buildType, outputPath)
 
+proc wasmCompilerArgs(): string =
+  let emcc = when defined(windows): "emcc.bat" else: "emcc"
+  let pathArgs = " " & ("--path:" & (nuigiDir / "src")).quoteShell &
+    " " & ("--path:" & (nuigiDir / "vendor" / "nimfreetype")).quoteShell
+  result = nimCompiler.quoteShell & " c --os:linux --cpu:wasm32 --cc:clang" &
+    " --clang.exe:" & emcc & " --clang.linkerexe:" & emcc &
+    " --clang.cpp.exe:" & emcc & " --clang.cpp.linkerexe:" & emcc &
+    " --mm:arc --exceptions:goto --threads:on --passC:-pthread -d:noSignalHandler -d:wasm -d:emscripten -u:sysFatalInt3" &
+    " -d:enableTerminal=false -d:sdlPlatform -d:freetypeStatic -d:sdl3" & pathArgs
+
+const wasmSdlDir = "nimcache" / "nuigi-wasm-pthreads"
+
+proc buildWasmSdl() =
+  requireNuigi()
+  let sourceDir = nuigiDir / "vendor" / "SDL"
+  if not fileExists(sourceDir / "CMakeLists.txt"):
+    echo "[ERROR] SDL source not found at ", sourceDir, ". Initialize Nuigi's SDL dependency first."
+    quit 1
+  let emcmake = when defined(windows): "emcmake.bat" else: "emcmake"
+  exec emcmake & " cmake -S " & sourceDir.quoteShell & " -B " & wasmSdlDir.quoteShell &
+    " -G Ninja -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=OFF -DSDL_STATIC=ON" &
+    " -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_WERROR=OFF -DSDL_PTHREADS=ON" &
+    " -DCMAKE_C_FLAGS=-pthread -DCMAKE_CXX_FLAGS=-pthread -DCMAKE_EXE_LINKER_FLAGS=-pthread"
+  exec "cmake --build " & wasmSdlDir.quoteShell & " --parallel 4"
+
+proc buildNevWasm(release = false) =
+  requireNuigi()
+  mkDir "build"
+  if not fileExists(wasmSdlDir / "libSDL3.a"):
+    echo "[ERROR] Threaded SDL3 WASM archive not found. Run nuigi-deps-wasm first."
+    quit 1
+  let compileArgs = if release: " --opt:size --debuginfo:off --passC:-g0" else: ""
+  let linkMode = if release: "-Oz -g0" else: "-g -gsource-map"
+  let cacheDir = if release: "nimcache/nev-wasm-release" else: "nimcache/nev-wasm"
+  let linkArgs = " " & ("--passL:-L" & wasmSdlDir.absolutePath).quoteShell & " --passL:-lSDL3" &
+    " " & ("--passL:-pthread -sPTHREAD_POOL_SIZE=3 -sSTANDALONE_WASM=0 -sERROR_ON_UNDEFINED_SYMBOLS=0 " &
+      linkMode & " -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=134217728 -sMAXIMUM_MEMORY=4294967296 -obuild/nev.js").quoteShell
+  exec wasmCompilerArgs() & compileArgs & " -o:build/nev.js --nimcache:" & cacheDir &
+    linkArgs & " src/browser_main.nim"
+  cpFile "assets/nev.html", "build/index.html"
+  if release and fileExists("build/nev.wasm.map"):
+    rmFile "build/nev.wasm.map"
+
+proc buildWasmFiles(files: openArray[string]) =
+  requireNuigi()
+  if files.len == 0:
+    echo "[ERROR] No Nim files found to compile."
+    exitCode = 1
+    return
+
+  var failed: seq[string]
+  for file in files:
+    let displayName = relativePath(file, repoRoot)
+    let cacheDir = repoRoot / "nimcache" / "nev-wasm-files" / $hash(file)
+    let command = wasmCompilerArgs() & " --noLinking:on --noMain:on " &
+      ("--nimcache:" & cacheDir).quoteShell & " " & file.quoteShell
+    echo "\n=== Compiling ", displayName, " ==="
+    let (output, code) = runFromRepo(command)
+    if output.len > 0:
+      echo output
+    if code == 0:
+      echo "[PASS] ", displayName
+    else:
+      echo "[FAIL] ", displayName, " (exit code ", code, ")"
+      failed.add displayName
+
+  echo "\nWASM files: ", files.len - failed.len, " passed, ", failed.len, " failed."
+  if failed.len > 0:
+    echo "Failed files:"
+    for file in failed:
+      echo "  ", file
+    exitCode = 1
+
+proc wasmSourceFiles(): seq[string] =
+  for directory in ["src", "modules"]:
+    for path in walkDirRec(repoRoot / directory):
+      if path.splitFile.ext == ".nim":
+        result.add path
+  result.sort()
+
 proc buildModules(force: bool) =
   warnIfStaticBuild()
   let forceArg = if force: " -f" else: ""
@@ -616,10 +696,15 @@ for kind, key, val in optParser.getopt():
     of "help", "h":
       echo """Nev build commands (run from the repository root):
   nuigi-deps-static  Build and stage Nuigi's static SDL3 and FreeType archives.
+  nuigi-deps-wasm    Build Nuigi's SDL3 for WASM with pthread support.
   update-nuigi       Pin Nuigi to the local checkout's HEAD in nev.nimble and atlas.lock.
   build-static      Build nev-static using those archives, without HarfBuzz/FriBidi.
   build-static-incremental  Build static Nev with Nim's experimental incremental compiler.
   build-dynamic     Like build-static, but load modules as DLLs from native_plugins.
+  build-wasm        Attempt an experimental Emscripten build (requires SDL3 WASM).
+  build-wasm-release  Build size-optimized WASM without debug information or source maps.
+  build-wasm-file FILE  Compile one Nim file to WASM objects without linking.
+  build-wasm-all    Compile all Nim files under src and modules to WASM objects.
   modules           Rebuild changed modules (DLLs) and regenerate module imports.
   modules-f         Force a rebuild of all modules.
   test NAME         Compile and run one unit test (name or path under tests/unit).
@@ -634,7 +719,7 @@ for kind, key, val in optParser.getopt():
   --nim:PATH         Nim compiler executable (default: nim on PATH).
   --nuigi-dir:PATH   Nuigi checkout (update-nuigi defaults to C:\dev\nuigi;
                      other commands default to NUIGI_DIR or deps/nuigi).
-Build commands prepare Wasmtime before invoking the Nim compiler."""
+The build-wasm target is experimental and expects an activated Emscripten SDK."""
       quit 0
 
   of cmdEnd: assert(false) # cannot happen
@@ -738,6 +823,9 @@ while i < cmds.len:
   of "nuigi-deps-static":
     buildNuigiStaticDependencies()
 
+  of "nuigi-deps-wasm":
+    buildWasmSdl()
+
   of "modules":
     buildModules(false)
 
@@ -749,6 +837,28 @@ while i < cmds.len:
 
   of "build-static":
     buildNev()
+
+  of "build-wasm":
+    buildNevWasm()
+
+  of "build-wasm-release":
+    buildNevWasm(release = true)
+
+  of "build-wasm-file":
+    if i + 1 >= cmds.len:
+      echo "[ERROR] Usage: build-wasm-file FILE"
+      exitCode = 1
+    else:
+      inc i
+      let file = cmds[i].absolutePath
+      if not fileExists(file) or file.splitFile.ext.toLowerAscii != ".nim":
+        echo "[ERROR] Nim source file not found: ", cmds[i]
+        exitCode = 1
+      else:
+        buildWasmFiles([file])
+
+  of "build-wasm-all":
+    buildWasmFiles(wasmSourceFiles())
 
   of "build-static-incremental":
     buildNev(extraArgs="--incremental:on", cacheDir="nimcache/nev-static-incremental")

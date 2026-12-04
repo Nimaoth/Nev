@@ -6,11 +6,13 @@ include module_base
 {.push gcsafe.}
 {.push raises: [].}
 
-when not defined(appLspServer):
+const lspServerEnabled = defined(appLspServer) and not defined(wasm)
+
+when not lspServerEnabled:
   static:
     echo "DONT build lsp server"
 
-when implModule and defined(appLspServer):
+when implModule and lspServerEnabled:
   import std/[strutils, strformat, options, tables, json, uri, sequtils]
   import misc/[custom_logger, util, custom_async, event, connection, response]
   import misc/channel

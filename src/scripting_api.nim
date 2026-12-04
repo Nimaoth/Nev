@@ -296,7 +296,7 @@ type RunInTerminalOptions* = object
   kittyPathPrefix*: string = ""
   ssh*: Option[SshOptions]
 
-when defined(wasm):
+when defined(wasmPlugin):
   # todo: this should use the types from the nimsumtree library so it doesn't go out of sync
   type
     ReplicaId* = distinct uint16

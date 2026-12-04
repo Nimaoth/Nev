@@ -70,6 +70,15 @@ proc waitForServices*(self: Services) =
 
   log lvlInfo, &"Finished initializing services"
 
+when defined(wasm):
+  proc initializationState*(self: Services): ServiceState =
+    result = Running
+    for service in self.registered.values:
+      if service.state == Failed:
+        return Failed
+      if service.state != Running:
+        result = Pending
+
 proc deinit*(self: Services) =
   discard
 

@@ -254,7 +254,7 @@ proc fromJson*[T](a: var T, b: JsonNode, opt = Joptions()) {.raises: [ValueError
     of JString: a = parseEnum[T](b.getStr())
     else: checkJson false, $($T, " ", b)
   elif T is uint|uint64: a = T(to(b, uint64))
-  elif T is Ordinal: a = cast[T](to(b, int))
+  elif T is Ordinal: a = cast[T](to(b, BiggestInt))
   elif T is pointer: a = cast[pointer](to(b, int))
   elif T is distinct:
     when nimvm:

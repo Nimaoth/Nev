@@ -27,7 +27,7 @@ when defined(windows):
   proc ClosePseudoConsole*(hPC: HPCON) {.winapi, stdcall, dynlib: "kernel32", importc.}
   proc ResizePseudoConsole*(phPC: HPCON, size: wincon.COORD): HRESULT {.winapi, stdcall, dynlib: "kernel32", importc.}
 
-else:
+elif not defined(wasm):
   import posix/posix except Id
   import posix/termios
 
@@ -185,7 +185,7 @@ type
       outputReadEvent*: HANDLE
       processInfo*: PROCESS_INFORMATION
       startupInfo*: STARTUPINFOEX
-    else:
+    elif not defined(wasm):
       masterFd*: cint
       slaveFd*: cint
       inputWriteEventFd*: cint
@@ -389,7 +389,7 @@ proc sendEvent*(self: Terminal, event: InputEvent) =
   when defined(windows):
     if self.handles.inputWriteEvent != 0:
       discard SetEvent(self.handles.inputWriteEvent)
-  else:
+  elif not defined(wasm):
     if not self.useChannels:
       var b: uint64 = 1
       discard write(self.handles.inputWriteEventFd, b.addr, sizeof(typeof(b)))

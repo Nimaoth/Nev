@@ -57,7 +57,7 @@ switch("d", "wasm3VerboseErrorMessages")
 
 # Configure which treesitter languages are compiled into the editor (ignored on js backend)
 # switch("d", "treesitterBuiltins=cpp,nim,agda,bash,c,css,go,html,java,javascript,python,ruby,rust,scala,csharp,zig,haskell")
-switch("d", "treesitterBuiltins=c,nim,javascript,json")
+switch("d", "treesitterBuiltins=c,nim,javascript,json,markdown,markdown_inline")
 switch("d", "treesitterWasmtimeIncludePath=crates/c-api/include")
 
 # Automatically build wasmtime when compiling the editor
@@ -78,7 +78,8 @@ when not isCI and appBuildWasmtime:
 switch("d", "nimWasmtimeFeatureWasi")
 
 # Enable wasm parser support in treesitter
-switch("d", "treesitterFeatureWasm")
+when not defined(wasm):
+  switch("d", "treesitterFeatureWasm")
 
 # Static linking doesn't work on windows for some reason, so dynamically link
 when defined(windows):
@@ -112,6 +113,9 @@ when defined(windows):
 when NimMajor > 2 or (NimMajor == 2 and NimMinor >= 4):
   patchFile("stdlib", "osproc", "patches/nim24/osproc")
   patchFile("stdlib", "excpt", "patches/excpt_nim24")
+  when defined(emscripten):
+    patchFile("stdlib", "threadids", "patches/nim24/threadids")
+    patchFile("stdlib", "encodings", "patches/nim24/encodings")
   patchFile("nimwasmtime", "wit_host_module", "patches/nim24/wit_host_module")
 else:
   patchFile("stdlib", "osproc", "patches/osproc")
@@ -120,7 +124,13 @@ patchFile("stdlib", "jsonutils", "src/misc/myjsonutils")
 patchFile("stdlib", "tables", "patches/tables") # Patch tables.nim to remove exceptions
 patchFile("chronos", "asyncengine", "patches/asyncengine") # Patch this to enable 0 timeout poll
 patchFile("chronos", "asyncfutures", "patches/asyncfutures") # Patch this to enable 0 timeout poll
-patchFile("chronos", "threadsync", "patches/threadsync") # Patch this to change asserts to exceptions
+when defined(emscripten):
+  # Two std/threadpool workers plus one Malebolgia worker (its size includes the caller).
+  switch("d", "MaxThreadPoolSize=2")
+  switch("d", "ThreadPoolSize=2")
+  patchFile("chronos", "threadsync", "patches/emscripten/threadsync")
+else:
+  patchFile("chronos", "threadsync", "patches/threadsync") # Patch this to change asserts to exceptions
 patchFile("fsnotify", "timers", "patches/fsnotify_timers")
 patchFile("fsnotify", "watch", "patches/watch")
 patchFile("npeg", "codegen", "patches/codegen") # Patch this for proper gcsafety

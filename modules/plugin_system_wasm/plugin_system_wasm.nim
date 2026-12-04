@@ -3,7 +3,7 @@
 const currentSourcePath2 = currentSourcePath()
 include module_base
 
-when implModule:
+when implModule and not defined(wasm):
   import std/[macros, genasts, strutils, strformat, os, tables, sequtils]
   import misc/[custom_logger, custom_async, util, binary_encoder]
   import document_editor, vfs, vfs_service, service

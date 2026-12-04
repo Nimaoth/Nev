@@ -344,7 +344,7 @@ when implModule and defined(appLspUeAs):
 
     proc handleEditorRegistered(event, payload: string) {.gcsafe, raises: [].} =
       try:
-        let id = payload.parseInt.EditorIdNew
+        let id = payload.parseBiggestUInt.EditorIdNew
         if documents.getEditor(id).getSome(editor):
           let doc = editor.getEditorDocument()
           let config = doc.getConfigComponent().getOr:

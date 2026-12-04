@@ -7,7 +7,8 @@ discard """
 
 include ../../modules/terminal/render
 import std/[unittest, deques]
-import terminal/vterm, terminal/terminal as terminalModule
+import terminal/vterm
+import terminal/terminal as terminalModule {.all.}
 import misc/[custom_async, channel]
 import config_store
 from scripting_api import SshOptions
@@ -22,6 +23,11 @@ init_module_workspace()
 init_module_event_service()
 init_module_move_database()
 gServices.waitForServices()
+
+test "Kitty key encoding accepts 64-bit input events":
+  check terminalModule.inputToKittyKey(input_api.INPUT_ENTER.int64) == (13'u32, 'u')
+  check terminalModule.inputToKittyKey(input_api.INPUT_LEFT.int64) == (1'u32, 'D')
+  check terminalModule.inputToKittyKey(0x1F600'i64) == (0x1F600'u32, 'u')
 
 proc measureTerminalListText(text: openArray[char], fontId: UiFontId,
     fontSize, maxWidth: float32, textFlags: UiTextFlags): UiTextArrangement {.raises: [].} =

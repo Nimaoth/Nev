@@ -237,9 +237,9 @@ when implModule:
     if getServices().getService(DocumentEditorService).getSome(editors):
       var id = EditorIdNew(0)
       if jsonNode.kind == JInt:
-        id = jsonNode.getInt().EditorIdNew
+        id = jsonNode.getBiggestInt().EditorIdNew
       elif jsonNode.kind == JObject and jsonNode.hasKey("id"):
-        id = jsonNode["id"].getInt().EditorIdNew
+        id = jsonNode["id"].getBiggestInt().EditorIdNew
       else:
         raise newException(ValueError, "Invalid editor id: " & $jsonNode)
       if editors.getEditor(id).getSome(editor):

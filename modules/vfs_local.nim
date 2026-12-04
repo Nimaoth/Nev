@@ -13,7 +13,8 @@ proc cacheDir*(self: VFS, path: string, ignore: Globs)
 {.pop.}
 
 when implModule:
-  import fsnotify
+  when not defined(wasm):
+    import fsnotify
   import nuigi/debug/profiler
 
   when not defined(musl):
@@ -32,8 +33,9 @@ when implModule:
       fut: Future[string]
 
     VFSLocal2* = object
-      watcher: Watcher
-      updateRate: int = 100
+      when not defined(wasm):
+        watcher: Watcher
+        updateRate: int = 100
       cache: Table[string, CachedFile]
 
   proc cacheFile*(self: VFS, path: string) =
@@ -55,15 +57,16 @@ when implModule:
     except OSError:
       discard
 
-  proc localVfsProcessFileWatchers(self: VFS) {.async.} =
-    let local = cast[ptr VFSLocal2](self.getMutUnsafe.impl)
-    while true:
-      await sleepAsync(local.updateRate.milliseconds)
-      try:
-        prof("process")
-        process(local.watcher)
-      except Exception as e:
-        log lvlError, &"Failed to process file watcher: {e.msg}"
+  when not defined(wasm):
+    proc localVfsProcessFileWatchers(self: VFS) {.async.} =
+      let local = cast[ptr VFSLocal2](self.getMutUnsafe.impl)
+      while true:
+        await sleepAsync(local.updateRate.milliseconds)
+        try:
+          prof("process")
+          process(local.watcher)
+        except Exception as e:
+          log lvlError, &"Failed to process file watcher: {e.msg}"
 
   type
     BomKind = enum
@@ -103,7 +106,9 @@ when implModule:
         # Swap bytes for big endian
         for i in countup(0, raw.len - 2, 2):
           swap(raw[i], raw[i + 1])
-      when not defined(musl):
+      when defined(emscripten):
+        return (convert(raw, "UTF-8", "UTF-16LE"), false)
+      elif not defined(musl):
         return (convert(raw, "UTF-8", "UTF-16"), false)
       else:
         return (&"Invalid utf-8", true)
@@ -506,16 +511,20 @@ when implModule:
     return path.normalizePath.normalizeNativePath
 
   proc vfsLocalWatch*(self: VFS, path: string, cb: proc(events: seq[PathEvent]) {.gcsafe, raises: [].}): id.Id {.gcsafe, raises: [].} =
-    let local = cast[ptr VFSLocal2](self.getMutUnsafe.impl)
-    log lvlInfo, &"Register watcher for local file system at '{path}'"
-    try:
-      proc cbWrapper(events: seq[PathEvent]) {.gcsafe, raises: [].} = cb(events.deduplicate(isSorted = true))
-      register(local.watcher, path, cbWrapper)
-      # todo
-      return newId()
-    except OSError as e:
-      log lvlError, &"Failed to register file watcher for '{path}': {e.msg}"
+    when defined(wasm):
+      log lvlWarn, &"File watching is disabled for WASM: '{path}'"
       return idNone()
+    else:
+      let local = cast[ptr VFSLocal2](self.getMutUnsafe.impl)
+      log lvlInfo, &"Register watcher for local file system at '{path}'"
+      try:
+        proc cbWrapper(events: seq[PathEvent]) {.gcsafe, raises: [].} = cb(events.deduplicate(isSorted = true))
+        register(local.watcher, path, cbWrapper)
+        # todo
+        return newId()
+      except OSError as e:
+        log lvlError, &"Failed to register file watcher for '{path}': {e.msg}"
+        return idNone()
 
   proc vfsLocalFindFiles*(self: VFS, root: string, filenameRegex: string, maxResults: int = int.high, options: FindFilesOptions = FindFilesOptions()): Future[seq[string]] {.async: (raises: []).} =
     var res = newSeq[string]()
@@ -549,7 +558,8 @@ when implModule:
     # result.getMutUnsafe.unwatchImpl = vfsLocalUnwatch
     result.getMutUnsafe.findFilesImpl = vfsLocalFindFiles
 
-    local.watcher = initWatcher()
-    local.updateRate = 100
+    when not defined(wasm):
+      local.watcher = initWatcher()
+      local.updateRate = 100
 
-    asyncSpawn result.localVfsProcessFileWatchers()
+      asyncSpawn result.localVfsProcessFileWatchers()

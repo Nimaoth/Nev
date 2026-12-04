@@ -72,7 +72,7 @@ type
     of OverlayMapChunkKind.String:
       text*: string
       scope*: string
-      renderId*: int
+      renderId*: int64
       location*: OverlayRenderLocation
 
   OverlayMapChunkSummary* = object
@@ -133,7 +133,7 @@ type
     styledChunk*: InputChunk
     overlayPoint*: OverlayPoint
     localOffset*: int
-    renderId*: int
+    renderId*: int64
     location*: OverlayRenderLocation
 
   OverlayMapChunkCursor* = sumtree.Cursor[OverlayMapChunk, OverlayMapChunkSummary]
@@ -149,7 +149,7 @@ type
     replace*: bool
     newOverlays*: seq[OverlayDef]
 
-  OverlayDef* = tuple[range: Range[Point], text: string, scope: string = "", bias: Bias = Bias.Left, renderId: int = 0, location: OverlayRenderLocation = OverlayRenderLocation.Inline]
+  OverlayDef* = tuple[range: Range[Point], text: string, scope: string = "", bias: Bias = Bias.Left, renderId: int64 = 0, location: OverlayRenderLocation = OverlayRenderLocation.Inline]
 
   OverlayMap* = ref object
     snapshot*: OverlayMapSnapshot
@@ -706,7 +706,7 @@ proc clear*(self: OverlayMap, id: int = -1) =
     newOverlays: @[]
   ))
 
-proc addOverlay*(self: var OverlayMapSnapshot, range: Range[Point], text: string, id: int, scope: string = "", bias: Bias = Bias.Left, renderId: int = 0, location: OverlayRenderLocation = OverlayRenderLocation.Inline): Patch[OverlayPoint] =
+proc addOverlay*(self: var OverlayMapSnapshot, range: Range[Point], text: string, id: int, scope: string = "", bias: Bias = Bias.Left, renderId: int64 = 0, location: OverlayRenderLocation = OverlayRenderLocation.Inline): Patch[OverlayPoint] =
   logOverlayMapUpdate &"OverlayMapSnapshot.add {range}, '{text}', {id}, '{scope}', {bias}, {self.desc}"
   logOverlayMapUpdate self
 
@@ -788,7 +788,7 @@ proc addOverlay*(self: var OverlayMapSnapshot, range: Range[Point], text: string
   log &"-> {self.desc}"
   log self
 
-proc addOverlay*(self: OverlayMap, range: Range[Point], text: string, id: int, scope: string = "", bias: Bias = Bias.Left, renderId: int = 0, location: OverlayRenderLocation = OverlayRenderLocation.Inline) =
+proc addOverlay*(self: OverlayMap, range: Range[Point], text: string, id: int, scope: string = "", bias: Bias = Bias.Left, renderId: int64 = 0, location: OverlayRenderLocation = OverlayRenderLocation.Inline) =
   logOverlayMapUpdate &"OverlayMap.add {range}, '{text}', {id}, '{scope}', bias, {self.snapshot.desc}"
   self.enqueueOperation(OverlayMapOperation(
     id: id,

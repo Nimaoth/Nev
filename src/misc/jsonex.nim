@@ -1360,7 +1360,7 @@ proc fromJsonEx*[T](a: var T, b: JsonNodeEx, opt = Joptions()) {.raises: [ValueE
     if b.kind == JsonexNodeKind.JString and b.str.len > 0:
       a = b.str[0]
   elif T is uint|uint64: a = T(to(b, uint64))
-  elif T is Ordinal: a = cast[T](to(b, int))
+  elif T is Ordinal: a = cast[T](to(b, BiggestInt))
   elif T is pointer: a = cast[pointer](to(b, int))
   elif T is distinct:
     when nimvm:

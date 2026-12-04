@@ -1630,7 +1630,7 @@ when implModule:
         prefixOverlayId = decos.allocateOverlayId()
       if prefixOverlayId.isSome:
         let overlays = @[
-          (point(0, 0).toRange, prefix, "comment", Bias.Left, 0, OverlayRenderLocation.Inline).OverlayDef]
+          (point(0, 0).toRange, prefix, "comment", Bias.Left, 0'i64, OverlayRenderLocation.Inline).OverlayDef]
         decos.addOverlays(prefixOverlayId.get, replace = true, overlays)
 
     popup.addCustomCommand "reload-store", proc(popup: SelectorPopup, args: JsonNode): bool =

@@ -403,7 +403,7 @@ when implModule:
 
     proc handleDocumentSaved(event, payload: string) {.gcsafe, raises: [].} =
       try:
-        let id = payload.parseInt.DocumentId
+        let id = payload.parseBiggestUInt.DocumentId
         if documents.getDocument(id).getSome(doc):
           let language = doc.getLanguageComponent().getOr:
             return
@@ -416,7 +416,7 @@ when implModule:
 
     proc handleEditorRegistered(event, payload: string) {.gcsafe, raises: [].} =
       try:
-        let id = payload.parseInt.EditorIdNew
+        let id = payload.parseBiggestUInt.EditorIdNew
         if documents.getEditor(id).getSome(editor):
           let doc = editor.getEditorDocument()
           let config = doc.getConfigComponent().getOr:

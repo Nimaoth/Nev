@@ -119,7 +119,7 @@ suite "Text line rendering":
 
   test "inline custom widgets keep their measured space between chunk nodes":
     var f = newCommandFixture("abc")
-    let renderer = proc(id: int, size: vmath.Vec2, localOffset: int,
+    let renderer = proc(id: int64, size: vmath.Vec2, localOffset: int,
         builder: var UiBuilder): vmath.Vec2 {.gcsafe, raises: [].} =
       builder.node:
         discard builder.size(size.x + 30, 60)
@@ -129,7 +129,7 @@ suite "Text line rendering":
     let id = overlay.allocateId().get
     let old = overlay.snapshot.clone()
     let patch = overlay.snapshot.addOverlay(point(0, 1)...point(0, 1),
-      "XY", id, renderId = renderId.uint64.int,
+      "XY", id, renderId = renderId.int64,
       location = overlay_map.OverlayRenderLocation.Inline)
     overlay.onUpdated.invoke((overlay, old, patch, @[id]))
     f.render()

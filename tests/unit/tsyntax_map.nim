@@ -11,7 +11,8 @@ import text/syntax_map
 import treesitter/treesitter
 from treesitter/api as ts import nil
 import treesitter_json/treesitter_json/json
-import misc/[arena, util]
+import misc/[arena, util, custom_async]
+import treesitter_component, vfs
 import theme, chroma
 
 type RenderedHighlight = tuple[range: Range[Point], color: Color,
@@ -48,6 +49,11 @@ proc render(syntaxMap: SyntaxMap, cached: bool, start = Point()): seq[RenderedHi
   theme.colors["editor.foreground"] = color(1, 1, 1)
   theme.tokenColors["test"] = Style(
     foreground: color(1, 0, 0).some, fontStyle: {Bold}, fontScale: 1.25)
+  theme.tokenColors["text.strong"] = Style(
+    foreground: color(0, 0, 0, 0).some, fontStyle: {Bold})
+  theme.tokenColors["text.emphasis"] = Style(
+    foreground: color(0, 0, 0, 0).some, fontStyle: {Italic})
+  theme.tokenColors["text.literal"] = Style(foreground: color(0, 1, 0).some)
   var arena = initArena()
   var chunks = StyledChunkIterator.init(highlighter.snapshot[].rope,
     arena.addr, highlighter.some, theme)
@@ -58,6 +64,17 @@ proc render(syntaxMap: SyntaxMap, cached: bool, start = Point()): seq[RenderedHi
         chunk.fontStyle, chunk.fontScale)
 
 suite "Syntax highlight cache":
+  test "multiline highlights are clipped to each line before converting offsets":
+    let (syntaxMap, query) = newFixture("[\n1\n]")
+    defer: query.deinit()
+    for cached in [false, true, true]:
+      let chunks = syntaxMap.render(cached)
+      check chunks.len == 3
+      for row, chunk in chunks:
+        check chunk.range == (point(row, 0)...point(row, 1))
+        check chunk.color == color(1, 0, 0)
+        check chunk.fontStyle == {Bold}
+
   test "cold and warm cache match uncached styling across leaves":
     let (syntaxMap, query) = newFixture("[\n" & "1,\n".repeat(200) & "2\n]")
     defer: query.deinit()
@@ -93,3 +110,47 @@ suite "Syntax highlight cache":
     let expected = syntaxMap.render(cached = false, start = start)
     check syntaxMap.render(cached = true, start = start) == expected
     check syntaxMap.render(cached = true, start = start) == expected
+
+  test "inline Markdown is highlighted after its language loads during parsing":
+    const
+      markdownHighlights = staticRead("../../languages/markdown/queries/highlights.scm")
+      markdownInjections = staticRead("../../languages/markdown/queries/injections.scm")
+      inlineHighlights = staticRead("../../languages/markdown_inline/queries/highlights.scm")
+      inlineInjections = staticRead("../../languages/markdown_inline/queries/injections.scm")
+      content = "A **bold** and *italic* with `code`."
+    unloadTreesitterLanguage("markdown")
+    unloadTreesitterLanguage("markdown_inline")
+    defer:
+      unloadTreesitterLanguage("markdown")
+      unloadTreesitterLanguage("markdown_inline")
+    let vfs = newVFSInMemory()
+    waitFor vfs.write("markdown-highlights", markdownHighlights)
+    waitFor vfs.write("markdown-injections", markdownInjections)
+    waitFor vfs.write("app://languages/markdown_inline/queries/highlights.scm", inlineHighlights)
+    waitFor vfs.write("app://languages/markdown_inline/queries/injections.scm", inlineInjections)
+    let language = waitFor(getTreesitterLanguage(vfs, "markdown")).get
+    let highlights = waitFor(language.queryFile(vfs, "highlights", "markdown-highlights")).get
+    let injections = waitFor(language.queryFile(vfs, "injections", "markdown-injections")).get
+    let component = newTreesitterComponent(vfs)
+    let syntaxMap = component.syntaxMap
+    syntaxMap.setLanguage(language, highlights, injections, Rope.new(content))
+    syntaxMap.reparse()
+    for i in 0..<1000:
+      if not syntaxMap.isParsingAsync:
+        break
+      waitFor sleepAsync(1.milliseconds)
+    require not syntaxMap.isParsingAsync
+    check syntaxMap.snapshot.layers.len == 2
+    for cached in [false, true, true]:
+      var bold, italic, code: bool
+      for chunk in syntaxMap.render(cached):
+        let text = content[chunk.range.a.column.int..<chunk.range.b.column.int]
+        if "bold" in text:
+          bold = Bold in chunk.fontStyle
+        if "italic" in text:
+          italic = Italic in chunk.fontStyle
+        if "code" in text:
+          code = chunk.color == color(0, 1, 0)
+      check bold
+      check italic
+      check code

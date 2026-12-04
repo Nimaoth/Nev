@@ -1,5 +1,5 @@
 #use status_line text_editor_component command_service session input_handler
-# text_editor_component is needed for OpenEditorPreviewer. todo: OpenEditorPreviewer shouldn't care about text editors treesitter
+# OpenEditorPreviewer uses text_editor_component for text selections; other editor types use their own preview view.
 import std/[options, json]
 import misc/[custom_async, id, util]
 import service, view, popup, selector_popup/builder
@@ -1744,7 +1744,7 @@ when implModule:
           self.showView(view)
         return true
 
-      let editorId = item.data.parseInt.EditorIdNew.catch:
+      let editorId = item.data.parseBiggestUInt.EditorIdNew.catch:
         log lvlError, fmt"Failed to parse editor id from data '{item}'"
         return true
 
@@ -1766,7 +1766,7 @@ when implModule:
         source.retrigger()
         return true
 
-      let editorId = item.data.parseInt.EditorIdNew.catch:
+      let editorId = item.data.parseBiggestUInt.EditorIdNew.catch:
         log lvlError, fmt"Failed to parse editor id from data '{item}'"
         return true
 

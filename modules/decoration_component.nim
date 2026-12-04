@@ -16,7 +16,7 @@ const currentSourcePath2 = currentSourcePath()
 include module_base
 
 type
-  CustomOverlayRenderer* = proc(id: int, size: Vec2, localOffset: int, builder: var UiBuilder): Vec2 {.gcsafe, raises: [].}
+  CustomOverlayRenderer* = proc(id: int64, size: Vec2, localOffset: int, builder: var UiBuilder): Vec2 {.gcsafe, raises: [].}
   CustomRendererId* = distinct uint64
 
 type
@@ -29,7 +29,7 @@ type
     customHighlights*: Table[int, seq[tuple[id: Id, selection: Selection, color: string, tint: Color]]]
     customOverlayRenderers*: GenerationalSeq[CustomOverlayRenderer, CustomRendererId]
 
-  OverlayDef* = tuple[range: Range[Point], text: string, scope: string = "", bias: Bias = Bias.Left, renderId: int = 0, location: OverlayRenderLocation = OverlayRenderLocation.Inline]
+  OverlayDef* = tuple[range: Range[Point], text: string, scope: string = "", bias: Bias = Bias.Left, renderId: int64 = 0, location: OverlayRenderLocation = OverlayRenderLocation.Inline]
 
 # DLL API
 
@@ -40,7 +40,7 @@ proc decorationComponentAddSign(self: DecorationComponent, id: Id, line: int, te
 proc decorationComponentClearCustomHighlights(self: DecorationComponent, id: Id)
 proc decorationComponentAddCustomHighlight(self: DecorationComponent, id: Id, selection: Range[Point], color: string, tint: Color = color(1, 1, 1))
 proc decorationComponentClearOverlays(self: DecorationComponent, id: int = -1)
-proc decorationComponentAddOverlay(self: DecorationComponent, selection: Range[Point], text: string, id: int, scope: string, bias: Bias, renderId: int = 0, location: OverlayRenderLocation = OverlayRenderLocation.Inline)
+proc decorationComponentAddOverlay(self: DecorationComponent, selection: Range[Point], text: string, id: int, scope: string, bias: Bias, renderId: int64 = 0, location: OverlayRenderLocation = OverlayRenderLocation.Inline)
 proc decorationComponentAddOverlays(self: DecorationComponent, id: int, replace: bool, overlays: sink seq[OverlayDef])
 proc decorationComponentAddCustomRenderer(self: DecorationComponent, impl: CustomOverlayRenderer): CustomRendererId
 proc decorationComponentRemoveCustomRenderer(self: DecorationComponent, id: CustomRendererId)
@@ -62,7 +62,7 @@ proc clearCustomHighlights*(self: DecorationComponent, id: Id) {.inline.} = deco
 proc clearHighlights*(self: DecorationComponent) = decorationComponentClearHighlights(self)
 proc addCustomHighlight*(self: DecorationComponent, id: Id, selection: Range[Point], color: string, tint: Color = color(1, 1, 1)) {.inline.} = decorationComponentAddCustomHighlight(self, id, selection, color, tint)
 proc clearOverlays*(self: DecorationComponent, id: int = -1) {.inline.} = decorationComponentClearOverlays(self, id)
-proc addOverlay*(self: DecorationComponent, selection: Range[Point], text: string, id: int, scope: string, bias: Bias, renderId: int = 0, location: OverlayRenderLocation = OverlayRenderLocation.Inline) {.inline.} = decorationComponentAddOverlay(self, selection, text, id, scope, bias, renderId, location)
+proc addOverlay*(self: DecorationComponent, selection: Range[Point], text: string, id: int, scope: string, bias: Bias, renderId: int64 = 0, location: OverlayRenderLocation = OverlayRenderLocation.Inline) {.inline.} = decorationComponentAddOverlay(self, selection, text, id, scope, bias, renderId, location)
 proc addOverlays*(self: DecorationComponent, id: int, replace: bool, overlays: sink seq[OverlayDef]) = decorationComponentAddOverlays(self, id, replace, overlays)
 proc addCustomRenderer*(self: DecorationComponent, impl: CustomOverlayRenderer): CustomRendererId {.inline.} = decorationComponentAddCustomRenderer(self, impl)
 proc removeCustomRenderer*(self: DecorationComponent, id: CustomRendererId) {.inline.} = decorationComponentRemoveCustomRenderer(self, id)
@@ -165,17 +165,18 @@ when implModule:
     ## Yields a selection for each line covered by the input selection, covering the same range as the input
     ## If includeAfter is true then the selections will go until line.len, otherwise line.high
 
+    const maxColumn = when sizeof(int) > sizeof(uint32): uint32.high.int else: int.high
     let selection = selection.normalized
     if selection.first.line == selection.last.line:
       yield selection
     else:
       yield (
         selection.first,
-        (selection.first.line, uint32.high.int)
+        (selection.first.line, maxColumn)
       )
 
       for i in (selection.first.line + 1)..<selection.last.line:
-        yield ((i, 0), (i, uint32.high.int))
+        yield ((i, 0), (i, maxColumn))
 
       yield ((selection.last.line, 0), selection.last)
 
@@ -217,7 +218,7 @@ when implModule:
       of OverlayRenderLocation.Below: overlay_map.OverlayRenderLocation.Below
       of OverlayRenderLocation.Above: overlay_map.OverlayRenderLocation.Above
 
-  proc decorationComponentAddOverlay(self: DecorationComponent, selection: Range[Point], text: string, id: int, scope: string, bias: Bias, renderId: int = 0, location: OverlayRenderLocation = OverlayRenderLocation.Inline) =
+  proc decorationComponentAddOverlay(self: DecorationComponent, selection: Range[Point], text: string, id: int, scope: string, bias: Bias, renderId: int64 = 0, location: OverlayRenderLocation = OverlayRenderLocation.Inline) =
     let self = self.DecorationComponentImpl
     let location = location.toInternal
     self.displayMap.overlay.addOverlay(selection, text, id, scope, bias, renderId, location)

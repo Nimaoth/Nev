@@ -787,11 +787,11 @@ proc nuiDiagnosticColor(b: UiBuilder,
   b.themeTextStyle(index)[].textColor
 
 type TextCustomOverlayEntry = object
-  renderId: int
+  renderId: int64
   localOffset: int
   location: overlay_map.OverlayRenderLocation
 
-proc getCustomOverlayRenderer(self: TextDocumentEditor, renderId: int): Option[CustomOverlayRenderer] =
+proc getCustomOverlayRenderer(self: TextDocumentEditor, renderId: int64): Option[CustomOverlayRenderer] =
   if self.decorations.isNil or renderId == 0:
     return none(CustomOverlayRenderer)
   return self.decorations.customOverlayRenderers.tryGet(renderId.CustomRendererId)

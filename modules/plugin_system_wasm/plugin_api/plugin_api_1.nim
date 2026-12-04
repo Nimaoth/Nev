@@ -1008,7 +1008,7 @@ proc textEditorAddCustomRenderCallback*(instance: ptr InstanceData; editor: Text
   if instance.host == nil:
     return
   if instance.host.editors.getEditor(editor.id.EditorIdNew).getSome(editor) and editor.getDecorationComponent().getSome(decorations):
-    let id = decorations.addCustomRenderer proc(id: int, size: vmath.Vec2, localOffset: int, builder: var UiBuilder): vmath.Vec2 =
+    let id = decorations.addCustomRenderer proc(id: int64, size: vmath.Vec2, localOffset: int, builder: var UiBuilder): vmath.Vec2 =
       var commands: RenderCommands
       try:
         let ret = instance.funcs.handleTextOverlayRender(fun, data, id, size.toWasm, localOffset.int32).okOr(err):
@@ -1049,7 +1049,7 @@ proc textEditorAddOverlay*(instance: ptr InstanceData; editor: TextEditor; selec
   if instance.host == nil:
     return
   if instance.host.editors.getEditor(editor.id.EditorIdNew).getSome(editor) and editor.getDecorationComponent().getSome(decos):
-    decos.addOverlay(selections.toInternal.toRange, text, id.int, scope, bias.toInternal, renderId.int, location.toInternal)
+    decos.addOverlay(selections.toInternal.toRange, text, id.int, scope, bias.toInternal, renderId, location.toInternal)
 
 proc textEditorClearOverlays*(instance: ptr InstanceData; editor: TextEditor; id: int64): void =
   if instance.host == nil:

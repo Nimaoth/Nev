@@ -135,10 +135,10 @@ when implModule:
   proc getMarkdownComponent*(self: ComponentOwner): Option[MarkdownComponent] {.gcsafe, raises: [].} =
     return self.getComponent(MarkdownComponentId).mapIt(it.MarkdownComponent)
 
-  proc getMarkdownFromEditorId(editorId: int): Option[MarkdownComponent] =
+  proc getMarkdownFromEditorId(editorId: EditorIdNew): Option[MarkdownComponent] =
     let editors = getServices().getService(DocumentEditorService).getOr:
       return MarkdownComponent.none
-    let editor = editors.getEditor(editorId.EditorIdNew).getOr:
+    let editor = editors.getEditor(editorId).getOr:
       return MarkdownComponent.none
     editor.getMarkdownComponent()
 
@@ -265,7 +265,7 @@ when implModule:
                 if overlayWidth > 0:
                   let ch = if cell.isDelimiter: "-" else: " "
                   let text = ch.repeat(overlayWidth)
-                  overlaysToAdd.add (cell.range.b...cell.range.b, text, "comment", Bias.Right, 0, OverlayRenderLocation.Inline)
+                  overlaysToAdd.add (cell.range.b...cell.range.b, text, "comment", Bias.Right, 0'i64, OverlayRenderLocation.Inline)
     if overlaysToAdd.len > 0:
       decorations.addOverlays(self.tableOverlayId.get, replace = true, overlaysToAdd)
 
@@ -363,7 +363,7 @@ when implModule:
         for overlayRange in overlays:
           if overlayRange.a.row.int in self.currentLines or overlayRange.a > endPoint:
             continue
-          visibleOverlays.add (overlayRange, "", "comment", Bias.Right, 0, OverlayRenderLocation.Inline)
+          visibleOverlays.add (overlayRange, "", "comment", Bias.Right, 0'i64, OverlayRenderLocation.Inline)
         decorations.addOverlays(self.delimiterOverlayId.get, replace = true, visibleOverlays)
         asyncSpawn self.updateTablesAsync()
 
@@ -442,7 +442,7 @@ when implModule:
     for overlayRange in overlays:
       if overlayRange.a.row.int in self.currentLines or overlayRange.a > endPoint:
         continue
-      visibleOverlays.add (overlayRange, "", "comment", Bias.Left, self.headerMarkerRendererId.uint64.int, OverlayRenderLocation.Below)
+      visibleOverlays.add (overlayRange, "", "comment", Bias.Left, self.headerMarkerRendererId.int64, OverlayRenderLocation.Below)
     decorations.addOverlays(self.headerOverlayId.get, replace = true, visibleOverlays)
 
   proc toggleStyle*(self: MarkdownComponent, nodeType: string, delimiters: openArray[string]) =
@@ -701,7 +701,7 @@ when implModule:
 
       let platform = getServices().getService(PlatformService)
       if platform.isSome and platform.get.platform.backend == Backend.Gui:
-        res.headerMarkerRendererId = decorations.addCustomRenderer proc(id: int, size: Vec2, localOffset: int, builder: var UiBuilder): Vec2 =
+        res.headerMarkerRendererId = decorations.addCustomRenderer proc(id: int64, size: Vec2, localOffset: int, builder: var UiBuilder): Vec2 =
           builder.node:
             discard builder.position(5, -2).size(max(size.x - 10, 0.0'f32), 1)
               .finishAnchors().backgroundColor(rgba(0.7, 0.7, 0.7, 0.2))
@@ -748,7 +748,7 @@ when implModule:
     return res
 
   proc getMarkdownComponent(arg: JsonNodeEx): MarkdownComponent {.raises: [ValueError].} =
-    let editorId = arg.jsonTo(int)
+    let editorId = arg.jsonTo(EditorIdNew)
     return getMarkdownFromEditorId(editorId).getOr:
       raise newException(ValueError, "Markdown component not found for editor id: " & $editorId)
 
@@ -766,7 +766,7 @@ when implModule:
 
     proc handleEditorRegistered(event, payload: string) {.gcsafe, raises: [].} =
       try:
-        let id = payload.parseInt.EditorIdNew
+        let id = payload.parseBiggestUInt.EditorIdNew
         if documents.getEditor(id).getSome(editor):
           let doc = editor.getEditorDocument()
           let config = doc.getConfigComponent().getOr:

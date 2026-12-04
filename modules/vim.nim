@@ -29,7 +29,7 @@ when implModule:
 
   proc fromJsonExHook*(val: var TextEditor, jsonNode: JsonNodeEx, opt = Joptions()) {.raises: [ValueError].} =
     if jsonNode.kind == JInt:
-      let editor = getServiceChecked(DocumentEditorService).getEditor(jsonNode.getInt.EditorIdNew)
+      let editor = getServiceChecked(DocumentEditorService).getEditor(jsonNode.getBiggestInt.EditorIdNew)
       if editor.isSome:
         val = initTextEditor(editor.get)
         return

@@ -75,7 +75,7 @@ when implModule:
       self.closeCustomPreview()
       return nil
 
-    let editorId = item.data.parseInt.EditorIdNew.catch:
+    let editorId = item.data.parseBiggestUInt.EditorIdNew.catch:
       self.closeCustomPreview()
       return nil
 
@@ -121,7 +121,7 @@ when implModule:
     self.closeCustomPreview()
     self.editor = editor
 
-    let editorId = item.data.parseInt.EditorId.catch:
+    let editorId = item.data.parseBiggestUInt.EditorId.catch:
       log lvlError, fmt"Failed to parse editor id from data '{item}'"
       return
 

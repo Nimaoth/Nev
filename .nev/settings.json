@@ -190,6 +190,18 @@
             "command": "nim ./tools/nev_build.nims build-static --nuigi-dir:C:/dev/nuigi",
             "group": "build-run"
         },
+        "nev-wasm": {
+            "description": "Build Nev for WebAssembly",
+            "setup": "C:/dev/emsdk/emsdk.ps1 activate",
+            "command": "C:/dev/Nim_2.4.0/bin/nim.exe ./tools/nev_build.nims build-wasm --nuigi-dir:C:/dev/nuigi --nim:C:/dev/Nim_2.4.0/bin/nim.exe",
+            "group": "build-run"
+        },
+        "nev-wasm-release": {
+            "description": "Build Nev for WebAssembly (release, size optimized)",
+            "setup": "C:/dev/emsdk/emsdk.ps1 activate",
+            "command": "C:/dev/Nim_2.4.0/bin/nim.exe ./tools/nev_build.nims build-wasm-release --nuigi-dir:C:/dev/nuigi --nim:C:/dev/Nim_2.4.0/bin/nim.exe",
+            "group": "build-run"
+        },
         "nev-dynamic-nim-2-4": {
             "description": "Build Nev dynamic with Nim 2.4",
             "command": "C:/dev/Nim_2.4.0/bin/nim.exe ./tools/nev_build.nims build-dynamic --nuigi-dir:C:/dev/nuigi --nim:C:/dev/Nim_2.4.0/bin/nim.exe",
@@ -251,6 +263,11 @@
             "command": "ntagger -f ./tags -p src patches modules",
             "group": "build-run"
         },
+        "update-nuigi": {
+            "description": "Update Nuigi",
+            "command": "nim ./tools/nev_build.nims update-nuigi --nuigi-dir:C:/dev/nuigi",
+            "group": "build-run"
+        },
         "ctags-deps": {
             "description": "Build deps CTags",
             "command": "ntagger -f ./deps/tags -e tests -e experiments -e xio -e bearssl -e bitty -e c2nim -e crunchy -e docopt -e flatty -e graphemes -e httputils -e libssh2 -e mddoc -e nimgen -e opengl -e segmentation -e ssh2 -e supersnappy -e unicodedb -e unicodeplus -e unittest2 -e winim -e xio -e xflywind -e npeg -p deps",
@@ -262,6 +279,12 @@
             "command": "nev --monitor:1",
             "group": "build-run"
         },
+        "run-nev-wasm": {
+            "kind": "run",
+            "description": "Serve Nev WebAssembly",
+            "command": "python tools/serve_wasm.py",
+            "group": "build-run"
+        },
         "debug-nev-raddbg": {
             "kind": "run",
             "description": "Debug Nev (raddbg)",
@@ -270,12 +293,4 @@
         }
     },
 
-    "x+startup-commands": [
-        ".lsp-log-server-debug true",
-        ".lsp-log-verbose true"
-    ],
-
-    // "+wasm-plugin-post-load-commands": [
-    //     "load-vscode-debugger-config \".vscode/launch.json\""
-    // ]
 }

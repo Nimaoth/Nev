@@ -913,10 +913,10 @@ proc moveCursor(self: TextDocumentEditor, cursor: SelectionCursor,
 proc toJson*(self: api.TextDocumentEditor, opt = initToJsonOptions()): JsonNode =
   result = newJObject()
   result["type"] = newJString("editor.text")
-  result["id"] = newJInt(self.id.int)
+  result["id"] = newJInt(self.id.int64)
 
 proc fromJsonHook*(t: var api.TextDocumentEditor, jsonNode: JsonNode) {.raises: [ValueError].} =
-  t.id = api.EditorId(jsonNode["id"].jsonTo(int))
+  t.id = jsonNode["id"].jsonTo(api.EditorId)
 
 # proc logOverlayMap(self: TextDocumentEditor) =
 #   debug &"\n{self.displayMap.overlay.snapshot}"
@@ -2200,7 +2200,7 @@ proc clearOverlays*(self: TextDocumentEditor, id: int = -1) =
   self.displayMap.overlay.clear(id)
   self.markDirty()
 
-proc addOverlay*(self: TextDocumentEditor, selection: Selection, text: string, id: int, scope: string, bias: Bias, renderId: int = 0, location: overlay_map.OverlayRenderLocation = overlay_map.OverlayRenderLocation.Inline) =
+proc addOverlay*(self: TextDocumentEditor, selection: Selection, text: string, id: int, scope: string, bias: Bias, renderId: int64 = 0, location: overlay_map.OverlayRenderLocation = overlay_map.OverlayRenderLocation.Inline) =
   self.displayMap.overlay.addOverlay(selection.toRange, text, id, scope, bias, renderId, location)
   self.markDirty()
 
@@ -4326,7 +4326,7 @@ proc textEditorHandleAction(self: DocumentEditor, action: string, arg: string, r
       for a in newStringStream(arg).parseJsonFragments():
         args.add a
 
-    let res = self.commands.executeCommand(action & " " & arg, record = false, context = newJexInt(self.id.int), namespace = "text")
+    let res = self.commands.executeCommand(action & " " & arg, record = false, context = newJexInt(self.id.int64), namespace = "text")
     if res.isSome:
       return newJString(res.get).some
   except CatchableError:
@@ -4564,14 +4564,14 @@ proc updateColorOverlays(self: TextDocumentEditor) {.async.} =
           value: value, first: snapshot.anchorAfter(r.a), last: snapshot.anchorBefore(r.b))
         capture entry:
           entry.rendererId = self.decorations.addCustomRenderer(
-            proc(id: int, size: Vec2, localOffset: int, builder: var UiBuilder): Vec2 =
+            proc(id: int64, size: Vec2, localOffset: int, builder: var UiBuilder): Vec2 =
               if localOffset != 0:
                 return vec2(0, size.y)
               return self.renderColorOverlay(entry, builder))
       colorOverlays.add entry
       retainedRenderers.incl entry.rendererId.uint64
       overlays.add (r.a...r.a, " ", "", Bias.Left,
-        entry.rendererId.uint64.int, overlay_map.OverlayRenderLocation.Inline)
+        entry.rendererId.int64, overlay_map.OverlayRenderLocation.Inline)
 
     if self.overlayIdColorHighlight.isSome:
       self.displayMap.overlay.addOverlays(self.overlayIdColorHighlight.get, true, overlays)

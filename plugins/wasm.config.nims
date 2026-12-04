@@ -33,6 +33,7 @@ switch("path", "../../src/misc")
 switch("path", "../../plugin_api")
 switch("d", "release")
 switch("d", "wasm")
+switch("d", "wasmPlugin")
 switch("nimcache", "../../nimcache")
 
 switch("stackTrace", "on")

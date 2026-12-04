@@ -1,14 +1,15 @@
-import wasmtime
-
 const currentSourcePath2 = currentSourcePath()
 include module_base
 
-proc getGlobalWasmEngine*(): ptr WasmEngineT {.modrtl, gcsafe, raises: [].}
+when not defined(wasm):
+  import wasmtime
 
-when implModule:
-  let config = newConfig()
-  var gEngine = newEngine(config)
+  proc getGlobalWasmEngine*(): ptr WasmEngineT {.modrtl, gcsafe, raises: [].}
 
-  proc getGlobalWasmEngine*(): ptr WasmEngineT =
-    {.gcsafe.}:
-      return gEngine
+  when implModule:
+    let config = newConfig()
+    var gEngine = newEngine(config)
+
+    proc getGlobalWasmEngine*(): ptr WasmEngineT =
+      {.gcsafe.}:
+        return gEngine

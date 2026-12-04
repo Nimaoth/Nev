@@ -1,9 +1,9 @@
 import std/[options, strutils, tables, os, random, strformat, locks]
 import nimsumtree/[rope, arc]
 import misc/[custom_async, util, custom_logger, custom_regex, id]
-import fsnotify
+import fsnotify/base
 
-export fsnotify.PathEvent, fsnotify.FileEventAction
+export base.PathEvent, base.FileEventAction
 
 {.push gcsafe.}
 {.push raises: [].}

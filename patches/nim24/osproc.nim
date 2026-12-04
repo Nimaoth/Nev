@@ -998,85 +998,90 @@ elif not defined(useNimRtl):
       args: openArray[string] = [], env: StringTableRef = nil,
       options: set[ProcessOption] = {poStdErrToStdOut}):
     owned Process =
-    var
-      pStdin, pStdout, pStderr: array[0..1, cint] = default(array[0..1, cint])
-    new(result)
-    result.options = options
-    result.exitFlag = true
-
-    if poParentStreams notin options:
-      if pipe(pStdin) != 0'i32 or pipe(pStdout) != 0'i32 or
-         pipe(pStderr) != 0'i32:
-        raiseOSError(osLastError())
-
-    var data: StartProcessData = default(StartProcessData)
-    var sysArgsRaw: seq[string]
-    if poEvalCommand in options:
-      const useShPath {.strdefine.} =
-        when not defined(android): "/bin/sh"
-        else: "/system/bin/sh"
-      data.sysCommand = useShPath
-      sysArgsRaw = @[useShPath, "-c", command]
-      assert args.len == 0, "`args` has to be empty when using poEvalCommand."
+    ##### patch begin - Reject unsupported browser process creation before allocating resources
+    when defined(emscripten):
+      raise newException(OSError, "External process creation is not supported on Emscripten: " & command)
     else:
-      data.sysCommand = command
-      sysArgsRaw = @[command]
-      for arg in args.items:
-        sysArgsRaw.add arg
+      ##### patch end
+      var
+        pStdin, pStdout, pStderr: array[0..1, cint] = default(array[0..1, cint])
+      new(result)
+      result.options = options
+      result.exitFlag = true
 
-    var pid: Pid
+      if poParentStreams notin options:
+        if pipe(pStdin) != 0'i32 or pipe(pStdout) != 0'i32 or
+           pipe(pStderr) != 0'i32:
+          raiseOSError(osLastError())
 
-    var sysArgs = allocCStringArray(sysArgsRaw)
-    defer: deallocCStringArray(sysArgs)
-
-    var sysEnv = if env == nil:
-        envToCStringArray()
+      var data: StartProcessData = default(StartProcessData)
+      var sysArgsRaw: seq[string]
+      if poEvalCommand in options:
+        const useShPath {.strdefine.} =
+          when not defined(android): "/bin/sh"
+          else: "/system/bin/sh"
+        data.sysCommand = useShPath
+        sysArgsRaw = @[useShPath, "-c", command]
+        assert args.len == 0, "`args` has to be empty when using poEvalCommand."
       else:
-        envToCStringArray(env)
+        data.sysCommand = command
+        sysArgsRaw = @[command]
+        for arg in args.items:
+          sysArgsRaw.add arg
 
-    defer: deallocCStringArray(sysEnv)
+      var pid: Pid
 
-    data.sysArgs = sysArgs
-    data.sysEnv = sysEnv
-    data.pStdin = pStdin
-    data.pStdout = pStdout
-    data.pStderr = pStderr
-    data.workingDir = workingDir
-    data.options = options
+      var sysArgs = allocCStringArray(sysArgsRaw)
+      defer: deallocCStringArray(sysArgs)
 
-    when useProcessAuxSpawn:
-      var currentDir = getCurrentDir()
-      pid = startProcessAuxSpawn(data)
-      if workingDir.len > 0:
-        setCurrentDir(currentDir)
-    else:
-      pid = startProcessAuxFork(data)
+      var sysEnv = if env == nil:
+          envToCStringArray()
+        else:
+          envToCStringArray(env)
 
-    # Parent process. Copy process information.
-    if poEchoCmd in options:
-      echo(command, " ", join(args, " "))
-    result.id = pid
-    result.exitFlag = false
+      defer: deallocCStringArray(sysEnv)
 
-    if poParentStreams in options:
-      # does not make much sense, but better than nothing:
-      result.inHandle = 0
-      result.outHandle = 1
-      if poStdErrToStdOut in options:
-        result.errHandle = result.outHandle
+      data.sysArgs = sysArgs
+      data.sysEnv = sysEnv
+      data.pStdin = pStdin
+      data.pStdout = pStdout
+      data.pStderr = pStderr
+      data.workingDir = workingDir
+      data.options = options
+
+      when useProcessAuxSpawn:
+        var currentDir = getCurrentDir()
+        pid = startProcessAuxSpawn(data)
+        if workingDir.len > 0:
+          setCurrentDir(currentDir)
       else:
-        result.errHandle = 2
-    else:
-      result.inHandle = pStdin[writeIdx]
-      result.outHandle = pStdout[readIdx]
-      if poStdErrToStdOut in options:
-        result.errHandle = result.outHandle
-        discard close(pStderr[readIdx])
+        pid = startProcessAuxFork(data)
+
+      # Parent process. Copy process information.
+      if poEchoCmd in options:
+        echo(command, " ", join(args, " "))
+      result.id = pid
+      result.exitFlag = false
+
+      if poParentStreams in options:
+        # does not make much sense, but better than nothing:
+        result.inHandle = 0
+        result.outHandle = 1
+        if poStdErrToStdOut in options:
+          result.errHandle = result.outHandle
+        else:
+          result.errHandle = 2
       else:
-        result.errHandle = pStderr[readIdx]
-      discard close(pStderr[writeIdx])
-      discard close(pStdin[readIdx])
-      discard close(pStdout[writeIdx])
+        result.inHandle = pStdin[writeIdx]
+        result.outHandle = pStdout[readIdx]
+        if poStdErrToStdOut in options:
+          result.errHandle = result.outHandle
+          discard close(pStderr[readIdx])
+        else:
+          result.errHandle = pStderr[readIdx]
+        discard close(pStderr[writeIdx])
+        discard close(pStdin[readIdx])
+        discard close(pStdout[writeIdx])
 
   when useProcessAuxSpawn:
     proc startProcessAuxSpawn(data: StartProcessData): Pid =

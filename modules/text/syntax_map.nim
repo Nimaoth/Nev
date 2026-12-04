@@ -206,6 +206,7 @@ type
     injectionQuery*: TSQuery
     currentContentFailedToParse*: bool
     isParsingAsync*: bool
+    reparseRequested: bool
     changes*: seq[tuple[edit: TSInputEdit, rope: Rope]]
     changesAsync*: seq[tuple[edit: TSInputEdit, rope: Rope]]
     onParsed*: Event[void]
@@ -794,6 +795,7 @@ proc reparseAsync(self: SyntaxMap) {.async.} =
     if self.currentContentFailedToParse:
       return
 
+    self.reparseRequested = false
     let oldLanguage = self.language
     let rope = self.currentSnapshot.rope
 
@@ -850,6 +852,8 @@ proc reparseAsync(self: SyntaxMap) {.async.} =
     if self.changesAsync.len == 0:
       assert self.changes.len == 0
       self.onParsed.invoke()
+      if self.reparseRequested:
+        continue
       return
 
     self.currentContentFailedToParse = false
@@ -867,7 +871,9 @@ proc reparseAsync(self: SyntaxMap) {.async.} =
     self.onParsed.invoke()
 
 proc reparse*(self: SyntaxMap) =
-  if not self.isParsingAsync:
+  if self.isParsingAsync:
+    self.reparseRequested = true
+  else:
     asyncSpawn self.reparseAsync()
 
 func endPoint*(self: RopeChunk): Point = Point(row: self.point.row, column: self.point.column + self.len.uint32)
@@ -1557,7 +1563,7 @@ proc next*(self: var StyledChunkIterator): Option[StyledChunk] =
 
   assert nextDiagnosticEndPoint >= currentChunk.point
   let maxEndPoint = min(currentChunk.endPoint, nextDiagnosticEndPoint)
-  let maxLocalOffset = min(currentChunk.len, maxEndPoint.column.int - currentChunk.point.column.int)
+  let maxLocalOffset = min(currentChunk.len.uint32, maxEndPoint.column - currentChunk.point.column).int
 
   if self.highlights.len > 0:
     assert currentPoint.row == self.highlights[0].range.a.row
@@ -1566,7 +1572,7 @@ proc next*(self: var StyledChunkIterator): Option[StyledChunk] =
       assert nextHighlight.range.a.row == currentChunk.point.row
       assert nextHighlight.range.a.row == nextHighlight.range.b.row
       if currentPoint < nextHighlight.range.a:
-        self.localOffset = min(maxLocalOffset, nextHighlight.range.a.column.int - currentChunk.point.column.int)
+        self.localOffset = min(maxLocalOffset.uint32, nextHighlight.range.a.column - currentChunk.point.column).int
         assert self.localOffset >= 0
         currentChunk.data = cast[ptr UncheckedArray[char]](currentChunk.data[startOffset].addr)
         currentChunk.len = self.localOffset - startOffset
@@ -1575,7 +1581,7 @@ proc next*(self: var StyledChunkIterator): Option[StyledChunk] =
         currentChunk.point.column += startOffset.uint32
         return StyledChunk(chunk: currentChunk, underline: underline, color: self.defaultColor).some
       elif currentPoint < nextHighlight.range.b:
-        self.localOffset = min(maxLocalOffset, nextHighlight.range.b.column.int - currentChunk.point.column.int)
+        self.localOffset = min(maxLocalOffset.uint32, nextHighlight.range.b.column - currentChunk.point.column).int
         assert self.localOffset >= 0
         self.highlightsIndex = self.highlightsIndex + 1
         currentChunk.data = cast[ptr UncheckedArray[char]](currentChunk.data[startOffset].addr)

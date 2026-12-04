@@ -506,7 +506,12 @@ when implModule:
       self.path = path
       self.loadDefaultIgnoreFile()
 
-      getServiceChecked(PlatformService).platform.setTitle(&"{path.splitPath.tail} - {path.splitPath.head}")
+      let (head, tail) = path.splitPath
+      var title = "Nev"
+      for part in [tail, head]:
+        if part.len > 0:
+          title.add " - " & part
+      getServiceChecked(PlatformService).platform.setTitle(title)
     else:
       self.additionalPaths.add path
 
