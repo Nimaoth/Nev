@@ -173,10 +173,10 @@ This file documents most settings. Some settings are not documented yet. You mig
 | `ui.toast.max` | int | 5 | Max number of toast to show at a time |
 | `ui.toast.style` | "minimal", "box" | "minimal" | Animate toast positions |
 | `ui.toolbar.enabled` | bool | true | Show the toolbar with icon buttons on the left side of the window. |
-| `ui.ui-font-family` | string | "app://fonts/Noto_Sans/static/NotoSans-Regular.ttf" | Full path to the regular UI font file. |
-| `ui.ui-font-family-bold` | string | "app://fonts/Noto_Sans/static/NotoSans-Bold.ttf" | Full path to the bold UI font file. |
-| `ui.ui-font-family-bold-italic` | string | "app://fonts/Noto_Sans/static/NotoSans-BoldItalic.ttf" | Full path to the bold italic UI font file. |
-| `ui.ui-font-family-italic` | string | "app://fonts/Noto_Sans/static/NotoSans-Italic.ttf" | Full path to the italic UI font file. |
+| `ui.ui-font-family` | string | "app://fonts/Ubuntu/Ubuntu-Regular.ttf" | Full path to the regular UI font file. |
+| `ui.ui-font-family-bold` | string | "app://fonts/Ubuntu/Ubuntu-Bold.ttf" | Full path to the bold UI font file. |
+| `ui.ui-font-family-bold-italic` | string | "app://fonts/Ubuntu/Ubuntu-BoldItalic.ttf" | Full path to the bold italic UI font file. |
+| `ui.ui-font-family-italic` | string | "app://fonts/Ubuntu/Ubuntu-Italic.ttf" | Full path to the italic UI font file. |
 | `ui.view-panel.content-corner-radius` | float | 8 | Corner radius of the bottom corners of the view panel content. |
 | `ui.view-panel.content-padding` | float | 4 | Padding inside the view panel content. |
 | `ui.view-panel.corner-radius` | float | 8 | Corner radius of the view panel root. |
