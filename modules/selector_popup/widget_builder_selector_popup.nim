@@ -103,12 +103,9 @@ proc buildSelectorPopupRow(
         .textStyleIndex(int(UiStyleIndexSmallText))
         .text(item.details.join("  "))
 
-    # NUI-GAP: old row click is capture(completionIndex)+onClickAny (any button,
-    # absolute cachedScrollOffset+i index); new wasClicked has different gesture
-    # semantics and relies on virtual-list itemIndex (see §24).
     if b.wasClicked(includeChildren = true):
       popup.selectNth(itemIndex)
-      if popup.isInLayout:
+      if popup.isInLayout or b.wasDoubleClicked(includeChildren = true):
         popup.accept()
   except:
     discard
