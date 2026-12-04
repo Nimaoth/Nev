@@ -8,7 +8,7 @@ discard """
 include ../../modules/terminal/render
 import std/[unittest, deques]
 import terminal/vterm
-import terminal/terminal as terminalModule {.all.}
+import terminal/terminal {.all.}
 import misc/[custom_async, channel]
 import config_store
 from scripting_api import SshOptions
@@ -25,9 +25,9 @@ init_module_move_database()
 gServices.waitForServices()
 
 test "Kitty key encoding accepts 64-bit input events":
-  check terminalModule.inputToKittyKey(input_api.INPUT_ENTER.int64) == (13'u32, 'u')
-  check terminalModule.inputToKittyKey(input_api.INPUT_LEFT.int64) == (1'u32, 'D')
-  check terminalModule.inputToKittyKey(0x1F600'i64) == (0x1F600'u32, 'u')
+  check terminal.inputToKittyKey(input_api.INPUT_ENTER.int64) == (13'u32, 'u')
+  check terminal.inputToKittyKey(input_api.INPUT_LEFT.int64) == (1'u32, 'D')
+  check terminal.inputToKittyKey(0x1F600'i64) == (0x1F600'u32, 'u')
 
 proc measureTerminalListText(text: openArray[char], fontId: UiFontId,
     fontSize, maxWidth: float32, textFlags: UiTextFlags): UiTextArrangement {.raises: [].} =
@@ -130,7 +130,7 @@ suite "Terminal worker row window":
       state.scrollbackBuffer.addLast(@[cell])
     let text = "X\r\nY"
     discard vt.writeInput(text.cstring, text.len.csize_t)
-    var buffer = terminalModule.createTerminalBuffer(state)
+    var buffer = terminal.createTerminalBuffer(state)
     check state.terminalRowWindow() == (0, 4)
     check buffer.width == 2
     check buffer.height == 4
@@ -141,7 +141,7 @@ suite "Terminal worker row window":
       check buffer[1, row].isEmpty
     state.viewportFollowTail = true
     state.viewportRows = 2
-    buffer = terminalModule.createTerminalBuffer(state)
+    buffer = terminal.createTerminalBuffer(state)
     check state.terminalRowWindow() == (3, 7)
     for row, letter in ['D', 'E', 'X', 'Y']:
       var rendered = ""
