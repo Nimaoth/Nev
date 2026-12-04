@@ -1,6 +1,8 @@
 when not defined(emscripten):
   {.error: "browser_main requires Emscripten".}
 
+import std/os
+import results
 import prof
 import misc/[custom_async, custom_logger, timer, util]
 import app_options, platform, scripting_api, service
@@ -19,18 +21,30 @@ proc emscripten_get_main_loop_timing(mode, value: ptr cint) {.
   importc, header: "<emscripten.h>".}
 proc emscripten_set_main_loop_timing(mode, value: cint): cint {.
   importc, header: "<emscripten.h>".}
+proc emscripten_run_script_string(script: cstring): cstring {.
+  importc, header: "<emscripten.h>".}
 
 const EM_TIMING_RAF = 1.cint
 
 logCategory "browser-main"
 
 let startupTimer = startTimer()
-gAppOptions.disableNimScriptPlugins = true
-gAppOptions.disableWasmPlugins = true
-gAppOptions.disableOldWasmPlugins = true
 
 when defined(allowConsoleLogger):
   logger().enableConsoleLogger()
+
+let urlOptions = browserAppOptions($emscripten_run_script_string("window.location.search"))
+if urlOptions.isErr:
+  log lvlError, "Invalid browser startup options: ", urlOptions.error.msg, ". Using browser defaults."
+  gAppOptions = browserAppOptions("").get
+else:
+  gAppOptions = urlOptions.get
+
+try:
+  setCurrentDir("/home/web_user")
+except OSError as e:
+  log lvlError, "Failed to open browser home workspace: ", e.msg
+  quit(1)
 
 let plat = newSdlPlatform()
 plat.backend = Backend.Gui
