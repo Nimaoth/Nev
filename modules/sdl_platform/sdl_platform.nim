@@ -26,6 +26,7 @@ when implModule:
   import nuigi/text/fonts
   import nuigi/rendering/mesh
   import nuigi/rendering/render2d
+  import nuigi/rendering/sdl3_svg
   import nuigi/widgets, nuigi/widgets/[windows, plot]
   import nuigi/debug/[debug_panel, profiler, profiler_ui, frame_dump]
   import nuigi/styling/theme_editor
@@ -137,6 +138,7 @@ when implModule:
       # Nuigi state – all demo globals moved onto the platform (nui now stored in Platform base)
       nuiInitialized: bool
       fontRender: FontRender
+      svgRender: SdlSvgRender
       # Render2D owns the font atlas texture and the main UI frame target
       # (render2D.target); the UI is presented to the swapchain from there.
       debugPanel: DebugPanel
@@ -888,6 +890,11 @@ when implModule:
     self.nui.createCacheTextureFn = createNuiCacheTexture
     self.nui.freeCacheTextureFn = freeNuiCacheTexture
     self.nui.cacheTextureUserData = cast[pointer](self)
+    when defined(emscripten):
+      self.svgRender.init(self.renderer)
+    else:
+      self.svgRender.init(self.gpu)
+    self.svgRender.install(self.nui)
     self.nuiInitialized = true
     self.syncFontStyles()
     self.themeEditor.listFonts = themeEditorListFonts
@@ -1905,6 +1912,9 @@ when implModule:
       if self.nuiInitialized:
         # Releases widget cache GPU textures through freeNuiCacheTexture.
         self.nui.clearWidgetCaches()
+        self.nui.rasterizeSvgFn = nil
+        self.nui.svgUserData = nil
+        self.svgRender.deinit()
       self.cacheMsaa.clear()
       when defined(emscripten):
         if self.fontTexture != nil:
