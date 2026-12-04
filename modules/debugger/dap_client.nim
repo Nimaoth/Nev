@@ -469,23 +469,24 @@ proc deinit*(client: DAPClient) =
 proc parseResponse(client: DAPClient): Future[JsonNode] {.async.} =
   try:
     var headers = initTable[string, string]()
-    var line = await client.connection.recvLine
+    var originalLine = await client.connection.recvLine
 
     var sleepCounter = 0
-    while client.connection.isNotNil and line == "":
+    while client.connection.isNotNil and originalLine == "":
       inc sleepCounter
       if sleepCounter > 3:
         await sleepAsync(30.milliseconds)
         sleepCounter = 0
         continue
 
-      line = await client.connection.recvLine
+      originalLine = await client.connection.recvLine
 
     if client.connection.isNil:
       return newJNull()
 
     var success = true
-    var lines = @[line]
+    var lines = @[originalLine]
+    var line = originalLine
 
     while line != "" and line != "\r\n":
       if client.connection.isNil:
