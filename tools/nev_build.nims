@@ -630,7 +630,8 @@ proc buildNevWasm(release = false) =
   let cacheDir = if release: "nimcache/nev-wasm-release" else: "nimcache/nev-wasm"
   let linkArgs = " " & ("--passL:-L" & wasmSdlDir.absolutePath).quoteShell & " --passL:-lSDL3" &
     " " & ("--passL:-pthread -sPTHREAD_POOL_SIZE=3 -sSTANDALONE_WASM=0 -sERROR_ON_UNDEFINED_SYMBOLS=0 " &
-      linkMode & " -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=134217728 -sMAXIMUM_MEMORY=4294967296 -obuild/nev.js").quoteShell
+      linkMode & " --embed-file README.md@/home/web_user/README.md" &
+      " -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=134217728 -sMAXIMUM_MEMORY=4294967296 -obuild/nev.js").quoteShell
   exec wasmCompilerArgs() & compileArgs & " -o:build/nev.js --nimcache:" & cacheDir &
     linkArgs & " src/browser_main.nim"
   cpFile "assets/nev.html", "build/index.html"
