@@ -51,6 +51,7 @@ jobs:
           key: ${{ runner.os }}-wasm-nim-2.4.0-emsdk-4.0.10-${{ hashFiles('atlas.lock', 'tools/nev_build.nims') }}
 
       - name: Install dependency tooling
+        working-directory: ${{ runner.temp }}
         run: |
           nimble install https://github.com/Nimaoth/nimgen@0.5.4 -y
           nimble install https://github.com/nim-lang/atlas@#b2b0b20feac205c75e5b6eff98a8dd8f0303ab64 -y
