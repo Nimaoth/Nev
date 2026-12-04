@@ -316,12 +316,17 @@ when implModule:
       default
 
   proc renderKeymaps(self: DashboardView, nui: var UiBuilder, section: var SectionInfo) {.gcsafe, raises: [].} =
-    var commands: seq[(string, string)] = @[]
+    var commands: seq[(string, string, string)] = @[]
     if section.config != nil and section.config.hasKey("commands"):
       for cmdNode in section.config["commands"].getElems:
         let cmd = cmdNode.getStr
-        let label = cmd.split('-').mapIt(it.capitalizeAscii).join(" ")
-        commands.add (cmd, label)
+        let commandParts = cmd.splitWhitespace
+        if commandParts.len == 0:
+          log lvlWarn, "dashboard: skipping empty command"
+          continue
+        let commandName = commandParts[0]
+        let label = commandName.split('-').mapIt(it.capitalizeAscii).join(" ")
+        commands.add (cmd, commandName, label)
 
     var activeModes: seq[string] = @["editor"]
     let services = getServices()
@@ -332,26 +337,32 @@ when implModule:
     var commandToKeys: Table[string, seq[string]]
     let events = self.events
     if events != nil and events.commandInfos != nil:
-      for (cmd, _) in commands:
-        if events.commandInfos.getInfos(cmd).getSome(infos):
+      for (_, commandName, _) in commands:
+        if events.commandInfos.getInfos(commandName).getSome(infos):
           for info in infos:
             if info.context in activeModes:
-              commandToKeys.mgetOrPut(cmd, @[]).add info.keys
+              commandToKeys.mgetOrPut(commandName, @[]).add info.keys
 
     for keys in commandToKeys.mvalues:
       keys.sort(proc(a, b: string): int = cmp(a.len, b.len))
 
     nui.layoutVertical("dashboard-keymaps"):
       discard nui.fillX().fitY().backendGap(1)
-      for (cmd, label) in commands:
-        let hasKey = cmd in commandToKeys
-        let keys = if hasKey: commandToKeys[cmd] else: @[]
+      for (cmd, commandName, label) in commands:
+        let hasKey = commandName in commandToKeys
+        let keys = if hasKey: commandToKeys[commandName] else: @[]
         nui.node:
+          let hovered = nui.wasHovered(includeChildren = true)
           discard nui.fillX().fitY().flexLayout()
             .flexDirection(FlexDirectionRow).columnGap(nui.backendSpacing(2))
+            .styleIndex(if hovered: UiStyleIndexMenuItemHover else: UiStyleIndexRow)
+            .fillBackground()
+          if nui.wasClicked(includeChildren = true):
+            discard self.commandService.executeCommand(cmd)
           nui.node:
             discard nui.fitY().flex(1.0'f32, 1.0'f32, 0.0'f32)
-              .textStyleIndex(int(UiStyleIndexDefaultText)).text(label)
+              .textStyleIndex(int(if hovered: UiStyleIndexMenuItemHoverText else: UiStyleIndexMenuItemText))
+              .text(label)
           if hasKey:
             for ki, key in keys:
               if ki > 0:
@@ -601,7 +612,7 @@ when implModule:
         "name": "commands",
         "title": "Commands",
         "side": 0,
-        "commands": ["command-line", "explore-help", "choose-file", "choose-open",
+        "commands": ["create-file \"\"", "command-line", "explore-help", "choose-file", "choose-open",
           "explore-workspace", "explore-files",
           "browse-keybinds", "explore-user-config", "quit"]
       },

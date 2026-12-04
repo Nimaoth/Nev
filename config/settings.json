@@ -1089,7 +1089,7 @@
             "name": "commands",
             "title": "Commands",
             "side": 0,
-            "commands": ["command-line", "explore-help", "choose-file", "choose-open",
+            "commands": ["create-file \"\"", "command-line", "explore-help", "choose-file", "choose-open",
                 "explore-workspace", "explore-files",
                 "browse-keybinds", "explore-user-config", "quit"]
         },
