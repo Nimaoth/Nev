@@ -21,6 +21,98 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  build-wasm:
+    name: Build WebAssembly
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout the repo
+        uses: actions/checkout@v4.1.7
+
+      - name: Install WASM build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang curl
+
+      - uses: iffy/install-nim@v5
+        with:
+          version: 2.4.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cache WASM dependencies
+        id: cache-wasm
+        uses: actions/cache@v4
+        with:
+          path: |
+            deps
+            nimcache
+            emsdk
+          key: ${{ runner.os }}-wasm-nim-2.4.0-emsdk-4.0.10-${{ hashFiles('atlas.lock', 'tools/nev_build.nims') }}
+
+      - name: Install dependency tooling
+        run: |
+          nimble install https://github.com/Nimaoth/nimgen@0.5.4 -y
+          nimble install https://github.com/nim-lang/atlas@#b2b0b20feac205c75e5b6eff98a8dd8f0303ab64 -y
+          echo "$HOME/.nimble/bin" >> "$GITHUB_PATH"
+
+      - name: Restore project dependencies
+        run: |
+          atlas rep
+          atlas install
+
+      - name: Test browser launcher
+        run: node --test tools/test_wasm_launcher.cjs
+
+      - name: Download Emscripten
+        if: steps.cache-wasm.outputs.cache-hit != 'true'
+        run: git clone --depth 1 https://github.com/emscripten-core/emsdk.git
+
+      - name: Activate Emscripten
+        run: |
+          ./emsdk/emsdk install 4.0.10
+          ./emsdk/emsdk activate 4.0.10
+
+      - name: Initialize SDL source
+        run: |
+          if [ ! -d deps/nuigi/vendor/SDL ]; then
+            mkdir -p deps/nuigi/vendor
+            git clone --depth 1 https://github.com/libsdl-org/SDL deps/nuigi/vendor/SDL
+          fi
+
+      - name: Build the Pages site
+        run: |
+          source ./emsdk/emsdk_env.sh
+          nim ./tools/nev_build.nims nuigi-deps-wasm build-wasm-release download-coi-serviceworker
+          mkdir -p build/pages
+          cp build/index.html build/nev.js build/nev.wasm \
+            build/coi-serviceworker.js build/coi-serviceworker.LICENSE build/pages/
+          cp LICENSE build/pages/
+          cp -R LICENSES build/pages/
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/pages
+
+  deploy-pages:
+    name: Deploy GitHub Pages
+    needs: build-wasm
+    runs-on: ubuntu-latest
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4
+
   build-linux:
     name: Build Linux
     runs-on: ubuntu-latest

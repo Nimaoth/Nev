@@ -78,7 +78,54 @@
       window.addEventListener("error", (event) => {
         showError("Nev failed to start: " + event.message);
       });
+
+      async function startNev() {
+        try {
+          if (!window.crossOriginIsolated) {
+            if (!window.isSecureContext) {
+              throw new Error("HTTPS or localhost is required for Nev's WebAssembly threads.");
+            }
+            if (typeof window.crossOriginIsolated !== "boolean" ||
+                !("serviceWorker" in navigator)) {
+              throw new Error("This browser does not support the cross-origin isolation required by Nev.");
+            }
+            const workerUrl = new URL("coi-serviceworker.js", window.location.href);
+            if (navigator.serviceWorker.controller &&
+                navigator.serviceWorker.controller.scriptURL === workerUrl.href) {
+              throw new Error("Cross-origin isolation could not be enabled. Check your browser settings.");
+            }
+            Module.setStatus("Enabling WebAssembly threads. The page will reload once...");
+            let timeout;
+            try {
+              await Promise.race([
+                (async () => {
+                  await navigator.serviceWorker.register(workerUrl.href);
+                  await navigator.serviceWorker.ready;
+                })(),
+                new Promise((resolve, reject) => {
+                  timeout = setTimeout(() => reject(new Error(
+                    "Timed out enabling cross-origin isolation. Check that coi-serviceworker.js is available."
+                  )), 20000);
+                })
+              ]);
+            } finally {
+              clearTimeout(timeout);
+            }
+            window.location.reload();
+            return;
+          }
+          if (typeof SharedArrayBuffer !== "function") {
+            throw new Error("SharedArrayBuffer is unavailable. Nev requires WebAssembly thread support.");
+          }
+          const script = document.createElement("script");
+          script.src = new URL("nev.js", window.location.href).href;
+          script.onerror = () => showError("Nev failed to start: could not load nev.js.");
+          document.body.appendChild(script);
+        } catch (error) {
+          showError("Nev failed to start: " + error.message);
+        }
+      }
+      startNev();
     </script>
-    <script async src="nev.js"></script>
   </body>
 </html>

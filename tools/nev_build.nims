@@ -586,6 +586,25 @@ proc wasmCompilerArgs(): string =
     " -d:enableTerminal=false -d:sdlPlatform -d:freetypeStatic -d:sdl3" & pathArgs
 
 const wasmSdlDir = "nimcache" / "nuigi-wasm-pthreads"
+const coiServiceWorkerCommit = "7b1d2a092d0d2dd2b7270b6f12f13605de26f214"
+
+proc downloadCoiServiceWorker() =
+  mkDir "build"
+  let baseUrl = "https://raw.githubusercontent.com/gzuidhof/coi-serviceworker/" &
+    coiServiceWorkerCommit & "/"
+  for (source, destination) in [
+      ("coi-serviceworker.js", "coi-serviceworker.js"),
+      ("LICENSE", "coi-serviceworker.LICENSE")]:
+    let outputPath = "build" / destination
+    let temporaryPath = outputPath & ".download"
+    try:
+      exec "curl --fail --location --retry 3 --output " & temporaryPath.quoteShell &
+        " " & (baseUrl & source).quoteShell
+      mvFile temporaryPath, outputPath
+    finally:
+      if fileExists(temporaryPath):
+        rmFile temporaryPath
+  echo "Downloaded coi-serviceworker at ", coiServiceWorkerCommit
 
 proc buildWasmSdl() =
   requireNuigi()
@@ -703,6 +722,7 @@ for kind, key, val in optParser.getopt():
   build-dynamic     Like build-static, but load modules as DLLs from native_plugins.
   build-wasm        Attempt an experimental Emscripten build (requires SDL3 WASM).
   build-wasm-release  Build size-optimized WASM without debug information or source maps.
+  download-coi-serviceworker  Download the pinned, unminified isolation worker and license.
   build-wasm-file FILE  Compile one Nim file to WASM objects without linking.
   build-wasm-all    Compile all Nim files under src and modules to WASM objects.
   modules           Rebuild changed modules (DLLs) and regenerate module imports.
@@ -843,6 +863,9 @@ while i < cmds.len:
 
   of "build-wasm-release":
     buildNevWasm(release = true)
+
+  of "download-coi-serviceworker":
+    downloadCoiServiceWorker()
 
   of "build-wasm-file":
     if i + 1 >= cmds.len:
