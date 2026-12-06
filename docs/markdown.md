@@ -63,7 +63,9 @@ These commands are not bound to any key by default. Bind them in your `keybindin
 
 ## Inline Images
 
-The markdown plugin renders images inline in the editor for image links in the format `![alt](path)`.
+The markdown component renders images inline in graphical editors for image links in the format `![alt](path)`.
+Relative paths are resolved against the markdown document's directory. Images are decoded on background threads.
+Edits retain surviving images while the background scan and atomic overlay replacement complete, without reloading their textures.
 
 Supported formats: PNG, JPEG, GIF, BMP, QOI, PPM.
 
