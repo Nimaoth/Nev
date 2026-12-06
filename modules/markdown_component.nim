@@ -1014,7 +1014,7 @@ when implModule:
           if res.updateTask.isNotNil:
             res.updateTask.schedule()
           res.scheduleImageUpdate()
-        if key == "" or key == "plugin.markdown.path-remaps":
+        if key == "" or key == "markdown.path-remaps":
           if res.owner != nil and editor.getDecorationComponent().getSome(decorations):
             res.clearImageRenderers(decorations)
           res.discardImages()

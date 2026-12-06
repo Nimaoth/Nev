@@ -73,7 +73,7 @@ Supported formats: PNG, JPEG, GIF, BMP, QOI, PPM.
 
 ### Animated GIFs
 
-Animated GIFs are also supported:
+Animated GIFs play inline and in the image editor, and pause when not visible:
 
 ![A gif showing an animated GIF being rendered and playing inside a markdown editor](https://raw.githubusercontent.com/Nimaoth/NevScreenshots/main/markdown-animated-gif2.gif)
 
@@ -89,11 +89,11 @@ The image scale persists across sessions.
 
 ### Path Remaps
 
-If your image paths don't resolve correctly (e.g. because they reference paths from another tool), you can remap them using `plugin.markdown.path-remaps` in your settings:
+If your image paths don't resolve correctly (e.g. because they reference paths from another tool), you can remap them using `markdown.path-remaps` in your settings:
 
 ```json
 {
-    "plugin.markdown.path-remaps": [
+    "markdown.path-remaps": [
         ["/original/path/prefix", "/mapped/path/prefix"]
     ]
 }
