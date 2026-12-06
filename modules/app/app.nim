@@ -60,7 +60,9 @@ when implModule:
   const homeConfigDir = "config://"
   const workspaceConfigDir = "ws0://" & configDirName
 
-  let platformName = when defined(windows):
+  let platformName = when defined(emscripten):
+    "browser"
+  elif defined(windows):
     "windows"
   elif defined(linux):
     "linux"

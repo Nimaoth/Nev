@@ -251,3 +251,55 @@ jkl"""
     inc counter[]
     test name:
       testInput(keys, old, new)
+
+suite "Browser keybindings":
+  test "browser overlay replaces completion shortcuts and preserves navigation":
+    # The app installs these defaults before reading the shared configuration.
+    addCommandScript("editor.text", "<C-n>", "get-completions")
+    addCommandScript("editor.text", "<C-p>", "get-completions")
+    loadKeybindingsFromJson(readFile("config/keybindings-browser.json").parseJsonex(), "config/keybindings-browser.json")
+
+    for context in ["editor.text", "editor.text.completion", "vim.insert", "vim.completion",
+        "popup.selector", "vscode.selector", "debugger.threads", "debugger.stacktrace"]:
+      let commands = es.getEventHandlerConfig(context).commands[""]
+      check "<C-n>" notin commands
+      check "<C-p>" notin commands
+
+    check "<C-p>" notin es.getEventHandlerConfig("vscode.base").commands[""]
+    for context in ["editor.text", "vim.insert"]:
+      check es.getEventHandlerConfig(context).commands[""]["<C-SPACE>"].command == "get-completions"
+    for context in ["editor.text.completion", "vim.completion"]:
+      let commands = es.getEventHandlerConfig(context).commands[""]
+      check commands["<UP>"].command == "select-prev-completion-visual"
+      check commands["<DOWN>"].command == "select-next-completion-visual"
+      check commands["<TAB>"].command == "apply-selected-completion"
+    for context in ["popup.selector", "vscode.selector", "debugger.threads", "debugger.stacktrace"]:
+      let commands = es.getEventHandlerConfig(context).commands[""]
+      check "<UP>" in commands
+      check "<DOWN>" in commands
+    check es.getEventHandlerConfig("vscode.base").commands[""]["<C-g>f"].command == "choose-file"
+
+  test "completion arrows follow the visual order in insert mode":
+    let document = newTextDocument(gServices, "", "abc")
+    let editor = getServiceChecked(LayoutService).createAndAddView(document).get
+    let textEditor = editor.TextDocumentEditor
+    var delayed: seq[tuple[handle: EventHandler, input: int64, modifiers: Modifiers]] = @[]
+    proc send(keys: string) =
+      for (input, mods, text) in parseInputs(keys):
+        let handlers = editor.getEventHandlers(initTable[string, EventHandler]())
+        discard handlers.handleEvent(input.a, mods, delayed)
+
+    send("i")
+    send("<C-SPACE>")
+    check textEditor.showCompletions
+    textEditor.completionMatches = @[(0, 0.0), (1, 0.0), (2, 0.0)]
+    textEditor.selectedCompletion = 1
+    send("<DOWN>")
+    check textEditor.selectedCompletion == 2
+    send("<UP>")
+    check textEditor.selectedCompletion == 1
+    textEditor.completionsDrawnInReverse = true
+    send("<DOWN>")
+    check textEditor.selectedCompletion == 0
+    send("<UP>")
+    check textEditor.selectedCompletion == 1

@@ -1,0 +1,29 @@
+{
+    // Ctrl+N and Ctrl+P are browser shortcuts; use Ctrl+Space to open
+    // completions and the arrows to navigate them instead.
+    "-editor.text": ["<C-n>", "<C-p>"],
+    "editor.text": {
+        "<C-SPACE>": ["get-completions"],
+    },
+    "-editor.text.completion": ["<C-n>", "<C-p>"],
+    "editor.text.completion": {
+        "<UP>": ["select-prev-completion-visual"],
+        "<DOWN>": ["select-next-completion-visual"],
+    },
+    "-vim.insert": ["<C-n>", "<C-p>"],
+    "vim.insert": {
+        "<C-SPACE>": ["get-completions"],
+    },
+    "-vim.completion": ["<C-n>", "<C-p>"],
+    "vim.completion": {
+        "<UP>": ["select-prev-completion-visual"],
+        "<DOWN>": ["select-next-completion-visual"],
+    },
+
+    // These contexts already provide arrow navigation or another file picker.
+    "-popup.selector": ["<C-n>", "<C-p>"],
+    "-vscode.selector": ["<C-n>", "<C-p>"],
+    "-debugger.threads": ["<C-n>", "<C-p>"],
+    "-debugger.stacktrace": ["<C-n>", "<C-p>"],
+    "-vscode.base": ["<C-p>"],
+}
