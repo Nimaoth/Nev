@@ -56,7 +56,7 @@ so e.g. `<C-w>x` and `<LEADER>wx` both work
 - `explore-help`: Browse all documentation files
 - `create-file "path/to/filename.xyz"`: Create and open a file with the specified path.
 - [`choose-file`](finders.md#choose-file): Search for a file in all workspace folders.
-- [`choose-open`](finders.md#choose-open): Search for a file in open files.
+- [`open-files`](finders.md#open-files): Search for a file in open files. `choose-open` remains available as a compatibility alias.
 - [`choose-git-active-files`](finders.md#choose-git-active-files): Shows changed/added/deleted/untracked git files with a diff preview.
 - [`explore-files`](finders.md#explore-files): Open a file explorer for all workspace folders.
 - [`explore-workspace`](finders.md#explore-workspace): Open a file explorer for the primary workspace folder.

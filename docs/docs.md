@@ -279,7 +279,7 @@ There are multiple commands used to manipulate the layout (change active view, o
 - `focus-view-left`, `focus-view-right`, `focus-view-up`, `focus-view-down` - Switch focus to the view in the corresponding direction.
 - `focus-next-view <slot>`, `focus-prev-view <slot>` - Focus the previous/next child of the layout in the specified slot.
 - `close-active-view` - Permanently close the active view.
-- `hide-active-view` - Hide the active view, removing it from the current layout tree. To reopen the view, use commands like `open-last-view` or `choose-open`.
+- `hide-active-view` - Hide the active view, removing it from the current layout tree. To reopen the view, use commands like `open-last-view` or `open-files`.
 - `open-prev-view` - Go back in the history of focused views and open the previous one.
 - `open-next-view` - Go forward in the history of focused views and open the next one.
 - `open-last-view` - Open the last view that was hidden.
@@ -433,7 +433,7 @@ In normal mode only some keys are send to the terminal by default (e.g. arrow ke
 
 ### Open hidden terminals
 
-To open a hidden terminal you can't use the `choose-open` command, as that command only shows files you have open.
+To open a hidden terminal you can't use the `open-files` command, as that command only shows files you have open.
 You need to use the `terminal.select` command instead (`<SPACE>to` by default, `to` standing for "terminal open").
 
 The `terminal.select` command show all hidden terminals, and allows you to use the terminal directly from within

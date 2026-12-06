@@ -1132,7 +1132,7 @@ when implModule:
 
   proc layoutServiceHideActiveView(self: LayoutService, closeOpenPopup: bool = true) =
     ## Hide the active view, removing it from the current layout tree.
-    ## To reopen the view, use commands like `show-last-hidden-view` or `choose-open`.
+    ## To reopen the view, use commands like `show-last-hidden-view` or `open-files`.
     let self = self.LayoutServiceImpl
     let view = self.layout.activeLeafView()
     if view == nil:
@@ -1598,6 +1598,9 @@ when implModule:
     self.open(path, slot.get(""))
 
   proc chooseOpenCommand(self: LayoutService, preview: Option[bool], scaleX: Option[float], scaleY: Option[float], previewScale: Option[float]) =
+    self.chooseOpen(preview.get(true), scaleX.get(0.8), scaleY.get(0.8), previewScale.get(0.6))
+
+  proc openFilesCommand(self: LayoutService, preview: Option[bool], scaleX: Option[float], scaleY: Option[float], previewScale: Option[float]) =
     self.chooseOpen(preview.get(true), scaleX.get(0.8), scaleY.get(0.8), previewScale.get(0.6))
 
   proc openPlatformSettings(self: LayoutService) =

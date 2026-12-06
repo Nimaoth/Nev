@@ -612,7 +612,7 @@ when implModule:
         "name": "commands",
         "title": "Commands",
         "side": 0,
-        "commands": ["create-file \"\"", "command-line", "explore-help", "choose-file", "choose-open",
+        "commands": ["create-file \"\"", "command-line", "explore-help", "choose-file", "open-files",
           "explore-workspace", "explore-files",
           "browse-keybinds", "explore-user-config", "quit"]
       },

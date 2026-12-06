@@ -374,6 +374,20 @@ proc chooseOpenCommandWrapper(args: string): string {.gcsafe.} =
     except CatchableError:
       return "Failed to execute command .choose-open: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()
 
+proc openFilesCommandWrapper(args: string): string {.gcsafe.} =
+  ## Switch to one of the open files
+  {.gcsafe.}:
+    try:
+      let args {.used.} = args.parseJsonexArgs()
+      let self: LayoutServiceImpl = getServiceChecked(LayoutServiceImpl)
+      openFilesCommand(self, getArg[Option[bool]](args.unnamed, args.named, 0, "preview"),
+        getArg[Option[float]](args.unnamed, args.named, 1, "scaleX"),
+        getArg[Option[float]](args.unnamed, args.named, 2, "scaleY"),
+        getArg[Option[float]](args.unnamed, args.named, 3, "previewScale"))
+      return ""
+    except CatchableError:
+      return "Failed to execute command .open-files: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()
+
 proc openPlatformSettingsWrapper(args: string): string {.gcsafe.} =
   ## Open the platform settings view
   {.gcsafe.}:
@@ -458,6 +472,9 @@ proc registerCommands(commands: CommandService) =
     name: "open", execute: openCommandWrapper, active: false,))
   discard commands.registerCommand(command_service.Command(
     name: "choose-open", execute: chooseOpenCommandWrapper, active: false,))
+  discard commands.registerCommand(command_service.Command(
+    name: "open-files", execute: openFilesCommandWrapper, active: false,
+    description: """Switch to one of the open files""",))
   discard commands.registerCommand(command_service.Command(
     name: "open-platform-settings", execute: openPlatformSettingsWrapper, active: false,
     description: """Open the platform settings view""",))

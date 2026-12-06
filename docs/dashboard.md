@@ -89,7 +89,7 @@ The `commands` type reads its command list from the `commands` field:
   "name": "commands",
   "title": "Commands",
   "side": 0,
-  "commands": ["command-line", "explore-help", "choose-file", "choose-open"]
+  "commands": ["command-line", "explore-help", "choose-file", "open-files"]
 }
 ```
 

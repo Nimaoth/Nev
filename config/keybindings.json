@@ -93,7 +93,7 @@
         "<LEADER><LEADER>": ["commands.command-line"],
         "<LEADER>gt": ["choose-theme"],
         "<LEADER>gf": ["choose-file"],
-        "<LEADER>go": ["choose-open"],
+        "<LEADER>go": ["open-files"],
         "<LEADER>gd": ["choose-open-document"],
         "<LEADER>gl": [".fuzzy-search-lines"],
         "<LEADER>gL": [".fuzzy-search-lines", 0.4, false],
@@ -338,6 +338,7 @@
         "<C-u>": "terminal.scroll 50",
         "<C-d>": "terminal.scroll -50",
         "<C-v>": "terminal.paste",
+        "<CS-v>": "terminal.paste",
         "p": "terminal.paste",
     },
     "terminal": {
@@ -354,6 +355,7 @@
         "cf": ["terminal.set-terminal-mode", "normal"],
         "<C-ENTER>": ["terminal.send-terminal-input-and-set-mode", "<ENTER>", "normal"],
         "<C-v>": "terminal.paste",
+        "<CS-v>": "terminal.paste",
     },
 
     "#count": {
@@ -562,6 +564,7 @@
         // copy/paste
         "p": ["vim.paste", true, false, "vim.default-register"],
         "P": ["vim.paste", true, false],
+        "<CS-v>": ["vim.paste", true, false, "+"],
 
         // editing
         "x": ["vim.delete-right"],
@@ -682,6 +685,7 @@
         "cf": ["set-mode", "vim.normal"],
         "<SPACE>": ["insert-text", " "],
         "<ENTER>": ["vim.enter"],
+        "<CS-v>": ["vim.paste", false, true, "+"],
         "<C-w>": ["vim.delete-word-back"],
         "<C-u>": ["vim.delete-line-back"],
         "<C-p>": ["get-completions"],
@@ -855,7 +859,7 @@
         "<C-g><C-t>o": ["terminal.select"],
         "<C-g>t": ["choose-theme"],
         "<C-g>f": ["choose-file"],
-        "<C-g>o": ["choose-open"],
+        "<C-g>o": ["open-files"],
         "<C-g>d": ["choose-open-document"],
         "<C-g>l": [".fuzzy-search-lines"],
         "<C-g>L": [".fuzzy-search-lines", 0.4, false],

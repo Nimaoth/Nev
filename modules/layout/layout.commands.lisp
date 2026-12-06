@@ -39,5 +39,6 @@
   (command log-views logViews [] () "")
   (command open openCommand [(path string) (slot "Option[string]")] () "")
   (command choose-open chooseOpenCommand [(preview "Option[bool]") (scaleX "Option[float]") (scaleY "Option[float]") (previewScale "Option[float]")] () "")
+  (command open-files openFilesCommand [(preview "Option[bool]") (scaleX "Option[float]") (scaleY "Option[float]") (previewScale "Option[float]")] () "Switch to one of the open files")
   (command open-platform-settings openPlatformSettings [] () "Open the platform settings view")
 )

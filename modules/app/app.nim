@@ -244,7 +244,7 @@ when implModule:
     editorConfig.addCommand("", "<C-s>", "write-file")
     editorConfig.addCommand("", "<C-b><C-b>", "command-line")
     editorConfig.addCommand("", "<C-o>", "choose-file \"new\"")
-    editorConfig.addCommand("", "<C-h>", "choose-open \"new\"")
+    editorConfig.addCommand("", "<C-h>", "open-files \"new\"")
 
     textConfig.addCommand("", "<LEFT>", "move-cursor-column -1")
     textConfig.addCommand("", "<RIGHT>", "move-cursor-column 1")
@@ -275,6 +275,7 @@ when implModule:
     textConfig.addCommand("", "<C-y>", "redo")
     textConfig.addCommand("", "<C-c>", "copy")
     textConfig.addCommand("", "<C-v>", "paste")
+    textConfig.addCommand("", "<CS-v>", "paste")
 
     textCompletionConfig.addCommand("", "<ESCAPE>", "hide-completions")
     textCompletionConfig.addCommand("", "<C-p>", "select-prev-completion")

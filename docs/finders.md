@@ -39,7 +39,7 @@ custom finders to fuzzy search/find anything.
 ### Custom context: `popup.selector.file`
 Search for a file in all workspace folders.
 
-## `choose-open`
+## `open-files`
 ### Custom context: `popup.selector.open`
 Search for a file in open files.
 

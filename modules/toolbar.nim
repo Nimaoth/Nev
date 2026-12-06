@@ -148,7 +148,7 @@ when implModule:
       iconSvg("M3 8 V4 H10 L12 7 H21 V10 M3 10 H22 L18 20 H2 Z"))
     self.addEntry("⌕", "Find File", "choose-file",
       iconSvg("M16 10 A6 6 0 1 1 4 10 A6 6 0 1 1 16 10 M15 15 L21 21"))
-    self.addEntry("🗐", "Open Files", "choose-open",
+    self.addEntry("🗐", "Open Files", "open-files",
       iconSvg("M8 3 H20 V17 H8 Z M4 7 V21 H16 M11 7 H17 M11 11 H17"))
     self.addEntry("⎌", "Undo Tree", "undotree.toggle",
       iconSvg("M5 3 V14 Q5 18 9 18 H18 M5 7 H11 Q15 7 15 11 V13 M15 15 L18 18 L15 21"))
