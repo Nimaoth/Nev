@@ -82,12 +82,17 @@ when implModule:
       return false
     return config.get("markdown.enabled", true)
 
+  proc markdownImageExtension(path: string): string =
+    let suffix = if path.startsWith("https://"): path.find({'?', '#'}) else: -1
+    let extensionPath = if suffix >= 0: path[0 ..< suffix] else: path
+    extensionPath.splitFile.ext.toLowerAscii
+
   proc markdownImagePath*(link: string): Option[string] =
     let start = link.find('(')
     if start < 0 or not link.endsWith(")"):
       return string.none
     let path = link[start + 1 ..< link.high]
-    if path.splitFile.ext.toLowerAscii in [".png", ".jpg", ".jpeg", ".gif", ".bmp", ".qoi", ".ppm"]:
+    if path.markdownImageExtension in [".png", ".jpg", ".jpeg", ".gif", ".bmp", ".qoi", ".ppm"]:
       return path.some
     string.none
 
@@ -153,7 +158,7 @@ when implModule:
       if not image.active:
         return
       image.decoder.data = data
-      image.decoder.animated = image.path.splitFile.ext.toLowerAscii == ".gif"
+      image.decoder.animated = image.path.markdownImageExtension == ".gif"
       await image.decodeFrameAsync()
       if not image.active:
         return
@@ -216,6 +221,8 @@ when implModule:
       elif result.startsWith(remap[0]):
         result = remap[1] & result[remap[0].len .. ^1]
         break
+    if result.startsWith("https://"):
+      return
     if not result.isAbsolute and not result.startsWith("/") and
         not result.startsWith("\\") and not result.contains("://"):
       result = document.filename.parentDirectory // result

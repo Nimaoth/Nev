@@ -1,4 +1,4 @@
-#use lisp
+#use lisp vfs_https
 import service, vfs
 
 export vfs
@@ -23,6 +23,7 @@ when implModule:
   import vfs_local
   when defined(emscripten):
     import vfs_embedded
+    import vfs_https
 
   logCategory "vfs-service"
 
@@ -49,6 +50,7 @@ when implModule:
     self.vfs.mount("", newVFSLink(localVfs2, ""))
     when defined(emscripten):
       self.vfs.mount("app://", newVFSEmbedded())
+      self.vfs.mount("https://", newVFSHttps())
     else:
       self.vfs.mount("app://", newVFSLink(localVfs2, getAppDir().normalizeNativePath))
     self.vfs.mount("data://", newVFSLink(localVfs2, getDataDir().normalizeNativePath // "Nev"))
