@@ -188,7 +188,7 @@ jobs:
 
       - run: atlas rep
       - run: atlas install
-      - run: PATH=/github/home/.nimble/bin:$PATH nim ./tools/nev_build.nims markdown-parser markdown-plugin debug-linux package-linux --cache=${{steps.cache-nimble.outputs.cache-hit}}
+      - run: PATH=/github/home/.nimble/bin:$PATH nim ./tools/nev_build.nims debug-linux package-linux --cache=${{steps.cache-nimble.outputs.cache-hit}}
 
       # upload artifacts
       - name: Upload release_linux
@@ -254,8 +254,7 @@ jobs:
       - run: atlas install
 
       # windows builds
-      - run: ./emsdk/emsdk.ps1 activate 4.0.10; cd plugins/markdown; nim c -d:release --skipParentCfg --passL:"-o markdown.m.wasm" markdown.nim; cd ../..
-      - run: nim ./tools/nev_build.nims markdown-parser debug-win package-win --cache=${{steps.cache-nimble.outputs.cache-hit}}
+      - run: nim ./tools/nev_build.nims debug-win package-win --cache=${{steps.cache-nimble.outputs.cache-hit}}
 
       # upload artifacts
       - name: Upload release_windows
