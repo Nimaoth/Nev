@@ -1008,7 +1008,7 @@
         "slots.default": "*.center.**.*",
         "slots.new-tab": "+.center.*",
         "slots.scratch-terminal": "*.center.**.*<>",
-        "slots.build-run-terminal": "*.center.**.*<>",
+        "slots.build-run-terminal": "*.bottom",
         "slots.debugger": "*.left.+",
         "slots.debugger-threads": "*.right.+",
         "slots.debugger-stacktrace": "*.right.+",
