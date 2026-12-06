@@ -245,7 +245,7 @@ suite "Text virtual list trailing space":
     check fixture.editor.numDisplayLines == 10
     fixture.textListFrame(300)
     check fixture.storage.listStorage.estimatedTotalHeight(11, 20) == 400
-    fixture.storage.listStorage.scrollOffsetY = 100
+    fixture.storage.listStorage.scrollToEstimatedOffset(100)
     fixture.textListFrame(300)
     check fixture.storage.listStorage.scrollOffsetY == 100
     check fixture.storage.chunkIndex.len == 5
@@ -359,7 +359,7 @@ proc frame(fixture: var MouseSelectionFixture, input: UiInputSnapshot,
             posX: textOffsetX, posY: row.float32 * 20)
       b[].node("scrollbar"):
         discard b[].position(190, 0).size(10, 100)
-        storage.listStorage = UiDynamicVirtualListStorage(
+        storage.listStorage = UiAnchoredVirtualListStorage(
           scrollbarTrackIndex: b[].currentNodeIndex,
           horizontalScrollbarTrackIndex: -1, horizontalScrollbarThumbIndex: -1,
           viewportWidth: if storage.renderDiff: 100 else: 200, viewportHeight: 100)

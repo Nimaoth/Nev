@@ -17,6 +17,7 @@ import text_component, text_editor_component
 import nimsumtree/sumtree
 import misc/jsonex
 import misc/event
+import text/tab_map
 
 proc measureScrollTestText(text: openArray[char], fontId: UiFontId,
     fontSize, maxWidth: float32, textFlags: UiTextFlags): UiTextArrangement {.raises: [].} =
@@ -94,7 +95,7 @@ proc renderFrame(fixture: var HorizontalTextFixture, fitContentY = false,
           let request = tec.nuiPendingScrollTo.get
           let row = fixture.editor.displayMap.toDisplayPoint(request.point).row.int
           if storage.listStorage.scrollToItem(row, storage.listStorage.viewportHeight,
-              7.5, request.center, request.centerOffscreen):
+              7.5, request.center, request.centerOffscreen, rangeHeight = storage.lineHeight):
             tec.nuiPendingScrollTo = none(tuple[point: Point, center: bool, centerOffscreen: bool, snap: bool])
     b[].node("horizontal-text-highlights"):
       fixture.highlightNodeIndex = b[].currentNodeIndex
@@ -102,19 +103,25 @@ proc renderFrame(fixture: var HorizontalTextFixture, fitContentY = false,
   b[].endUiFrame(buildRenderCommands = false)
 
 proc addHeightOverlay(fixture: var HorizontalTextFixture, overlayHeight: ref float32,
-    row = 7) =
+    row = 7, location = overlay_map.OverlayRenderLocation.Below) =
   let renderId = fixture.editor.decorations.addCustomRenderer(
     proc(id: int64, size: vmath.Vec2, localOffset: int,
         builder: var UiBuilder): vmath.Vec2 {.gcsafe, raises: [].} =
       builder.node:
+        if location == overlay_map.OverlayRenderLocation.Inline:
+          discard builder.position(0, size.y).finishAnchors()
         discard builder.size(size.x, overlayHeight[])
-      return vmath.vec2(size.x, overlayHeight[]))
+      let height = if location == overlay_map.OverlayRenderLocation.Inline:
+          size.y + overlayHeight[]
+        else:
+          overlayHeight[]
+      return vmath.vec2(size.x, height))
   let overlays = fixture.editor.displayMap.overlay
   let overlayId = overlays.allocateId().get
   let oldSnapshot = overlays.snapshot.clone()
   let patch = overlays.snapshot.addOverlay(point(row, 0)...point(row, 0),
     " ", overlayId, renderId = renderId.int64,
-    location = overlay_map.OverlayRenderLocation.Below)
+    location = location)
   overlays.onUpdated.invoke((overlays, oldSnapshot, patch, @[overlayId]))
 
 proc enableDiff(fixture: var HorizontalTextFixture, content: string) =
@@ -148,7 +155,145 @@ proc checkDiffLists(fixture: var HorizontalTextFixture) =
     check currentRow.pos == oldRow.pos
     check currentRow.size.y == oldRow.size.y
 
+proc refreshTestWrapping(fixture: var HorizontalTextFixture, width: int) =
+  let display = fixture.editor.displayMap
+  display.wrapMap.wrapWidth = width
+  display.wrapMap.wrappedIndent = 2
+  display.wrapMap.snapshot.update(display.tabMap.snapshot.clone(), width, 2)
+  display.diffMap.setInput(display.wrapMap.snapshot.clone())
+
+proc renderedTextRowTop(fixture: HorizontalTextFixture, row: int): Option[float32] =
+  let viewport = fixture.builder.firstChildIndex(fixture.storage.textListNodeIndex)
+  let viewportY = fixture.builder.absoluteNodePos(viewport).y
+  for entry in fixture.storage.chunkIndex:
+    if entry.point.row.int == row:
+      return (fixture.builder.absoluteNodePos(entry.nodeIndex).y - viewportY).some
+  float32.none
+
 suite "Text horizontal scrolling":
+  test "image deletion preserves actual row positions on the first interpolated edit frame":
+    for wrapped in [false, true]:
+      for newlineDeletion in [false, true]:
+        for diff in [false, true]:
+          let content = "abcdefghijklmnopqrstuvwx\n" & "abc\n".repeat(29)
+          var fixture = newHorizontalTextFixture(content)
+          fixture.editor.config.setTextWrapLines(wrapped)
+          if diff: fixture.enableDiff(content)
+          let width = if wrapped: 10 else: 0
+          fixture.refreshTestWrapping(width)
+          let imageHeight = new(float32)
+          imageHeight[] = 120
+          fixture.addHeightOverlay(imageHeight, row = 5,
+            location = overlay_map.OverlayRenderLocation.Inline)
+          fixture.refreshTestWrapping(width)
+          fixture.renderFrame(restoreAnchor = true)
+          let list = fixture.storage.listStorage
+          let targetRow = fixture.editor.displayMap.toDisplayPoint(point(5, 0)).row.int
+          discard list.scrollToItemAtOffset(targetRow, 30)
+          fixture.renderFrame(restoreAnchor = true)
+          let tec = fixture.editor.textEditorComponent
+          let anchorPoint = tec.scrollAnchor.point
+          let before = fixture.renderedTextRowTop(anchorPoint.row.int)
+          require before.isSome
+          require before.get == -10
+          let firstPosition = list.getViewportPosition()
+          let deleted = if newlineDeletion: point(4, 3)...point(5, 3)
+            else: point(5, 0)...point(6, 0)
+          imageHeight[] = 0
+          discard fixture.editor.document.textComponent.buffer.edit([(deleted, "")])
+          fixture.editor.document.revision.inc
+          var patch = Patch[Point]()
+          patch.add initEdit(deleted, deleted.a...deleted.a)
+          fixture.editor.displayMap.edit(fixture.editor.document.buffer.snapshot.clone(), patch)
+          let editVersion = fixture.editor.displayMap.version
+          tec.selection = deleted.a
+          tec.requestNuiScrollTo(deleted.a, centerOffscreen = true)
+          # No polling or wrap refresh before this frame.
+          fixture.renderFrame(restoreAnchor = true, consumeVerticalRequest = true)
+          check fixture.editor.displayMap.version == editVersion
+          check list.getViewportPosition() == firstPosition
+          check fixture.renderedTextRowTop(anchorPoint.row.int) == before
+          if diff: fixture.checkDiffLists()
+          let visible = list.visibleItemRange()
+          check list.itemViewportTop(visible.last) + list.itemHeight(visible.last) >= list.viewportHeight
+          fixture.refreshTestWrapping(width)
+          fixture.renderFrame(restoreAnchor = true)
+          check fixture.renderedTextRowTop(anchorPoint.row.int) == before
+          if diff: fixture.checkDiffLists()
+
+  test "deleting the partially visible anchor image starts at its successor on the edit frame":
+    var fixture = newHorizontalTextFixture("abc\n".repeat(30))
+    let imageHeight = new(float32)
+    imageHeight[] = 500
+    fixture.addHeightOverlay(imageHeight, row = 5,
+      location = overlay_map.OverlayRenderLocation.Inline)
+    fixture.renderFrame(restoreAnchor = true)
+    let list = fixture.storage.listStorage
+    discard list.scrollToItemAtOffset(5, -200)
+    fixture.renderFrame(restoreAnchor = true)
+    require list.getViewportPosition() == UiListViewportPosition(itemIndex: 5, pixelOffset: -200)
+    imageHeight[] = 0
+    let deleted = point(5, 0)...point(6, 0)
+    discard fixture.editor.document.textComponent.buffer.edit([(deleted, "")])
+    fixture.editor.document.revision.inc
+    var patch = Patch[Point]()
+    patch.add initEdit(deleted, deleted.a...deleted.a)
+    fixture.editor.displayMap.edit(fixture.editor.document.buffer.snapshot.clone(), patch)
+    fixture.renderFrame(restoreAnchor = true)
+    check list.getViewportPosition() == UiListViewportPosition(itemIndex: 5, pixelOffset: 0)
+    check fixture.renderedTextRowTop(5) == 0.0'f32.some
+    fixture.refreshTestWrapping(0)
+    fixture.renderFrame(restoreAnchor = true)
+    check fixture.renderedTextRowTop(5) == 0.0'f32.some
+
+  test "transient anchor image removal after deletion cannot permanently rebase the viewport":
+    var fixture = newHorizontalTextFixture("abc\n".repeat(30))
+    let anchorImage = new(float32)
+    anchorImage[] = 120
+    fixture.addHeightOverlay(anchorImage, row = 3,
+      location = overlay_map.OverlayRenderLocation.Inline)
+    let deletedImage = new(float32)
+    deletedImage[] = 120
+    fixture.addHeightOverlay(deletedImage, row = 5,
+      location = overlay_map.OverlayRenderLocation.Inline)
+    fixture.renderFrame(restoreAnchor = true)
+    let list = fixture.storage.listStorage
+    discard list.scrollToItemAtOffset(5, 30)
+    fixture.renderFrame(restoreAnchor = true)
+    let before = list.getViewportPosition()
+    require before == UiListViewportPosition(itemIndex: 3, pixelOffset: -130)
+    deletedImage[] = 0
+    let deleted = point(5, 0)...point(6, 0)
+    discard fixture.editor.document.textComponent.buffer.edit([(deleted, "")])
+    fixture.editor.document.revision.inc
+    var patch = Patch[Point]()
+    patch.add initEdit(deleted, deleted.a...deleted.a)
+    fixture.editor.displayMap.edit(fixture.editor.document.buffer.snapshot.clone(), patch)
+    fixture.renderFrame(restoreAnchor = true)
+    check list.getViewportPosition() == before
+    for height in [0.0'f32, 120.0'f32]:
+      anchorImage[] = height
+      fixture.renderFrame(restoreAnchor = true)
+      check list.getViewportPosition() == before
+      check fixture.editor.textEditorComponent.scrollAnchor.point == point(3, 0)
+      check fixture.renderedTextRowTop(3) == (-130.0'f32).some
+
+  test "replacing the first character of the viewport anchor retains its local inset":
+    var fixture = newHorizontalTextFixture("abc\n".repeat(30))
+    fixture.renderFrame(restoreAnchor = true)
+    let list = fixture.storage.listStorage
+    discard list.scrollToItemAtOffset(5, -10)
+    fixture.renderFrame(restoreAnchor = true)
+    let before = list.getViewportPosition()
+    let edited = point(5, 0)...point(5, 1)
+    discard fixture.editor.document.textComponent.buffer.edit([(edited, "x")])
+    fixture.editor.document.revision.inc
+    var patch = Patch[Point]()
+    patch.add initEdit(edited, edited)
+    fixture.editor.displayMap.edit(fixture.editor.document.buffer.snapshot.clone(), patch)
+    fixture.renderFrame(restoreAnchor = true)
+    check list.getViewportPosition() == before
+
   test "editor and diff content use the monospace family":
     var fixture = newHorizontalTextFixture("current")
     fixture.enableDiff("previous")
@@ -282,7 +427,7 @@ suite "Text horizontal scrolling":
       fixture.renderFrame(heightHint = 19, restoreAnchor = true)
       let list = fixture.storage.listStorage
       for settle in 0..<2:
-        list.scrollOffsetY = list.itemTop(8) - 39
+        discard list.scrollToItemAtOffset(8, 39)
         fixture.renderFrame(heightHint = 19, restoreAnchor = true)
       for edit in 0..<6:
         overlayHeight[] = 0
@@ -313,9 +458,9 @@ suite "Text horizontal scrolling":
       fixture.addHeightOverlay(overlayHeight)
       fixture.renderFrame(restoreAnchor = true)
       let list = fixture.storage.listStorage
-      list.scrollOffsetY = list.itemTop(8) - 40
+      discard list.scrollToItemAtOffset(8, 40)
       fixture.renderFrame(restoreAnchor = true)
-      list.scrollOffsetY = list.itemTop(8) - 40
+      discard list.scrollToItemAtOffset(8, 40)
       fixture.renderFrame(restoreAnchor = true)
       let version = fixture.editor.displayMap.version
       let initialPixelOffset = tec.scrollAnchor.pixelOffset
@@ -329,6 +474,275 @@ suite "Text horizontal scrolling":
         fixture.renderFrame(restoreAnchor = true, consumeVerticalRequest = true)
         check tec.scrollAnchor.pixelOffset == initialPixelOffset
 
+  test "editing below a partially visible tall overlay preserves the viewport":
+    var fixture = newHorizontalTextFixture("abc\n".repeat(100))
+    let tec = fixture.editor.textEditorComponent
+    tec.selection = point(8, 1)
+    let overlayHeight = new(float32)
+    overlayHeight[] = 100
+    fixture.addHeightOverlay(overlayHeight, row = 5,
+      location = overlay_map.OverlayRenderLocation.Inline)
+    fixture.renderFrame(restoreAnchor = true)
+    let list = fixture.storage.listStorage
+    list.scrollToEstimatedOffset(100)
+    fixture.renderFrame(restoreAnchor = true)
+    for settle in 0..<3:
+      discard list.scrollToItemAtOffset(8, 60)
+      fixture.renderFrame(restoreAnchor = true)
+    let initialOffset = list.scrollOffsetY
+    let initialFirst = list.visibleItemRange().first
+    require initialFirst == 5
+    let p = point(8, 1)
+    discard fixture.editor.document.textComponent.buffer.edit([(p...p, "x")])
+    fixture.editor.document.revision.inc
+    var patch = Patch[Point]()
+    patch.add initEdit(p...p, p...point(8, 2))
+    fixture.editor.displayMap.edit(fixture.editor.document.buffer.snapshot.clone(), patch)
+    tec.selection = point(8, 2)
+    fixture.renderFrame(restoreAnchor = true)
+    check list.scrollOffsetY == initialOffset
+    check list.visibleItemRange().first == initialFirst
+
+  test "deleting an image row retains measured heights of other image rows":
+    var fixture = newHorizontalTextFixture("abc\n".repeat(100))
+    let tec = fixture.editor.textEditorComponent
+    tec.selection = point(8, 1)
+    let retainedHeight = new(float32)
+    retainedHeight[] = 100
+    fixture.addHeightOverlay(retainedHeight, row = 1,
+      location = overlay_map.OverlayRenderLocation.Inline)
+    let deletedHeight = new(float32)
+    deletedHeight[] = 100
+    fixture.addHeightOverlay(deletedHeight, row = 5,
+      location = overlay_map.OverlayRenderLocation.Inline)
+    fixture.renderFrame(restoreAnchor = true)
+    let list = fixture.storage.listStorage
+    discard list.scrollToItemAtOffset(5, 0)
+    fixture.renderFrame(restoreAnchor = true)
+    for settle in 0..<3:
+      discard list.scrollToItemAtOffset(8, 60)
+      fixture.renderFrame(restoreAnchor = true)
+    let initialOffset = list.scrollOffsetY
+    let deletedRowHeight = list.itemHeight(5)
+    check deletedRowHeight == 120
+    check list.itemHeight(1) == 120
+    deletedHeight[] = 0
+    let deletedRange = point(5, 0)...point(6, 0)
+    discard fixture.editor.document.textComponent.buffer.edit([(deletedRange, "")])
+    fixture.editor.document.revision.inc
+    var patch = Patch[Point]()
+    patch.add initEdit(deletedRange, point(5, 0)...point(5, 0))
+    fixture.editor.displayMap.edit(fixture.editor.document.buffer.snapshot.clone(), patch)
+    tec.selection = point(7, 1)
+    fixture.renderFrame(restoreAnchor = true)
+    # The first visible image itself was deleted: start at its successor.
+    check list.getViewportPosition() == UiListViewportPosition(itemIndex: 5, pixelOffset: 0)
+    check list.scrollOffsetY == initialOffset - deletedRowHeight + 20
+    check list.itemHeight(1) == 120
+
+  test "delayed wrap refresh after deleting the cursor image preserves offscreen heights":
+    var fixture = newHorizontalTextFixture("abc\n".repeat(30))
+    let tec = fixture.editor.textEditorComponent
+    tec.selection = point(5, 0)
+    let retainedHeight = new(float32)
+    retainedHeight[] = 100
+    fixture.addHeightOverlay(retainedHeight, row = 1,
+      location = overlay_map.OverlayRenderLocation.Inline)
+    let deletedHeight = new(float32)
+    deletedHeight[] = 100
+    fixture.addHeightOverlay(deletedHeight, row = 5,
+      location = overlay_map.OverlayRenderLocation.Inline)
+    fixture.renderFrame(restoreAnchor = true)
+    let list = fixture.storage.listStorage
+    for settle in 0..<2:
+      discard list.scrollToItemAtOffset(5, 40)
+      fixture.renderFrame(restoreAnchor = true)
+    let initialOffset = list.scrollOffsetY
+    deletedHeight[] = 0
+    let deleted = point(5, 0)...point(6, 0)
+    discard fixture.editor.document.textComponent.buffer.edit([(deleted, "")])
+    fixture.editor.document.revision.inc
+    var patch = Patch[Point]()
+    patch.add initEdit(deleted, point(5, 0)...point(5, 0))
+    fixture.editor.displayMap.edit(fixture.editor.document.buffer.snapshot.clone(), patch)
+    tec.selection = point(5, 0)
+    tec.requestNuiScrollTo(point(5, 0))
+    fixture.renderFrame(restoreAnchor = true, consumeVerticalRequest = true)
+    check list.scrollOffsetY == initialOffset
+    let version = fixture.editor.displayMap.version
+    fixture.editor.displayMap.update(0, force = true)
+    require fixture.editor.displayMap.version != version
+    fixture.renderFrame(restoreAnchor = true)
+    check list.itemHeight(1) == 120
+    check list.scrollOffsetY == initialOffset
+    check list.itemViewportTop(5) == 40
+
+  test "deleting the cursor newline preserves the viewport rather than following its collapse":
+    var fixture = newHorizontalTextFixture("abc\n".repeat(4) & "\nabc\n" & "abc\n".repeat(24))
+    let tec = fixture.editor.textEditorComponent
+    tec.selection = point(5, 0)
+    let retainedHeight = new(float32)
+    retainedHeight[] = 100
+    fixture.addHeightOverlay(retainedHeight, row = 1,
+      location = overlay_map.OverlayRenderLocation.Inline)
+    let deletedHeight = new(float32)
+    deletedHeight[] = 100
+    fixture.addHeightOverlay(deletedHeight, row = 5,
+      location = overlay_map.OverlayRenderLocation.Inline)
+    fixture.renderFrame(restoreAnchor = true)
+    let list = fixture.storage.listStorage
+    for settle in 0..<2:
+      discard list.scrollToItemAtOffset(5, 30)
+      fixture.renderFrame(restoreAnchor = true)
+    let initialOffset = list.scrollOffsetY
+    deletedHeight[] = 0
+    let deleted = point(4, 0)...point(5, 3)
+    discard fixture.editor.document.textComponent.buffer.edit([(deleted, "")])
+    fixture.editor.document.revision.inc
+    var patch = Patch[Point]()
+    patch.add initEdit(deleted, point(4, 0)...point(4, 0))
+    fixture.editor.displayMap.edit(fixture.editor.document.buffer.snapshot.clone(), patch)
+    tec.selection = point(4, 0)
+    tec.requestNuiScrollTo(point(4, 0), centerOffscreen = true)
+    fixture.renderFrame(restoreAnchor = true, consumeVerticalRequest = true)
+    check tec.scrollAnchor.point == point(3, 0)
+    check tec.scrollAnchor.pixelOffset == -10
+    check list.scrollOffsetY == initialOffset
+    check list.itemViewportTop(4) == 10
+
+  test "deleting a centered image measures exposed tail images before clamping the anchor":
+    var fixture = newHorizontalTextFixture("abc\n".repeat(9) & "abc")
+    let tec = fixture.editor.textEditorComponent
+    tec.selection = point(7, 0)
+    let imageHeight = new(float32)
+    imageHeight[] = 100
+    for row in [1, 9]:
+      fixture.addHeightOverlay(imageHeight, row = row,
+        location = overlay_map.OverlayRenderLocation.Inline)
+    let deletedHeight = new(float32)
+    deletedHeight[] = 100
+    fixture.addHeightOverlay(deletedHeight, row = 7,
+      location = overlay_map.OverlayRenderLocation.Inline)
+    fixture.renderFrame(restoreAnchor = true)
+    let list = fixture.storage.listStorage
+    for settle in 0..<2:
+      discard list.scrollToItemAtOffset(7, 30)
+      fixture.renderFrame(restoreAnchor = true)
+    require list.itemHeight(9) == 20
+    let initialOffset = list.scrollOffsetY
+    deletedHeight[] = 0
+    let deleted = point(7, 0)...point(8, 0)
+    discard fixture.editor.document.textComponent.buffer.edit([(deleted, "")])
+    fixture.editor.document.revision.inc
+    var patch = Patch[Point]()
+    patch.add initEdit(deleted, point(7, 0)...point(7, 0))
+    fixture.editor.displayMap.edit(fixture.editor.document.buffer.snapshot.clone(), patch)
+    tec.selection = point(7, 0)
+    fixture.renderFrame(restoreAnchor = true)
+    check list.itemHeight(8) == 120
+    check list.scrollOffsetY == initialOffset
+    check list.itemViewportTop(7) == 30
+
+  test "inserted lines shift offscreen image measurements without changing their heights":
+    var fixture = newHorizontalTextFixture("abc\n".repeat(30))
+    let tec = fixture.editor.textEditorComponent
+    tec.selection = point(8, 1)
+    let overlayHeight = new(float32)
+    overlayHeight[] = 100
+    fixture.addHeightOverlay(overlayHeight, row = 1,
+      location = overlay_map.OverlayRenderLocation.Inline)
+    fixture.renderFrame(restoreAnchor = true)
+    let list = fixture.storage.listStorage
+    for settle in 0..<2:
+      discard list.scrollToItemAtOffset(8, 60)
+      fixture.renderFrame(restoreAnchor = true)
+    let initialOffset = list.scrollOffsetY
+    let start = point(0, 0)
+    discard fixture.editor.document.textComponent.buffer.edit([(start...start, "new\nnew\n")])
+    fixture.editor.document.revision.inc
+    var patch = Patch[Point]()
+    patch.add initEdit(start...start, start...point(2, 0))
+    fixture.editor.displayMap.edit(fixture.editor.document.buffer.snapshot.clone(), patch)
+    tec.selection = point(10, 1)
+    fixture.renderFrame(restoreAnchor = true)
+    check list.itemHeight(3) == 120
+    check list.itemHeight(1) == 20
+    check list.scrollOffsetY == initialOffset + 40
+    check list.itemViewportTop(10) == 60
+
+  test "editing the start of an offscreen image row retains its height estimate":
+    var fixture = newHorizontalTextFixture("abc\n".repeat(30))
+    let tec = fixture.editor.textEditorComponent
+    tec.selection = point(8, 1)
+    let overlayHeight = new(float32)
+    overlayHeight[] = 100
+    fixture.addHeightOverlay(overlayHeight, row = 1,
+      location = overlay_map.OverlayRenderLocation.Inline)
+    fixture.renderFrame(restoreAnchor = true)
+    let list = fixture.storage.listStorage
+    for settle in 0..<2:
+      discard list.scrollToItemAtOffset(8, 60)
+      fixture.renderFrame(restoreAnchor = true)
+    let initialOffset = list.scrollOffsetY
+    let edited = point(1, 0)...point(1, 1)
+    discard fixture.editor.document.textComponent.buffer.edit([(edited, "x")])
+    fixture.editor.document.revision.inc
+    var patch = Patch[Point]()
+    patch.add initEdit(edited, edited)
+    fixture.editor.displayMap.edit(fixture.editor.document.buffer.snapshot.clone(), patch)
+    fixture.renderFrame(restoreAnchor = true)
+    check list.itemHeight(1) == 120
+    check list.itemHeight(2) == 20
+    check list.scrollOffsetY == initialOffset
+
+  test "deletion remaps cached tail rows before the list trims its cache":
+    var fixture = newHorizontalTextFixture("abc\n".repeat(19) & "abc")
+    let tec = fixture.editor.textEditorComponent
+    tec.selection = point(15, 1)
+    let overlayHeight = new(float32)
+    overlayHeight[] = 80
+    fixture.addHeightOverlay(overlayHeight, row = 19,
+      location = overlay_map.OverlayRenderLocation.Inline)
+    fixture.renderFrame(restoreAnchor = true)
+    let list = fixture.storage.listStorage
+    discard list.scrollToItemAtOffset(19, 0)
+    fixture.renderFrame(restoreAnchor = true)
+    for settle in 0..<2:
+      discard list.scrollToItemAtOffset(15, 60)
+      fixture.renderFrame(restoreAnchor = true)
+    require list.itemHeight(19) == 100
+    let initialOffset = list.scrollOffsetY
+    let deleted = point(0, 0)...point(2, 0)
+    discard fixture.editor.document.textComponent.buffer.edit([(deleted, "")])
+    fixture.editor.document.revision.inc
+    var patch = Patch[Point]()
+    patch.add initEdit(deleted, point(0, 0)...point(0, 0))
+    fixture.editor.displayMap.edit(fixture.editor.document.buffer.snapshot.clone(), patch)
+    tec.selection = point(13, 1)
+    fixture.renderFrame(restoreAnchor = true)
+    check list.itemHeight(17) == 100
+    check list.scrollOffsetY == initialOffset - 40
+    check list.itemViewportTop(13) == 60
+
+  test "changing tab geometry invalidates offscreen image height estimates":
+    var fixture = newHorizontalTextFixture("abc\n".repeat(30))
+    let tec = fixture.editor.textEditorComponent
+    tec.selection = point(8, 1)
+    let overlayHeight = new(float32)
+    overlayHeight[] = 100
+    fixture.addHeightOverlay(overlayHeight, row = 1,
+      location = overlay_map.OverlayRenderLocation.Inline)
+    fixture.renderFrame(restoreAnchor = true)
+    let list = fixture.storage.listStorage
+    for settle in 0..<2:
+      discard list.scrollToItemAtOffset(8, 60)
+      fixture.renderFrame(restoreAnchor = true)
+    require list.itemHeight(1) == 120
+    fixture.editor.displayMap.setTabWidth(fixture.editor.displayMap.tabMap.snapshot.tabWidth + 1)
+    fixture.renderFrame(restoreAnchor = true)
+    check list.itemHeight(1) == 20
+    check list.itemViewportTop(8) == 60
+
   test "measurement anchoring does not undo manual vertical scrolling":
     var fixture = newHorizontalTextFixture("abc\n".repeat(100))
     let tec = fixture.editor.textEditorComponent
@@ -336,7 +750,7 @@ suite "Text horizontal scrolling":
     fixture.renderFrame(restoreAnchor = true)
     let list = fixture.storage.listStorage
     for settle in 0..<2:
-      list.scrollOffsetY = list.itemTop(8) - 40
+      discard list.scrollToItemAtOffset(8, 40)
       fixture.renderFrame(restoreAnchor = true)
     let initialPixelOffset = tec.scrollAnchor.pixelOffset
     list.scrollByY(10)
@@ -353,12 +767,12 @@ suite "Text horizontal scrolling":
       tec.selection = point(8, 1)
       fixture.renderFrame(heightHint = 21, restoreAnchor = true)
       let list = fixture.storage.listStorage
-      list.scrollOffsetY = list.itemTop(8) - 72
+      discard list.scrollToItemAtOffset(8, 72)
       fixture.renderFrame(heightHint = 21, restoreAnchor = true)
-      list.scrollOffsetY = list.itemTop(8) - 72
+      discard list.scrollToItemAtOffset(8, 72)
       fixture.renderFrame(heightHint = 21, restoreAnchor = true)
       let initialPixelOffset = tec.scrollAnchor.pixelOffset
-      check initialPixelOffset == 72
+      check list.itemViewportTop(8) == 72
       for column in 1..6:
         let p = point(8, column)
         discard fixture.editor.document.textComponent.buffer.edit([(p...p, "x")])
@@ -377,7 +791,7 @@ suite "Text horizontal scrolling":
         fixture.editor.textEditorComponent.selection = point(8, 1)
         fixture.renderFrame(heightHint = hint, restoreAnchor = true)
         let list = fixture.storage.listStorage
-        list.scrollOffsetY = 120
+        list.scrollToEstimatedOffset(120)
         fixture.renderFrame(heightHint = hint, restoreAnchor = true)
         let tec = fixture.editor.textEditorComponent
         let initialPixelOffset = tec.scrollAnchor.pixelOffset
@@ -418,6 +832,17 @@ suite "Text horizontal scrolling":
     tec.requestNuiScrollTo(point(0, 0))
     fixture.renderFrame()
     check list.scrollOffsetX == 0
+
+  test "vertical cursor reveal uses a horizontal scrollbar appearing in the same frame":
+    var fixture = newHorizontalTextFixture("abc\n".repeat(9) & "x".repeat(100) & "\nabc")
+    fixture.renderFrame()
+    let list = fixture.storage.listStorage
+    require list.viewportHeight == 100
+    discard list.scrollToItemAtOffset(5, -10)
+    fixture.editor.textEditorComponent.requestNuiScrollTo(point(9, 0))
+    fixture.renderFrame(consumeVerticalRequest = true)
+    check list.viewportHeight == 90
+    check fixture.renderedTextRowTop(9) == 62.5'f32.some
 
   test "visible cursors and manual scrolling do not cause extra movement":
     var fixture = newHorizontalTextFixture("x".repeat(100))
@@ -554,7 +979,7 @@ suite "Text horizontal scrolling":
     fixture.renderFrame()
     let list = fixture.storage.listStorage
     check list.maxItemWidth == 1000
-    list.scrollOffsetY = 200
+    list.scrollToEstimatedOffset(200)
     list.scrollByX(100)
     fixture.renderFrame()
     check list.maxItemWidth == 1000
@@ -582,7 +1007,7 @@ suite "Text horizontal scrolling":
     var fixture = newHorizontalTextFixture("x".repeat(100) & "\n" & "abc\n".repeat(8) & "abc")
     fixture.renderFrame()
     let list = fixture.storage.listStorage
-    list.scrollOffsetY = 110
+    list.scrollToEstimatedOffset(110)
     fixture.renderFrame()
     fixture.editor.document.textComponent.buffer = initBuffer(content = "abc\n".repeat(9) & "abc")
     fixture.editor.document.revision.inc

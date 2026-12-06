@@ -55,6 +55,24 @@ proc addTestOverlay(fixture: var OverlayFixture,
     " ", overlayId, renderId = result.int64, location = location)
   overlayMap.onUpdated.invoke((overlayMap, oldSnapshot, patch, @[overlayId]))
 
+proc addInlineTestOverlay(fixture: var OverlayFixture, column: int, height: float32,
+    positions: ref seq[int], receivedHeights: ref seq[float32]) =
+  let renderer = proc(id: int64, size: vmath.Vec2, localOffset: int,
+      builder: var UiBuilder): vmath.Vec2 {.gcsafe, raises: [].} =
+    receivedHeights[].add(size.y)
+    builder.node:
+      positions[].add(builder.currentNodeIndex)
+      discard builder.position(0, size.y).size(size.x, height).finishAnchors()
+    vmath.vec2(size.x, size.y + height)
+  let rendererId = fixture.editor.decorations.addCustomRenderer(renderer)
+  let overlays = fixture.editor.displayMap.overlay
+  let overlayId = overlays.allocateId().get
+  let oldSnapshot = overlays.snapshot.clone()
+  let p = point(0, column)
+  let patch = overlays.snapshot.addOverlay(p...p, " ", overlayId,
+    renderId = rendererId.int64, location = overlay_map.OverlayRenderLocation.Inline)
+  overlays.onUpdated.invoke((overlays, oldSnapshot, patch, @[overlayId]))
+
 proc render(fixture: var OverlayFixture, renderDiff = false) =
   fixture.storage.chunkIndex.setLen(0)
   createNuiIter(fixture.editor, fixture.storage, fixture.builder)
@@ -86,6 +104,20 @@ proc render(fixture: var OverlayFixture, renderDiff = false) =
   fixture.builder.endUiFrame(buildRenderCommands = false)
 
 suite "Text custom overlay collection and ordering":
+  test "inline overlays share the text height and reserve the tallest extent":
+    for heights in [[40.0'f32, 80.0'f32], [80.0'f32, 40.0'f32]]:
+      var fixture = newOverlayFixture()
+      let positions = new(seq[int])
+      let receivedHeights = new(seq[float32])
+      for i, height in heights:
+        fixture.addInlineTestOverlay(i * 2, height, positions, receivedHeights)
+      fixture.render()
+      check receivedHeights[] == @[20.0'f32, 20.0'f32]
+      require positions[].len == 2
+      for index in positions[]:
+        check fixture.builder.absoluteNodePos(index).y == 20
+      check fixture.builder.frame.nodes[fixture.rowIndex].size.y == 100
+
   test "plain rows do not add an above container":
     var fixture = newOverlayFixture()
     fixture.render()

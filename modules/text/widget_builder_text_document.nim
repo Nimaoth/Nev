@@ -17,6 +17,7 @@ import nuigi
 import nuigi/debug/profiler
 import nuigi/widgets
 import nuigi/widgets/dynamic_virtuallist
+import nuigi/widgets/anchored_virtuallist
 import nuigi/widgets/list_table
 import nuigi/text/graphemes
 from nuigi/core/arena import allocRaw
@@ -63,7 +64,7 @@ type TextChunkIndexEntry* = object
   ## list body (viewport-relative, like legacy scroll item bounds). Plain float
   ## coords (not Vec2) to avoid the vmath/vecmath Vec2 clash; x is a monospace
   ## estimate accumulated from the line indent, y replicates the virtual list's
-  ## itemTop minus its scroll offset.
+  ## local anchored row position.
   nodeIndex*: int
   displayPoint*: DisplayPoint
   displayEndPoint*: DisplayPoint
@@ -110,9 +111,16 @@ type TextDocumentEditorNuiStorage* = ref object of UiNodeStorageData
   multiClickOriginY*: float32
   multiClickValid*: bool
   highlightCommands*: seq[UiRenderCommand]
-  listStorage*: UiDynamicVirtualListStorage
-  diffListStorage*: UiDynamicVirtualListStorage
+  listStorage*: UiAnchoredVirtualListStorage
+  diffListStorage*: UiAnchoredVirtualListStorage
   diffListNodeIndex*: int
+  viewportRowEndAnchor: Anchor
+  viewportRowEndValid: bool
+  heightMap: DisplayMapSnapshot
+  heightMapVersion: DisplayMapVersion
+  heightWrapWidth: int
+  heightWrappedIndent: int
+  heightRenderDiff: bool
   widthDocument: TextDocument
   widthRevision: int
   diffWidthDocument: TextDocument
@@ -386,12 +394,8 @@ proc buildTextContextOverlayNui(b: var UiBuilder, nodeIdx: int,
 
 proc createNuiIter(self: TextDocumentEditor, storage: TextDocumentEditorNuiStorage, b: UiBuilder) =
   ## Fresh forward iterator for this frame, stored on the node storage and reused
-  ## across lines (one construction per frame instead of per line).
-  ## Display iterators are single-pass by design: no level clears atEnd/done on
-  ## seek and lower levels assert forward-only seeks. That is safe here because
-  ## the iterator is fresh every frame (theme/highlighter always current) and
-  ## rows arrive in ascending order, so the frontier only ever moves forward
-  ## (legacy createIter convention at widget_builder_text_document.nim:1375).
+  ## across ascending rows. Anchored navigation/backfilling can request earlier
+  ## rows; recreate this single-pass iterator before seeking backwards.
   var editor = self
   var highlighter = Highlighter.none
   if storage.useHighlight and storage.theme != nil:
@@ -875,12 +879,7 @@ proc buildInteractiveTextLineHorizontalNui(b: var UiBuilder, itemIndex: int,
 
   var yLine = 0.0'f32
   if storage.listStorage != nil:
-    var top = itemIndex.float32 * storage.itemHeightHint
-    for sample in storage.listStorage.heights:
-      if sample.itemIndex >= itemIndex:
-        break
-      top += sample.height - storage.itemHeightHint
-    yLine = top - storage.listStorage.scrollOffsetY
+    yLine = storage.listStorage.itemViewportTop(itemIndex)
 
   var xCursor = indentPx
   var gutterNodeIdx = -1
@@ -1255,6 +1254,8 @@ proc buildTextDiffLineNui(b: var UiBuilder, itemIndex: int,
         discard b.fitY(false).height(nuiTextTrailingSpaceHeight(
           b.frame.nodes[userData].size.y, storage.lineHeight))
         return
+      if storage.diffIterNextRow > itemIndex:
+        createNuiDiffIter(self, storage, b)
       if storage.diffIterNextRow != itemIndex:
         storage.diffTextIter.seekLine(itemIndex)
         discard storage.diffTextIter.next()
@@ -1430,7 +1431,7 @@ proc buildTextLineNui(b: var UiBuilder, itemIndex: int, userData: int) {.nimcall
         return
       var storage = b.getOrCreateTextEditorNuiStorage(b.frame.nodes[userData].addr)
       let viewportIndex = int(b.currentNode.parent)
-      storage.listStorage = b.getOrCreateDynamicVirtualListStorage(b.frame.nodes[viewportIndex].addr)
+      storage.listStorage = b.getOrCreateAnchoredVirtualListStorage(b.frame.nodes[viewportIndex].addr)
       if itemIndex == storage.displayLineCount:
         discard b.fitY(false).height(nuiTextTrailingSpaceHeight(
           b.frame.nodes[userData].size.y, storage.lineHeight))
@@ -1442,10 +1443,8 @@ proc buildTextLineNui(b: var UiBuilder, itemIndex: int, userData: int) {.nimcall
           b.node:
             discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).text("")
         return
-      # Stored iterator reused across lines (created once per frame in createUINui):
-      # only seek when the frontier does not match; rows arrive ascending so the
-      # frontier only moves forward, which keeps every level's forward-only seeks
-      # and atEnd flags sound.
+      if storage.iterNextRow > itemIndex:
+        createNuiIter(self, storage, b)
       if storage.iterNextRow != itemIndex:
         storage.textIter.seekLine(itemIndex)
         discard storage.textIter.next()
@@ -1462,8 +1461,52 @@ proc buildTextLineNui(b: var UiBuilder, itemIndex: int, userData: int) {.nimcall
     except:
       discard
 
+proc remapTextMeasuredHeightsNui(storage: TextDocumentEditorNuiStorage) =
+  let displayMap = storage.editor.displayMap
+  let version = displayMap.version
+  if not storage.heightMap.isNil and version == storage.heightMapVersion and
+      storage.renderDiff == storage.heightRenderDiff:
+    return
+  let list = storage.listStorage
+  if list != nil:
+    var heights: seq[UiDynamicVirtualListHeight]
+    let old {.cursor.} = storage.heightMap
+    let canRemap = not old.isNil and old.buffer.remoteId == displayMap.buffer.remoteId and
+      storage.heightWrapWidth == displayMap.wrapMap.wrapWidth and
+      storage.heightWrappedIndent == displayMap.wrapMap.wrappedIndent and
+      old.tabMap.tabWidth == displayMap.tabMap.snapshot.tabWidth and
+      not storage.renderDiff and not storage.heightRenderDiff
+    if canRemap:
+      let buffer {.cursor.} = displayMap.buffer
+      for sample in list.heights:
+        if sample.itemIndex > old.endDisplayPoint.row.int:
+          continue
+        let start = old.toPoint(displayPoint(sample.itemIndex, 0))
+        let finish = old.toPoint(min(displayPoint(sample.itemIndex + 1, 0), old.endDisplayPoint))
+        let first = old.buffer.anchorAfter(start).summaryOpt(Point, buffer, resolveDeleted = false)
+        var endCursor = old.buffer.visibleText.cursor(finish)
+        if finish > start:
+          endCursor.seekPrevRune()
+        let last = old.buffer.anchorAfter(endCursor.position).summaryOpt(Point, buffer, resolveDeleted = false)
+        if first.isNone and last.isNone:
+          continue
+        let point = if first.isSome: first.get else: last.get
+        let row = displayMap.toDisplayPoint(point).row.int
+        if heights.len > 0 and heights[^1].itemIndex == row:
+          heights[^1].height = max(heights[^1].height, sample.height)
+        else:
+          heights.add UiDynamicVirtualListHeight(itemIndex: row, height: sample.height)
+    list.clearMeasuredHeights()
+    list.heights = heights
+    list.updateMeasuredHeightTotal()
+  storage.heightMap = displayMap.snapshot()
+  storage.heightMapVersion = version
+  storage.heightWrapWidth = displayMap.wrapMap.wrapWidth
+  storage.heightWrappedIndent = displayMap.wrapMap.wrappedIndent
+  storage.heightRenderDiff = storage.renderDiff
+
 proc buildTextLinesListNui(b: var UiBuilder, rootIndex, lineCount: int,
-    fitContentY: bool): UiDynamicVirtualListStorage =
+    fitContentY: bool): UiAnchoredVirtualListStorage =
   let storage = b.getOrCreateTextEditorNuiStorage(b.frame.nodes[rootIndex].addr)
   if storage.listStorage != nil and not storage.fitContentY and
       storage.displayLineCount != lineCount:
@@ -1471,6 +1514,7 @@ proc buildTextLinesListNui(b: var UiBuilder, rootIndex, lineCount: int,
     if list.heights.len > 0 and list.heights[^1].itemIndex == storage.displayLineCount:
       list.measuredHeightTotal -= list.heights[^1].height
       list.heights.setLen(list.heights.len - 1)
+  storage.remapTextMeasuredHeightsNui()
   storage.displayLineCount = lineCount
   storage.fitContentY = fitContentY
   let editor = storage.editor
@@ -1499,7 +1543,7 @@ proc buildTextLinesListNui(b: var UiBuilder, rootIndex, lineCount: int,
       if fitContentY: discard b.fitY()
       else: discard b.fillY()
       storage.textListNodeIndex = b.frame.nodes.len
-      result = b.dynamicVirtualList(lineCount + ord(not fitContentY),
+      result = b.anchoredVirtualList(lineCount + ord(not fitContentY),
         storage.itemHeightHint, buildTextLineNui, rootIndex,
         horizontalScroll = not editor.config.getTextWrapLines(), synchronized = true)
     b.node("text-diff-pane"):
@@ -1507,12 +1551,12 @@ proc buildTextLinesListNui(b: var UiBuilder, rootIndex, lineCount: int,
       if fitContentY: discard b.fitY()
       else: discard b.fillY()
       storage.diffListNodeIndex = b.frame.nodes.len
-      storage.diffListStorage = b.dynamicVirtualList(lineCount + ord(not fitContentY),
+      storage.diffListStorage = b.anchoredVirtualList(lineCount + ord(not fitContentY),
         storage.itemHeightHint, buildTextDiffLineNui, rootIndex,
         horizontalScroll = not editor.config.getTextWrapLines(), synchronizeWith = result)
   else:
     storage.textListNodeIndex = b.frame.nodes.len
-    result = b.dynamicVirtualList(lineCount + ord(not fitContentY),
+    result = b.anchoredVirtualList(lineCount + ord(not fitContentY),
       storage.itemHeightHint, buildTextLineNui, rootIndex,
       horizontalScroll = not editor.config.getTextWrapLines())
   storage.listStorage = result
@@ -1542,38 +1586,35 @@ proc captureScrollAnchorNui(self: TextDocumentEditor, storage: TextDocumentEdito
     let first = clamp(visible.first, 0, lastRow)
     let last = clamp(visible.last, first, lastRow)
 
-    var row = -1
-    # Prefer the cursor line so it stays put while the content around it changes.
-    if self.selections.len > 0:
-      let cursorRow = displayMap.toDisplayPoint(self.selection.last.toPoint).row.int
-      if cursorRow >= first and cursorRow <= last:
-        row = cursorRow
-    if row < 0:
-      for r in first..last:
-        if listStorage.itemTop(r) >= listStorage.scrollOffsetY - 0.5'f32 and displayMap.isRealDisplayRow(r):
-          row = r
-          break
-    if row < 0:
-      row = first
+    let viewportPosition = listStorage.getViewportPosition()
+    var row = clamp(viewportPosition.itemIndex, 0, lastRow)
+    for r in row..last:
+      if displayMap.isRealDisplayRow(r):
+        row = r
+        break
 
     let point = displayMap.toPoint(displayPoint(row, 0))
+    let finish = displayMap.toPoint(min(displayPoint(row + 1, 0), displayMap.endDisplayPoint))
+    storage.viewportRowEndValid = finish > point
+    if storage.viewportRowEndValid:
+      var endCursor = displayMap.buffer.visibleText.cursor(finish)
+      endCursor.seekPrevRune()
+      storage.viewportRowEndAnchor = displayMap.buffer.anchorAfter(endCursor.position)
     tec.scrollAnchor = TextScrollAnchor(
       valid: true,
-      anchor: displayMap.buffer.anchorBefore(point),
+      anchor: displayMap.buffer.anchorAfter(point),
       point: point,
-      pixelOffset: listStorage.itemTop(row) - listStorage.scrollOffsetY,
+      pixelOffset: listStorage.itemViewportTop(row),
       mapVersion: displayMap.version,
     )
 
     let endPoint = displayMap.toPoint(min(displayPoint(last + 1, 0), displayMap.endDisplayPoint))
     tec.nuiVisibleTextRange = (displayMap.toPoint(displayPoint(first, 0))...endPoint).some
-  except:
-    discard
+  except CatchableError as e:
+    log lvlError, "Failed to capture text viewport anchor: ", e.msg
 
 proc restoreScrollAnchorNui(self: TextDocumentEditor, storage: TextDocumentEditorNuiStorage) =
-  ## If the display map changed since the anchor was captured, rows were
-  ## renumbered: drop cached row heights and move the scroll offset so the
-  ## anchored buffer position is at the same pixel offset as before.
+  ## Remap content identity without converting through global height estimates.
   let tec = self.textEditorComponent
   let listStorage = storage.listStorage
   let displayMap = self.displayMap
@@ -1584,33 +1625,37 @@ proc restoreScrollAnchorNui(self: TextDocumentEditor, storage: TextDocumentEdito
   try:
     let version = displayMap.version
     if version == tec.scrollAnchor.mapVersion:
-      # Renderer/diagnostic heights can change without renumbering display rows.
-      listStorage.preserveItemAnchorAfterMeasurement(
-        displayMap.toDisplayPoint(tec.scrollAnchor.point).row.int)
       return
 
     let buffer {.cursor.} = displayMap.buffer
     var point = tec.scrollAnchor.point
     var resolved = false
+    var pixelOffset = tec.scrollAnchor.pixelOffset
     if buffer.canResolve(tec.scrollAnchor.anchor):
-      let p = tec.scrollAnchor.anchor.summaryOpt(Point, buffer, resolveDeleted = false)
+      let surviving = tec.scrollAnchor.anchor.summaryOpt(Point, buffer, resolveDeleted = false)
+      let p = if surviving.isSome: surviving else:
+        tec.scrollAnchor.anchor.summaryOpt(Point, buffer, resolveDeleted = true)
       if p.isSome:
         point = p.get
         resolved = true
+        if surviving.isNone:
+          let endSurvives = storage.viewportRowEndValid and
+            buffer.canResolve(storage.viewportRowEndAnchor) and
+            storage.viewportRowEndAnchor.summaryOpt(Point, buffer, resolveDeleted = false).isSome
+          if not endSurvives:
+            pixelOffset = 0
     if not resolved:
       point = buffer.visibleText.clipPoint(point, Bias.Left)
 
     let row = displayMap.toDisplayPoint(point).row.int
-    listStorage.clearMeasuredHeights()
-    let target = listStorage.itemTop(row) - tec.scrollAnchor.pixelOffset
-    listStorage.shiftScrollOffset(target - listStorage.scrollOffsetY)
-    listStorage.preserveItemAnchorAfterMeasurement(row)
+    listStorage.setViewportPosition(row, pixelOffset)
 
     tec.scrollAnchor.point = point
-    tec.scrollAnchor.anchor = buffer.anchorBefore(point)
+    tec.scrollAnchor.anchor = buffer.anchorAfter(point)
+    tec.scrollAnchor.pixelOffset = pixelOffset
     tec.scrollAnchor.mapVersion = version
-  except:
-    discard
+  except CatchableError as e:
+    log lvlError, "Failed to remap text viewport anchor: ", e.msg
 
 proc appendTextHighlightNui(b: var UiBuilder, storage: TextDocumentEditorNuiStorage,
     selection: Selection, highlightColor: Color, drawEmpty: bool, xOffset: float32 = 0.0'f32) =
@@ -2685,7 +2730,8 @@ proc createUINui*(self: TextDocumentEditor, nui: var UiBuilder) {.gcsafe, raises
                 elif tec.nuiPendingScrollTo.isSome:
                   let t = tec.nuiPendingScrollTo.get
                   let row = self.displayMap.toDisplayPoint(t.point).row.int
-                  if listStorage.scrollToItem(row, vpH, marginPx, t.center, t.centerOffscreen):
+                  if listStorage.scrollToItem(row, vpH, marginPx, t.center, t.centerOffscreen,
+                      rangeHeight = editorStorage.lineHeight):
                     tec.nuiPendingScrollTo = none(tuple[point: Point, center: bool, centerOffscreen: bool, snap: bool])
           nui.node("text-mouse-selection"):
             discard nui.noHover()
