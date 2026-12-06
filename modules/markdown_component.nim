@@ -12,6 +12,7 @@ when implModule:
   import misc/[util, custom_logger, rope_utils, delayed_task, custom_async, arena, array_view, id, jsonex]
   import misc/[event, timer, image_decoder, rope_regex]
   import text/[syntax_map, snippet]
+  import text/overlay_map except OverlayDef, OverlayRenderLocation
   import treesitter/[treesitter, treesitter_types, treesitter_type_conv]
   import scripting_api except DocumentEditor, TextDocumentEditor, AstDocumentEditor
   import service, event_service, document_editor, document, decoration_component, treesitter_component
@@ -58,6 +59,7 @@ when implModule:
       headerOverlayId: Option[int]
       imageOverlayId: Option[int]
       imageRenderers: seq[CustomRendererId]
+      pendingImageRenderers: HashSet[int64]
       images: Table[string, MarkdownImage]
       imageUpdateTask: DelayedTask
       imageScanGeneration: int
@@ -99,11 +101,39 @@ when implModule:
       self.imageUpdateTask.schedule()
 
   proc clearImageRenderers(self: MarkdownComponent, decorations: DecorationComponent) =
+    self.pendingImageRenderers.clear()
     if self.imageOverlayId.isSome:
       decorations.clearOverlays(self.imageOverlayId.get)
     for renderer in self.imageRenderers:
       decorations.removeCustomRenderer(renderer)
     self.imageRenderers.setLen(0)
+
+  proc retireImageRenderers(self: MarkdownComponent, decorations: DecorationComponent,
+      snapshot: OverlayMapSnapshot) =
+    if self.imageOverlayId.isNone:
+      return
+    var installed: HashSet[int64]
+    for chunk in snapshot.map.items(()):
+      if chunk.kind == OverlayMapChunkKind.String and chunk.id == self.imageOverlayId.get:
+        installed.incl(chunk.renderId)
+    # An older in-flight replacement may finish before the latest queued one.
+    if installed != self.pendingImageRenderers:
+      return
+    var retained: seq[CustomRendererId]
+    for renderer in self.imageRenderers:
+      if renderer.int64 in installed:
+        retained.add(renderer)
+      else:
+        decorations.removeCustomRenderer(renderer)
+    self.imageRenderers = retained
+
+  proc replaceImageOverlays(self: MarkdownComponent, decorations: DecorationComponent,
+      overlays: sink seq[OverlayDef]) =
+    self.pendingImageRenderers.clear()
+    for overlay in overlays:
+      self.pendingImageRenderers.incl(overlay.renderId)
+    # Replacement is atomic in the overlay worker; do not clear the live snapshot.
+    decorations.addOverlays(self.imageOverlayId.get, replace = true, overlays)
 
   proc discardImages(self: MarkdownComponent) =
     let platform = getServiceChecked(PlatformService).platform
@@ -235,7 +265,6 @@ when implModule:
         document.revision != revision or self.imageScanGeneration != generation or not self.isEnabled:
       return
     let remaps = config.get("plugin.markdown.path-remaps", newSeq[seq[string]]())
-    self.clearImageRenderers(decorations)
     var overlays: seq[OverlayDef]
     var usedPaths: HashSet[string]
     for r in ranges:
@@ -255,7 +284,7 @@ when implModule:
       self.imageRenderers.add(renderer)
       let p = r.a
       overlays.add (p...p, "*", "comment", Bias.Right, renderer.int64, OverlayRenderLocation.Inline)
-    decorations.addOverlays(self.imageOverlayId.get, replace = true, overlays)
+    self.replaceImageOverlays(decorations, overlays)
     var unusedPaths: seq[string]
     for path in self.images.keys:
       if path notin usedPaths:
@@ -1004,6 +1033,9 @@ when implModule:
           if res.updateHeadersTask.isNotNil:
             res.updateHeadersTask.schedule()
       discard edit.onOverlaysChanged.subscribe proc(args: tuple[ids: seq[int]]) =
+        if res.imageOverlayId.isSome and res.imageOverlayId.get in args.ids and
+            editor.getDecorationComponent().getSome(decorations):
+          res.retireImageRenderers(decorations, edit.displayMap.overlay.snapshot)
         if -1 in args.ids or res.tableOverlayId.isNone or res.tableOverlayId.get notin args.ids:
           if res.updateTask.isNotNil:
             res.updateTask.schedule()
