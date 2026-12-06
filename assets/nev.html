@@ -28,6 +28,16 @@
         transform: translate(-50%, -50%);
         text-align: center;
       }
+      #storage-error {
+        position: absolute;
+        top: 0;
+        left: 0;
+        right: 0;
+        padding: 0.6em;
+        background: #8b2222;
+        color: white;
+        text-align: center;
+      }
       #spinner {
         width: 30px;
         height: 30px;
@@ -48,11 +58,13 @@
       <div id="spinner"></div>
       <span id="status-text">Loading Nev...</span>
     </div>
+    <div id="storage-error" role="alert" hidden></div>
     <script>
       const canvas = document.getElementById("canvas");
       const status = document.getElementById("status");
       const statusText = document.getElementById("status-text");
       const spinner = document.getElementById("spinner");
+      const storageError = document.getElementById("storage-error");
 
       canvas.addEventListener("webglcontextlost", (event) => {
         event.preventDefault();
@@ -73,6 +85,12 @@
         },
         onAbort(reason) {
           showError("Nev failed to start: " + reason);
+        },
+        onPersistenceError(error) {
+          console.error("Failed to persist browser files:", error);
+          storageError.textContent = "Could not save browser files to persistent storage: " +
+            error + ". Export important changes before closing.";
+          storageError.hidden = false;
         }
       };
       window.addEventListener("error", (event) => {
