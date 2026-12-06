@@ -885,6 +885,7 @@ proc buildInteractiveTextLineHorizontalNui(b: var UiBuilder, itemIndex: int,
   var xCursor = indentPx
   var gutterNodeIdx = -1
   let gutterWidthPx = signGutterPx + numberGutterPx
+  let textLineHeight = lineH
   b.layoutHorizontal:
     discard b.fillX().fitY()
     if gutterWidthPx > 0.0'f32:
@@ -957,7 +958,7 @@ proc buildInteractiveTextLineHorizontalNui(b: var UiBuilder, itemIndex: int,
         if customOverlay.renderId != 0 and
             customOverlay.location == overlay_map.OverlayRenderLocation.Inline:
           let actualBounds = b.buildTextCustomOverlayInlineNui(
-            self, customOverlay, xCursor, 0.0'f32, lineH)
+            self, customOverlay, xCursor, 0.0'f32, textLineHeight)
           if actualBounds.isSome:
             lineH = max(lineH, actualBounds.get.y)
             xCursor += actualBounds.get.x
@@ -990,7 +991,7 @@ proc buildInteractiveTextLineHorizontalNui(b: var UiBuilder, itemIndex: int,
           customOverlay.location == overlay_map.OverlayRenderLocation.Inline:
         let chunkWidth = b.frame.nodes[chunkNodeIdx].size.x
         let actualBounds = b.buildTextCustomOverlayInlineNui(
-          self, customOverlay, entryX, chunkWidth, lineH)
+          self, customOverlay, entryX, chunkWidth, textLineHeight)
         if actualBounds.isSome:
           lineH = max(lineH, actualBounds.get.y)
           if actualBounds.get.x > chunkWidth:

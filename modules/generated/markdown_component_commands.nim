@@ -5,6 +5,36 @@ import misc/[jsonex]
 import scripting_api
 
 
+proc changeImageScaleWrapper(args: string): string {.gcsafe.} =
+  ## Multiply the inline image scale
+  {.gcsafe.}:
+    try:
+      let args {.used.} = args.parseJsonexArgs()
+      changeImageScale(getArg[float](args.unnamed, args.named, 0, "value"))
+      return ""
+    except CatchableError:
+      return "Failed to execute command markdown.change-image-scale: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()
+
+proc setImageScaleWrapper(args: string): string {.gcsafe.} =
+  ## Set the inline image scale
+  {.gcsafe.}:
+    try:
+      let args {.used.} = args.parseJsonexArgs()
+      setImageScale(getArg[float](args.unnamed, args.named, 0, "value"))
+      return ""
+    except CatchableError:
+      return "Failed to execute command markdown.set-image-scale: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()
+
+proc clearImageCacheWrapper(args: string): string {.gcsafe.} =
+  ## Clear cached inline images
+  {.gcsafe.}:
+    try:
+      let args {.used.} = args.parseJsonexArgs()
+      clearImageCache()
+      return ""
+    except CatchableError:
+      return "Failed to execute command markdown.clear-image-cache: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()
+
 proc toggleBoldWrapper(args: string): string {.gcsafe.} =
   {.gcsafe.}:
     try:
@@ -43,6 +73,15 @@ proc toggleStrikethroughWrapper(args: string): string {.gcsafe.} =
 
 proc registerCommands(commands: CommandService) =
   const namespace = "markdown"
+  discard commands.registerCommand(command_service.Command(
+    namespace: namespace, name: "change-image-scale", execute: changeImageScaleWrapper, active: false,
+    description: """Multiply the inline image scale""",))
+  discard commands.registerCommand(command_service.Command(
+    namespace: namespace, name: "set-image-scale", execute: setImageScaleWrapper, active: false,
+    description: """Set the inline image scale""",))
+  discard commands.registerCommand(command_service.Command(
+    namespace: namespace, name: "clear-image-cache", execute: clearImageCacheWrapper, active: false,
+    description: """Clear cached inline images""",))
   discard commands.registerCommand(command_service.Command(
     namespace: namespace, name: "toggle-bold", execute: toggleBoldWrapper, active: true,))
   discard commands.registerCommand(command_service.Command(

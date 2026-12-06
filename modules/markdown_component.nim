@@ -1,22 +1,27 @@
-#use command_component snippet_component text_editor_component treesitter_component decoration_component event_service input_handler move_component theme
+#use command_component snippet_component text_editor_component treesitter_component decoration_component event_service input_handler move_component theme session
 const currentSourcePath2 = currentSourcePath()
 include module_base
 
 # Implementation
 when implModule:
-  import std/[options]
+  import std/[options, os, math, json]
   import std/[tables, sets, sequtils, algorithm]
   import chroma
+  import vmath as nevMath
   import nimsumtree/[buffer, sumtree, rope]
   import misc/[util, custom_logger, rope_utils, delayed_task, custom_async, arena, array_view, id, jsonex]
-  import misc/[event]
+  import misc/[event, timer, image_decoder, rope_regex]
   import text/[syntax_map, snippet]
   import treesitter/[treesitter, treesitter_types, treesitter_type_conv]
   import scripting_api except DocumentEditor, TextDocumentEditor, AstDocumentEditor
   import service, event_service, document_editor, document, decoration_component, treesitter_component
   import text_component, language_component, text_editor_component, command_component, move_component, command_service
-  import snippet_component, config_component, platform, component, config_provider
-  from nuigi import UiBuilder, node, position, size, finishAnchors, backgroundColor, rgba
+  import snippet_component, config_component, platform, component, config_provider, session, vfs
+  import nuigi/core/vecmath as nuiMath
+  from nuigi/core/arena import allocArray
+  from nuigi/core/array_view import `[]`, `[]=`
+  from nuigi import UiBuilder, UiImageId, UiRenderCommand, CmdImage, TextureSamplerMode,
+    node, position, size, finishAnchors, backgroundColor, rgba, customRenderCommands
 
   {.push warning[Deprecated]:off.}
   import std/[threadpool]
@@ -26,22 +31,41 @@ when implModule:
 
   let MarkdownComponentId = componentGenerateTypeId()
 
-  type MarkdownComponent* = ref object of Component
-    updateTask: DelayedTask
-    updateDelimitersTask: DelayedTask
-    updateHeadersTask: DelayedTask
-    documentChangedHandle: Id
-    editHandle: Id
-    languageChangedHandle: Id
-    parsedHandle: Id
-    currentLines: HashSet[int]
-    isUpdatingDelimiterHiding: bool = false
-    updateDelimiterRequestNum: int = 0
-    queries: Table[string, Option[TSQuery]]
-    headerMarkerRendererId: CustomRendererId
-    tableOverlayId: Option[int]
-    delimiterOverlayId: Option[int]
-    headerOverlayId: Option[int]
+  type
+    MarkdownImage = ref object
+      path: string
+      decoder: ImageDecoder
+      image: UiImageId
+      width, height: int
+      active, loaded, visible: bool
+      visibleTimer: Timer
+
+    MarkdownComponent* = ref object of Component
+      updateTask: DelayedTask
+      updateDelimitersTask: DelayedTask
+      updateHeadersTask: DelayedTask
+      documentChangedHandle: Id
+      editHandle: Id
+      languageChangedHandle: Id
+      parsedHandle: Id
+      currentLines: HashSet[int]
+      isUpdatingDelimiterHiding: bool = false
+      updateDelimiterRequestNum: int = 0
+      queries: Table[string, Option[TSQuery]]
+      headerMarkerRendererId: CustomRendererId
+      tableOverlayId: Option[int]
+      delimiterOverlayId: Option[int]
+      headerOverlayId: Option[int]
+      imageOverlayId: Option[int]
+      imageRenderers: seq[CustomRendererId]
+      images: Table[string, MarkdownImage]
+      imageUpdateTask: DelayedTask
+      imageScanGeneration: int
+      loadedHandle, savedHandle: Id
+      closed: bool
+
+  var imageScale = 1.0
+  var markdownComponents: seq[MarkdownComponent]
 
   type MarkdownOverlayArgs = object
     syntaxMap: ptr SyntaxMapSnapshot
@@ -55,6 +79,215 @@ when implModule:
     let config = editor.getConfigComponent().getOr:
       return false
     return config.get("markdown.enabled", true)
+
+  proc markdownImagePath*(link: string): Option[string] =
+    let start = link.find('(')
+    if start < 0 or not link.endsWith(")"):
+      return string.none
+    let path = link[start + 1 ..< link.high]
+    if path.splitFile.ext.toLowerAscii in [".png", ".jpg", ".jpeg", ".gif", ".bmp", ".qoi", ".ppm"]:
+      return path.some
+    string.none
+
+  proc scheduleImageUpdate(self: MarkdownComponent, debounce = false) =
+    inc self.imageScanGeneration
+    if self.closed or self.imageUpdateTask == nil:
+      return
+    if debounce:
+      self.imageUpdateTask.reschedule()
+    else:
+      self.imageUpdateTask.schedule()
+
+  proc clearImageRenderers(self: MarkdownComponent, decorations: DecorationComponent) =
+    if self.imageOverlayId.isSome:
+      decorations.clearOverlays(self.imageOverlayId.get)
+    for renderer in self.imageRenderers:
+      decorations.removeCustomRenderer(renderer)
+    self.imageRenderers.setLen(0)
+
+  proc discardImages(self: MarkdownComponent) =
+    let platform = getServiceChecked(PlatformService).platform
+    for image in self.images.values:
+      image.active = false
+      platform.destroyImage(image.image)
+      image.image = UiImageId(0)
+    self.images.clear()
+
+  proc decodeFrameAsync(image: MarkdownImage): Future[void] {.async.} =
+    await spawnAsync(decodeNextImageFrame, image.decoder.addr)
+
+  proc loadMarkdownImage(self: MarkdownComponent, document: Document,
+      image: MarkdownImage): Future[void] {.async.} =
+    try:
+      let data = await document.vfs.read(image.path, {Binary})
+      if not image.active:
+        return
+      image.decoder.data = data
+      image.decoder.animated = image.path.splitFile.ext.toLowerAscii == ".gif"
+      await image.decodeFrameAsync()
+      if not image.active:
+        return
+      if image.decoder.error.len > 0 or image.decoder.frame == nil:
+        log lvlError, &"Failed to decode markdown image '{image.path}': {image.decoder.error}"
+        image.active = false
+        return
+      let platform = getServiceChecked(PlatformService).platform
+      let frame = image.decoder.frame
+      image.width = frame.width
+      image.height = frame.height
+      image.image = platform.uploadImagePixels(UiImageId(0), frame.width, frame.height, frame.data)
+      if image.image.uint64 == 0:
+        log lvlError, &"Failed to upload markdown image '{image.path}'"
+        image.active = false
+        return
+      image.loaded = true
+      if not image.decoder.animated:
+        image.decoder.data = ""
+        image.decoder.frame = nil
+      self.scheduleImageUpdate()
+      if not image.decoder.animated:
+        return
+
+      var frameTimer = startTimer()
+      while image.active and not self.closed:
+        let waitMs = if image.visible and image.visibleTimer.elapsed.ms <= 500: 20 else: 250
+        await sleepAsync(waitMs.milliseconds)
+        if not image.active or self.closed:
+          break
+        if not image.visible or image.visibleTimer.elapsed.ms > 500:
+          continue
+        if frameTimer.elapsed.float64 < max(image.decoder.delay, 0.02):
+          if image.visibleTimer.elapsed.ms > 200:
+            self.owner.DocumentEditor.markDirty()
+          continue
+        await image.decodeFrameAsync()
+        if not image.active or self.closed:
+          break
+        if image.decoder.error.len > 0 or image.decoder.frame == nil:
+          log lvlError, &"Failed to decode markdown GIF '{image.path}': {image.decoder.error}"
+          break
+        let frame = image.decoder.frame
+        if frame.width != image.width or frame.height != image.height or
+            platform.uploadImagePixels(image.image, frame.width, frame.height, frame.data).uint64 == 0:
+          log lvlError, &"Failed to update markdown GIF '{image.path}'"
+          break
+        frameTimer = startTimer()
+        self.owner.DocumentEditor.markDirty()
+    except CatchableError as e:
+      if image.active:
+        log lvlError, &"Failed to load markdown image '{image.path}': {e.msg}"
+        image.active = false
+
+  proc resolveImagePath(document: Document, path: string, remaps: seq[seq[string]]): string =
+    result = path
+    for remap in remaps:
+      if remap.len != 2:
+        log lvlError, &"Invalid markdown image path remap: {remap}"
+      elif result.startsWith(remap[0]):
+        result = remap[1] & result[remap[0].len .. ^1]
+        break
+    if not result.isAbsolute and not result.startsWith("/") and
+        not result.startsWith("\\") and not result.contains("://"):
+      result = document.filename.parentDirectory // result
+    result = document.vfs.normalize(result)
+
+  proc createImageRenderer(image: MarkdownImage, linkLength: int): CustomOverlayRenderer =
+    return proc(id: int64, size: nevMath.Vec2, localOffset: int, builder: var UiBuilder): nevMath.Vec2 =
+      if localOffset != 0 or not image.active or image.image.uint64 == 0:
+        return nevMath.vec2(0, size.y)
+      image.visible = true
+      image.visibleTimer = startTimer()
+      let width = max(size.x.float * imageScale, 1.0) * linkLength.float
+      let height = width * image.height.float / image.width.float
+      builder.node:
+        discard builder.position(0, size.y).size(width.float32, height.float32).finishAnchors()
+        var commands = builder.frame.arena[].allocArray(1, UiRenderCommand)
+        commands[0] = UiRenderCommand(kind: CmdImage, imageId: image.image,
+          pos: nuiMath.vec2(0, 0), size: nuiMath.vec2(width.float32, height.float32),
+          uv1: nuiMath.vec2(1, 1), color: rgba(1, 1, 1, 1),
+          samplerMode: TextureSamplerMode.Linear, premultipliedAlpha: true)
+        discard builder.customRenderCommands(commands)
+      nevMath.vec2(size.x, size.y + height.float32)
+
+  proc refreshImages(self: MarkdownComponent): Future[void] {.async.} =
+    if self.closed or self.owner == nil or self.imageOverlayId.isNone:
+      return
+    let editor = self.owner.DocumentEditor
+    let decorations = editor.getDecorationComponent().getOr:
+      return
+    if not self.isEnabled or editor.currentDocument == nil:
+      self.clearImageRenderers(decorations)
+      return
+    let platform = getServiceChecked(PlatformService).platform
+    if platform.backend != Backend.Gui or platform.uploadImagePixelsImpl == nil:
+      self.clearImageRenderers(decorations)
+      return
+    let document = editor.currentDocument
+    let text = document.getTextComponent().getOr:
+      return
+    let config = editor.getConfigComponent().getOr:
+      return
+    let generation = self.imageScanGeneration
+    let revision = document.revision
+    let content = text.content.clone()
+    let ranges = await findAllAsync(content.slice(int), "\\[.*?\\]\\(.*?\\)")
+    if self.closed or self.owner == nil or editor.currentDocument != document or
+        document.revision != revision or self.imageScanGeneration != generation or not self.isEnabled:
+      return
+    let remaps = config.get("plugin.markdown.path-remaps", newSeq[seq[string]]())
+    self.clearImageRenderers(decorations)
+    var overlays: seq[OverlayDef]
+    var usedPaths: HashSet[string]
+    for r in ranges:
+      let imagePath = markdownImagePath($content[r])
+      if imagePath.isNone:
+        continue
+      let path = document.resolveImagePath(imagePath.get, remaps)
+      usedPaths.incl(path)
+      if path notin self.images:
+        let image = MarkdownImage(path: path, active: true)
+        self.images[path] = image
+        asyncSpawn self.loadMarkdownImage(document, image)
+      let image = self.images[path]
+      if not image.loaded or not image.active:
+        continue
+      let renderer = decorations.addCustomRenderer(createImageRenderer(image, r.b.column.int - r.a.column.int))
+      self.imageRenderers.add(renderer)
+      let p = r.a
+      overlays.add (p...p, "*", "comment", Bias.Right, renderer.int64, OverlayRenderLocation.Inline)
+    decorations.addOverlays(self.imageOverlayId.get, replace = true, overlays)
+    var unusedPaths: seq[string]
+    for path in self.images.keys:
+      if path notin usedPaths:
+        unusedPaths.add(path)
+    for path in unusedPaths:
+      let image = self.images[path]
+      image.active = false
+      platform.destroyImage(image.image)
+      self.images.del(path)
+
+  proc setImageScale(value: float) {.raises: [ValueError].} =
+    if value.classify in {fcNan, fcInf, fcNegInf} or value <= 0:
+      raise newException(ValueError, "Image scale must be a positive finite number")
+    {.cast(gcsafe).}:
+      imageScale = clamp(value, 0.001, 10000.0)
+      for component in markdownComponents:
+        if not component.closed and component.owner != nil:
+          component.owner.DocumentEditor.markDirty()
+
+  proc changeImageScale(value: float) {.raises: [ValueError].} =
+    {.cast(gcsafe).}:
+      setImageScale(imageScale * value)
+
+  proc clearImageCache() =
+    {.cast(gcsafe).}:
+      for component in markdownComponents:
+        if component.closed or component.owner == nil:
+          continue
+        if component.owner.DocumentEditor.getDecorationComponent().getSome(decorations):
+          component.clearImageRenderers(decorations)
+        component.discardImages()
+        component.scheduleImageUpdate()
 
   proc query(self: MarkdownComponent, language: string, name: string, text: string): Future[Option[TSQuery]] {.async.} =
     let language = getLoadedLanguage(language)
@@ -633,7 +866,13 @@ when implModule:
     asyncSpawn self.updateTablesAsync()
 
   proc handleDocumentChanged(self: MarkdownComponent, old: Document, new: Document) =
+    inc self.imageScanGeneration
     if old != nil:
+      old.onDocumentLoaded.unsubscribe(self.loadedHandle)
+      old.onDocumentSaved.unsubscribe(self.savedHandle)
+      if self.owner != nil and self.owner.DocumentEditor.getDecorationComponent().getSome(decorations):
+        self.clearImageRenderers(decorations)
+      self.discardImages()
       if self.editHandle != idNone() and old.getTextComponent().getSome(text):
         text.onEdit.unsubscribe(self.editHandle)
         self.editHandle = idNone()
@@ -645,6 +884,10 @@ when implModule:
         self.parsedHandle = idNone()
     if new.isNil:
       return
+    self.loadedHandle = new.onDocumentLoaded.subscribe proc(document: Document) =
+      self.scheduleImageUpdate()
+    self.savedHandle = new.onDocumentSaved.subscribe proc(document: Document) =
+      self.scheduleImageUpdate()
     let text = new.getTextComponent().getOr:
       return
     let language = new.getLanguageComponent().getOr:
@@ -652,6 +895,7 @@ when implModule:
     let treesitter = new.getTreesitterComponent().getOr:
       return
     self.editHandle = text.onEdit.subscribe proc(args: tuple[oldText: Rope, patch: Patch[Point]]) =
+      self.scheduleImageUpdate(debounce = true)
       if self.updateTask.isNotNil:
         self.updateTask.schedule()
       if self.updateDelimitersTask.isNotNil:
@@ -665,6 +909,7 @@ when implModule:
         self.updateDelimitersTask.schedule()
       if self.updateHeadersTask.isNotNil:
         self.updateHeadersTask.schedule()
+      self.scheduleImageUpdate()
     self.parsedHandle = treesitter.syntaxMap.onParsed.subscribe proc() =
       if self.updateTask.isNotNil:
         self.updateTask.schedule()
@@ -678,6 +923,7 @@ when implModule:
       self.updateDelimitersTask.schedule()
     if self.updateHeadersTask.isNotNil:
       self.updateHeadersTask.schedule()
+    self.scheduleImageUpdate()
 
   proc newMarkdownComponent*(editor: DocumentEditor): MarkdownComponent =
     var res = MarkdownComponent(
@@ -686,26 +932,38 @@ when implModule:
 
     res.deinitializeImpl = proc(self: Component) =
       let self = self.MarkdownComponent
+      self.closed = true
+      editor.onDocumentChanged.unsubscribe(self.documentChangedHandle)
+      if editor.currentDocument != nil:
+        self.handleDocumentChanged(editor.currentDocument, nil)
+      if self.imageUpdateTask != nil:
+        self.imageUpdateTask.deinit()
       if editor.getDecorationComponent().getSome(decorations):
+        self.clearImageRenderers(decorations)
+        if self.imageOverlayId.isSome:
+          decorations.releaseOverlayId(self.imageOverlayId.get)
         if self.tableOverlayId.isSome:
           decorations.releaseOverlayId(self.tableOverlayId.get)
         if self.delimiterOverlayId.isSome:
           decorations.releaseOverlayId(self.delimiterOverlayId.get)
         if self.headerOverlayId.isSome:
           decorations.releaseOverlayId(self.headerOverlayId.get)
+      {.cast(gcsafe).}:
+        markdownComponents.keepItIf(it != self)
 
     if editor.getDecorationComponent().getSome(decorations):
       res.tableOverlayId = decorations.allocateOverlayId()
       res.delimiterOverlayId = decorations.allocateOverlayId()
       res.headerOverlayId = decorations.allocateOverlayId()
+      res.imageOverlayId = decorations.allocateOverlayId()
 
       let platform = getServices().getService(PlatformService)
       if platform.isSome and platform.get.platform.backend == Backend.Gui:
-        res.headerMarkerRendererId = decorations.addCustomRenderer proc(id: int64, size: Vec2, localOffset: int, builder: var UiBuilder): Vec2 =
+        res.headerMarkerRendererId = decorations.addCustomRenderer proc(id: int64, size: nevMath.Vec2, localOffset: int, builder: var UiBuilder): nevMath.Vec2 =
           builder.node:
             discard builder.position(5, -2).size(max(size.x - 10, 0.0'f32), 1)
               .finishAnchors().backgroundColor(rgba(0.7, 0.7, 0.7, 0.2))
-          return vec2(size.x, 0)
+          return nevMath.vec2(size.x, 0)
 
     res.updateTask = startDelayedPaused(1, false):
       res.updateTables()
@@ -715,6 +973,9 @@ when implModule:
 
     res.updateHeadersTask = startDelayedPaused(1, false):
       asyncSpawn res.updateHeaderHidingAsync()
+
+    res.imageUpdateTask = startDelayedPaused(50, false):
+      asyncSpawn res.refreshImages()
 
     if editor.getConfigComponent().getSome(config):
       discard config.config.onConfigChanged.subscribe proc(key: string) =
@@ -729,6 +990,12 @@ when implModule:
             res.updateHeadersTask.schedule()
           if res.updateTask.isNotNil:
             res.updateTask.schedule()
+          res.scheduleImageUpdate()
+        if key == "" or key == "plugin.markdown.path-remaps":
+          if res.owner != nil and editor.getDecorationComponent().getSome(decorations):
+            res.clearImageRenderers(decorations)
+          res.discardImages()
+          res.scheduleImageUpdate()
 
     if editor.getTextEditorComponent().getSome(edit):
       discard edit.onSelectionsChanged2.subscribe proc(arg: tuple[editor: TextEditorComponent, old: seq[Range[Point]]]) =
@@ -745,6 +1012,8 @@ when implModule:
     if editor.currentDocument.isNotNil:
       res.handleDocumentChanged(nil, editor.currentDocument)
 
+    {.cast(gcsafe).}:
+      markdownComponents.add(res)
     return res
 
   proc getMarkdownComponent(arg: JsonNodeEx): MarkdownComponent {.raises: [ValueError].} =
@@ -762,7 +1031,24 @@ when implModule:
 
     let events = services.getService(EventService)
     let documents = services.getServiceChecked(DocumentEditorService)
+    let sessions = services.getServiceChecked(SessionService)
     registerCommands(getServiceChecked(CommandService))
+
+    proc restoreImageScale(event, payload: string) {.gcsafe, raises: [].} =
+      let value = sessions.getSessionData("plugins.markdown.imageScale", %1.0)
+      if value.kind in {json.JInt, json.JFloat}:
+        try:
+          setImageScale(value.getFloat())
+        except ValueError as e:
+          log lvlError, &"Invalid saved markdown image scale: {e.msg}"
+
+    events.get.listen(newId(), "session/restored", restoreImageScale)
+    events.get.listen(newId(), "session/save", proc(event, payload: string) {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        sessions.setSessionData("plugins.markdown.imageScale", %imageScale)
+    )
+    if sessions.hasSession:
+      restoreImageScale("", "")
 
     proc handleEditorRegistered(event, payload: string) {.gcsafe, raises: [].} =
       try:

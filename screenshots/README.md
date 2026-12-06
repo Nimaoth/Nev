@@ -58,7 +58,7 @@ The complete format is documented in
 Editor actions need a leading dot, e.g. `.get-completions`, `.set-config`,
 `.markdown.toggle-bold`. Key names are uppercase, e.g. `<ESCAPE>` and `<DOWN>`.
 
-No scenarios are created for `markdown-inline-images.png`,
-`markdown-animated-gif.gif`, or `markdown-animated-gif2.gif`: Markdown image
-embedding is not implemented yet. `graph.png` is a static VFS architecture
-diagram, not an editor capture, and is intentionally left unchanged.
+No scenarios are currently created for `markdown-inline-images.png`,
+`markdown-animated-gif.gif`, or `markdown-animated-gif2.gif`.
+`graph.png` is a static VFS architecture diagram, not an editor capture,
+and is intentionally left unchanged.

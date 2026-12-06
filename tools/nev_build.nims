@@ -784,12 +784,12 @@ while i < cmds.len:
     when defined(windows):
       cmds.add @["markdown-parser", "release-win", "package-win"]
     else:
-      cmds.add @["markdown-parser", "markdown-plugin", "release-linux", "package-linux"]
+      cmds.add @["markdown-parser", "release-linux", "package-linux"]
   of "ci-debug":
     when defined(windows):
       cmds.add @["markdown-parser", "debug-win", "package-win"]
     else:
-      cmds.add @["markdown-parser", "markdown-plugin", "debug-linux", "package-linux"]
+      cmds.add @["markdown-parser", "debug-linux", "package-linux"]
 
   of "markdown-parser":
     echo "Download markdown parser"
@@ -829,13 +829,6 @@ while i < cmds.len:
       recordSuccessfulBuild("static", "nevg.exe")
     finally:
       discard
-
-  of "markdown-plugin":
-    echo &"Build markdown plugin..."
-    withDir "plugins/markdown":
-      # todo: on windows
-      # exec """powershell -Command ./emsdk/emsdk.ps1 activate 4.0.10"""
-      exec nimCompiler.quoteShell & """ c -d:release --skipParentCfg --passL:"-o markdown.m.wasm" markdown.nim"""
 
   of "build":
     exec nimCompiler.quoteShell & " c -o:nev.exe --opt:speed --cc:clang --passC:-Wno-incompatible-function-pointer-types -d:enableSystemClipboard=true -d:exposeScriptingApi --debuginfo:on -g --lineDir:off --passC:-g --passC:-std=gnu11 --nimcache:nimcache/debug_clang" &

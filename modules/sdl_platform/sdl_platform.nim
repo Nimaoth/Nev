@@ -2282,6 +2282,84 @@ when implModule:
     except:
       return string.none
 
+  proc uploadImagePixelsSdlPlatform(self: SdlPlatform, image: UiImageId,
+      width, height: int, pixels: openArray[ColorRGBX]): UiImageId =
+    if width <= 0 or height <= 0 or width > int.high div height or
+        width * height != pixels.len or pixels.len > int.high div 4 or
+        pixels.len > uint32.high.int div 4:
+      log lvlError, "Invalid image pixel dimensions"
+      return UiImageId(0)
+    when defined(emscripten):
+      if self.renderer == nil:
+        return UiImageId(0)
+      var texture = cast[Texture](image.uint64 and not (3'u64 shl 62))
+      if image.uint64 == 0:
+        texture = createTexture(self.renderer, PIXELFORMAT_RGBA32,
+          TEXTUREACCESS_STREAMING, width.cint, height.cint)
+        if texture == nil:
+          log lvlError, "Failed to create image texture: ", sdl3.getError()
+          return UiImageId(0)
+      if not updateTexture(texture, nil, pixels[0].unsafeAddr, (width * 4).cint):
+        log lvlError, "Failed to update image texture: ", sdl3.getError()
+        if image.uint64 == 0:
+          destroyTexture(texture)
+        return UiImageId(0)
+      return UiImageId(cast[uint64](texture) or (1'u64 shl 62))
+    else:
+      if self.gpu == nil:
+        return UiImageId(0)
+      var texture = cast[GPUTexture](image)
+      if image.uint64 == 0:
+        var info = GPUTextureCreateInfo(`type`: GPU_TEXTURETYPE_2D,
+          format: render2DTargetFormat, usage: GPU_TEXTUREUSAGE_SAMPLER.uint32,
+          width: width.uint32, height: height.uint32, layer_count_or_depth: 1,
+          num_levels: 1, sample_count: GPU_SAMPLECOUNT_1)
+        texture = createGPUTexture(self.gpu, info.addr)
+        if texture == nil:
+          log lvlError, "Failed to create image texture: ", sdl3.getError()
+          return UiImageId(0)
+      var transferInfo = GPUTransferBufferCreateInfo(
+        usage: GPU_TRANSFERBUFFERUSAGE_UPLOAD, size: (pixels.len * 4).uint32, props: 0)
+      let transfer = createGPUTransferBuffer(self.gpu, transferInfo.addr)
+      if transfer == nil:
+        log lvlError, "Failed to create image transfer buffer: ", sdl3.getError()
+        if image.uint64 == 0: releaseGPUTexture(self.gpu, texture)
+        return UiImageId(0)
+      defer: releaseGPUTransferBuffer(self.gpu, transfer)
+      let mapped = cast[ptr UncheckedArray[uint8]](mapGPUTransferBuffer(self.gpu, transfer, true))
+      if mapped == nil:
+        log lvlError, "Failed to map image transfer buffer: ", sdl3.getError()
+        if image.uint64 == 0: releaseGPUTexture(self.gpu, texture)
+        return UiImageId(0)
+      for i, pixel in pixels:
+        mapped[i * 4] = pixel.b
+        mapped[i * 4 + 1] = pixel.g
+        mapped[i * 4 + 2] = pixel.r
+        mapped[i * 4 + 3] = pixel.a
+      unmapGPUTransferBuffer(self.gpu, transfer)
+      let cmd = acquireGPUCommandBuffer(self.gpu)
+      if cmd == nil:
+        log lvlError, "Failed to acquire image upload command buffer: ", sdl3.getError()
+        if image.uint64 == 0: releaseGPUTexture(self.gpu, texture)
+        return UiImageId(0)
+      let copyPass = beginGPUCopyPass(cmd)
+      if copyPass == nil:
+        log lvlError, "Failed to begin image upload: ", sdl3.getError()
+        discard cancelGPUCommandBuffer(cmd)
+        if image.uint64 == 0: releaseGPUTexture(self.gpu, texture)
+        return UiImageId(0)
+      var src = GPUTextureTransferInfo(transfer_buffer: transfer, offset: 0,
+        pixels_per_row: width.uint32, rows_per_layer: height.uint32)
+      var dst = GPUTextureRegion(texture: texture, mip_level: 0, layer: 0,
+        x: 0, y: 0, z: 0, w: width.uint32, h: height.uint32, d: 1)
+      uploadToGPUTexture(copyPass, src.addr, dst.addr, false)
+      endGPUCopyPass(copyPass)
+      if not submitGPUCommandBuffer(cmd):
+        log lvlError, "Failed to submit image upload: ", sdl3.getError()
+        if image.uint64 == 0: releaseGPUTexture(self.gpu, texture)
+        return UiImageId(0)
+      return cast[UiImageId](texture)
+
   proc loadImageSdlPlatform(self: SdlPlatform, data: string): LoadedImage {.gcsafe, raises: [].} =
     if data.len == 0:
       return LoadedImage()
@@ -2403,6 +2481,9 @@ when implModule:
     res.setClipboardTextImpl = proc(self: Platform, str: string) = self.SdlPlatform.setClipboardTextSdlPlatform(str)
     res.getClipboardTextImpl = proc(self: Platform): Future[Option[string]] {.async: (raises: [])} = self.SdlPlatform.getClipboardTextSdlPlatform().await
     res.loadImageImpl = proc(self: Platform, data: string): LoadedImage = self.SdlPlatform.loadImageSdlPlatform(data)
+    res.uploadImagePixelsImpl = proc(self: Platform, image: UiImageId, width, height: int,
+        pixels: openArray[ColorRGBX]): UiImageId =
+      self.SdlPlatform.uploadImagePixelsSdlPlatform(image, width, height, pixels)
     res.destroyImageImpl = proc(self: Platform, image: UiImageId) = self.SdlPlatform.destroyImageSdlPlatform(image)
     res.setTitleImpl = proc(self: Platform, title: string) = self.SdlPlatform.setTitleSdlPlatform(title)
     res.shouldRenderImpl = proc(self: Platform): bool = self.SdlPlatform.shouldRenderSdlPlatform()

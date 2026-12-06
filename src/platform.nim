@@ -79,6 +79,8 @@ type
     height*: int
 
   LoadImageImpl* = proc(self: Platform, data: string): LoadedImage {.gcsafe, raises: [].}
+  UploadImagePixelsImpl* = proc(self: Platform, image: UiImageId, width, height: int,
+    pixels: openArray[chroma.ColorRGBX]): UiImageId {.gcsafe, raises: [].}
   DestroyImageImpl* = proc(self: Platform, image: UiImageId) {.gcsafe, raises: [].}
 
   Platform* = ref object of RootObj
@@ -140,6 +142,7 @@ type
     endNuiFrameImpl*: EndNuiFrameImpl
     buildSettingsImpl*: BuildSettingsImpl
     loadImageImpl*: LoadImageImpl
+    uploadImagePixelsImpl*: UploadImagePixelsImpl
     destroyImageImpl*: DestroyImageImpl
 
   PlatformService* = ref object of Service
@@ -289,6 +292,14 @@ proc loadImage*(self: Platform, data: string): LoadedImage =
   if self.loadImageImpl != nil:
     return self.loadImageImpl(self, data)
   return LoadedImage()
+
+proc uploadImagePixels*(self: Platform, image: UiImageId, width, height: int,
+    pixels: openArray[chroma.ColorRGBX]): UiImageId =
+  ## Upload premultiplied RGBA pixels on the main thread. A nonzero image is
+  ## updated in place and must have the same dimensions.
+  if self.uploadImagePixelsImpl != nil:
+    return self.uploadImagePixelsImpl(self, image, width, height, pixels)
+  UiImageId(0)
 
 proc destroyImage*(self: Platform, image: UiImageId) =
   if self.destroyImageImpl != nil and image.uint64 != 0:

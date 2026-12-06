@@ -1,5 +1,5 @@
 import chroma, flatty/binny, pixie/common, pixie/images, std/math, std/strutils, std/strformat,
-    vmath, zippy/bitstreams
+    vmath
 
 # See: https://www.w3.org/Graphics/GIF/spec-gif89a.txt
 
@@ -58,12 +58,12 @@ iterator decodeGif*(data: openArray[char], loop: bool = false): tuple[image: Ima
   if data.len < 13:
     failInvalid()
 
-  if not equalMem(gifSignatures[0][0].addr, data[0].addr, 5) and not equalMem(gifSignatures[1][0].addr, data[0].addr, 5):
+  if not equalMem(gifSignatures[0][0].addr, data[0].addr, 6) and not equalMem(gifSignatures[1][0].addr, data[0].addr, 6):
     raise newException(PixieError, "Invalid GIF file signature")
 
   let
-    screenWidth = data.readInt16(6).int
-    screenHeight = data.readInt16(8).int
+    screenWidth = data.readUint16(6).int
+    screenHeight = data.readUint16(8).int
     globalFlags = data.readUint8(10).int
     hasGlobalColorTable = (globalFlags and 0b10000000) != 0
     globalColorTableSize = 2 ^ ((globalFlags and 0b00000111) + 1)
@@ -74,7 +74,7 @@ iterator decodeGif*(data: openArray[char], loop: bool = false): tuple[image: Ima
   var table: seq[(int, int)]
   var lzwDataBlocks: seq[(int, int)] # (offset, len)
 
-  if bgColorIndex > globalColorTableSize:
+  if hasGlobalColorTable and bgColorIndex >= globalColorTableSize:
     failInvalid()
 
   if pixelAspectRatio != 0:
@@ -82,7 +82,7 @@ iterator decodeGif*(data: openArray[char], loop: bool = false): tuple[image: Ima
 
   var pos = 13
 
-  if pos + globalColorTableSize * 3 > data.len:
+  if hasGlobalColorTable and pos + globalColorTableSize * 3 > data.len:
     failInvalid()
 
   var
@@ -136,17 +136,18 @@ iterator decodeGif*(data: openArray[char], loop: bool = false): tuple[image: Ima
         imageTopPos = data.readUint16(pos + 2).int
         imageWidth = data.readUint16(pos + 4).int
         imageHeight = data.readUint16(pos + 6).int
-        imageFlags = data.readUint16(pos + 8)
+        imageFlags = data.readUint8(pos + 8)
         hasLocalColorTable = (imageFlags and 0b10000000) != 0
         interlaced = (imageFlags and 0b01000000) != 0
         localColorTableSize = 2 ^ ((imageFlags and 0b00000111) + 1)
 
       pos += 9
 
-      if imageWidth > screenWidth or imageHeight > screenHeight:
+      if imageWidth == 0 or imageHeight == 0 or
+          imageLeftPos + imageWidth > screenWidth or imageTopPos + imageHeight > screenHeight:
         raise newException(PixieError, "Invalid GIF frame dimensions")
 
-      if pos + localColorTableSize * 3 > data.len:
+      if hasLocalColorTable and pos + localColorTableSize * 3 > data.len:
         failInvalid()
 
       if hasLocalColorTable:
@@ -168,7 +169,7 @@ iterator decodeGif*(data: openArray[char], loop: bool = false): tuple[image: Ima
       let minCodeSize = data.readUint8(pos).int
       inc pos
 
-      if minCodeSize > 11:
+      if minCodeSize < 2 or minCodeSize > 8:
         failInvalid()
 
       # The image data is contained in a sequence of sub-blocks
@@ -206,10 +207,7 @@ iterator decodeGif*(data: openArray[char], loop: bool = false): tuple[image: Ima
         endCode = clearCode + 1
 
       var
-        b = BitStreamReader(
-          src: cast[ptr UncheckedArray[uint8]](lzwData[0].addr),
-          len: lzwData.len
-        )
+        bitPos = 0
         codeSize = minCodeSize + 1
         prev: tuple[offset, len: int]
 
@@ -217,9 +215,12 @@ iterator decodeGif*(data: openArray[char], loop: bool = false): tuple[image: Ima
       table.setLen(endCode + 1)
 
       while true:
-        let code = b.readBits(codeSize).int
-        if b.bitsBuffered < 0:
+        if bitPos + codeSize > lzwData.len * 8:
           failInvalid()
+        var code = 0
+        for bit in 0 ..< codeSize:
+          code = code or (((lzwData.readUint8((bitPos + bit) shr 3).int shr ((bitPos + bit) and 7)) and 1) shl bit)
+        bitPos += codeSize
         if code == endCode:
           break
 
@@ -234,17 +235,22 @@ iterator decodeGif*(data: openArray[char], loop: bool = false): tuple[image: Ima
           inc codeSize
 
         let start = colorIndexes.len
+        if code > table.len or colorIndexes.len > imageWidth * imageHeight:
+          failInvalid()
         if code < table.len: # If we have seen the code before
           if code < clearCode:
             colorIndexes.add(code)
-            if prev.len > 0:
+            if prev.len > 0 and table.len < 4096:
               table.add((prev.offset, prev.len + 1))
             prev = (start, 1)
           else:
             let (offset, len) = table[code]
+            if len == 0 or offset < 0 or offset + len > colorIndexes.len:
+              failInvalid()
             for i in 0 ..< len:
               colorIndexes.add(colorIndexes[offset + i])
-            table.add((prev.offset, prev.len + 1))
+            if table.len < 4096:
+              table.add((prev.offset, prev.len + 1))
             prev = (start, len)
         else:
           if prev[1] == 0:
@@ -252,8 +258,11 @@ iterator decodeGif*(data: openArray[char], loop: bool = false): tuple[image: Ima
           for i in 0 ..< prev[1]:
             colorIndexes.add(colorIndexes[prev[0] + i])
           colorIndexes.add(colorIndexes[prev[0]])
-          table.add((start, prev.len + 1))
+          if table.len < 4096:
+            table.add((start, prev.len + 1))
           prev = (start, prev.len + 1)
+        if colorIndexes.len > imageWidth * imageHeight:
+          failInvalid()
 
       if colorIndexes.len != imageWidth * imageHeight:
         failInvalid()
@@ -266,90 +275,47 @@ iterator decodeGif*(data: openArray[char], loop: bool = false): tuple[image: Ima
 
       let timestamp = controlExtension.delayTime.float32 / 100
       let disposalMethod = (controlExtension.fields and 0b00011100) shr 2
-      if disposalMethod == 2:
-        let frame = newImage(screenWidth, screenHeight)
-        frame.fill(bgColor)
-        yield (frame, timestamp)
+      let previous = if disposalMethod == 3: finalImage.copy() else: nil
+      if hasLocalColorTable:
+        for i, colorIndex in colorIndexes:
+          if colorIndex >= localColorTable.len:
+            failInvalid()
+          if colorIndex != transparentColorIndex:
+            image.data[i] = localColorTable[colorIndex]
       else:
-        if hasLocalColorTable:
-          for i, colorIndex in colorIndexes:
-            if colorIndex >= localColorTable.len:
-              # failInvalid()
-              continue
-            if colorIndex != transparentColorIndex:
-              image.data[i] = localColorTable[colorIndex]
-        else:
-          for i, colorIndex in colorIndexes:
-            if colorIndex >= globalColorTable.len:
-              # failInvalid()
-              continue
-            if colorIndex != transparentColorIndex:
-              image.data[i] = globalColorTable[colorIndex]
+        for i, colorIndex in colorIndexes:
+          if colorIndex >= globalColorTable.len:
+            failInvalid()
+          if colorIndex != transparentColorIndex:
+            image.data[i] = globalColorTable[colorIndex]
 
-        if interlaced:
-          # Just copyMem the rows into the right place. I've only ever seen
-          # interlaced for the first frame so this is unlikely to be a hot path.
-          let deinterlaced = newImage(image.width, image.height)
-          var
-            y: int
-            i: int
-          while i < image.height:
+      if interlaced:
+        let deinterlaced = newImage(image.width, image.height)
+        var y = 0
+        for (start, step) in [(0, 8), (4, 8), (2, 4), (1, 2)]:
+          var row = start
+          while row < image.height:
             copyMem(
-              deinterlaced.data[deinterlaced.dataIndex(0, i)].addr,
+              deinterlaced.data[deinterlaced.dataIndex(0, row)].addr,
               image.data[image.dataIndex(0, y)].addr,
               image.width * 4
             )
-            i += 8
+            row += step
             inc y
-          i = 4
-          while i < image.height:
-            copyMem(
-              deinterlaced.data[deinterlaced.dataIndex(0, i)].addr,
-              image.data[image.dataIndex(0, y)].addr,
-              image.width * 4
-            )
-            i += 8
-            inc y
-          i = 2
-          while i < image.height:
-            copyMem(
-              deinterlaced.data[deinterlaced.dataIndex(0, i)].addr,
-              image.data[image.dataIndex(0, y)].addr,
-              image.width * 4
-            )
-            i += 4
-            inc y
-          i = 1
-          while i < image.height:
-            copyMem(
-              deinterlaced.data[deinterlaced.dataIndex(0, i)].addr,
-              image.data[image.dataIndex(0, y)].addr,
-              image.width * 4
-            )
-            i += 2
-            inc y
+        image.data = move deinterlaced.data
 
-          image.data = move deinterlaced.data
-
-        if imageWidth != screenWidth or imageHeight != screenHeight or
-          imageTopPos != 0 or imageLeftPos != 0:
-          let frame = newImage(screenWidth, screenHeight)
-          frame.draw(
-            image,
-            translate(vec2(imageLeftPos.float32, imageTopPos.float32))
-          )
-          finalImage.draw(
-            frame,
-            translate(vec2(0, 0))
-          )
-          yield (finalImage, timestamp)
-        else:
-          finalImage.draw(
-            image,
-            translate(vec2(0, 0)),
-            OverwriteBlend,
-          )
-          yield (finalImage, timestamp)
+      finalImage.draw(image, translate(vec2(imageLeftPos.float32, imageTopPos.float32)))
+      yield (finalImage, timestamp)
+      case disposalMethod
+      of 2:
+        let clearColor = if transparentColorIndex == bgColorIndex: rgbx(0, 0, 0, 0) else: bgColor
+        for y in imageTopPos ..< imageTopPos + imageHeight:
+          for x in imageLeftPos ..< imageLeftPos + imageWidth:
+            finalImage.data[finalImage.dataIndex(x, y)] = clearColor
+      of 3:
+        finalImage = previous
+      else:
+        discard
 
       # result.intervals.add(controlExtension.delayTime.float32 / 100)
 
@@ -444,8 +410,8 @@ proc decodeGifDimensions*(
   if not startsWithSignature:
     raise newException(PixieError, "Invalid GIF file signature")
 
-  result.width = data.readInt16(6).int
-  result.height = data.readInt16(8).int
+  result.width = data.readUint16(6).int
+  result.height = data.readUint16(8).int
 
 proc decodeGifDimensions*(
   data: string
