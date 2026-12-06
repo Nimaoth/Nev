@@ -9,6 +9,7 @@ when not defined(useDynlib):
   import "../modules/vfs_config.nim"
   import "../modules/vfs_local.nim"
   import "../modules/command_service.nim"
+  import "../modules/vfs_https.nim"
   import "../modules/vfs_service.nim"
   import "../modules/event_service.nim"
   import "../modules/session.nim"
@@ -59,7 +60,6 @@ when not defined(useDynlib):
   import "../modules/text/text.nim"
   import "../modules/render_view.nim"
   import "../modules/plugin_system_wasm/plugin_system_wasm.nim"
-  import "../modules/unsaved_saver.nim"
   import "../modules/language_server_document_completion.nim"
   import "../modules/undo_tree.nim"
   import "../modules/language_server_paths.nim"
@@ -80,6 +80,7 @@ when not defined(useDynlib):
   import "../modules/log_terminal.nim"
   import "../modules/markdown_component.nim"
   import "../modules/vcs_commands.nim"
+  import "../modules/unsaved_saver.nim"
   import "../modules/toolbar.nim"
   import "../modules/app/app.nim"
   import "../modules/image.nim"
@@ -93,6 +94,7 @@ proc initModules*() =
   when declared(init_module_vfs_config): init_module_vfs_config()
   when declared(init_module_vfs_local): init_module_vfs_local()
   when declared(init_module_command_service): init_module_command_service()
+  when declared(init_module_vfs_https): init_module_vfs_https()
   when declared(init_module_vfs_service): init_module_vfs_service()
   when declared(init_module_event_service): init_module_event_service()
   when declared(init_module_session): init_module_session()
@@ -143,7 +145,6 @@ proc initModules*() =
   when declared(init_module_text): init_module_text()
   when declared(init_module_render_view): init_module_render_view()
   when declared(init_module_plugin_system_wasm): init_module_plugin_system_wasm()
-  when declared(init_module_unsaved_saver): init_module_unsaved_saver()
   when declared(init_module_language_server_document_completion): init_module_language_server_document_completion()
   when declared(init_module_undo_tree): init_module_undo_tree()
   when declared(init_module_language_server_paths): init_module_language_server_paths()
@@ -164,6 +165,7 @@ proc initModules*() =
   when declared(init_module_log_terminal): init_module_log_terminal()
   when declared(init_module_markdown_component): init_module_markdown_component()
   when declared(init_module_vcs_commands): init_module_vcs_commands()
+  when declared(init_module_unsaved_saver): init_module_unsaved_saver()
   when declared(init_module_toolbar): init_module_toolbar()
   when declared(init_module_app): init_module_app()
   when declared(init_module_image): init_module_image()
@@ -176,6 +178,7 @@ proc shutdownModules*() =
   when declared(shutdown_module_image): shutdown_module_image()
   when declared(shutdown_module_app): shutdown_module_app()
   when declared(shutdown_module_toolbar): shutdown_module_toolbar()
+  when declared(shutdown_module_unsaved_saver): shutdown_module_unsaved_saver()
   when declared(shutdown_module_vcs_commands): shutdown_module_vcs_commands()
   when declared(shutdown_module_markdown_component): shutdown_module_markdown_component()
   when declared(shutdown_module_log_terminal): shutdown_module_log_terminal()
@@ -196,7 +199,6 @@ proc shutdownModules*() =
   when declared(shutdown_module_language_server_paths): shutdown_module_language_server_paths()
   when declared(shutdown_module_undo_tree): shutdown_module_undo_tree()
   when declared(shutdown_module_language_server_document_completion): shutdown_module_language_server_document_completion()
-  when declared(shutdown_module_unsaved_saver): shutdown_module_unsaved_saver()
   when declared(shutdown_module_plugin_system_wasm): shutdown_module_plugin_system_wasm()
   when declared(shutdown_module_render_view): shutdown_module_render_view()
   when declared(shutdown_module_text): shutdown_module_text()
@@ -247,6 +249,7 @@ proc shutdownModules*() =
   when declared(shutdown_module_session): shutdown_module_session()
   when declared(shutdown_module_event_service): shutdown_module_event_service()
   when declared(shutdown_module_vfs_service): shutdown_module_vfs_service()
+  when declared(shutdown_module_vfs_https): shutdown_module_vfs_https()
   when declared(shutdown_module_command_service): shutdown_module_command_service()
   when declared(shutdown_module_vfs_local): shutdown_module_vfs_local()
   when declared(shutdown_module_vfs_config): shutdown_module_vfs_config()
@@ -261,6 +264,7 @@ proc loadModulesDynamically*(loadModule: proc(name: string) {.raises: [].}) =
   loadModule("vfs_config")
   loadModule("vfs_local")
   loadModule("command_service")
+  loadModule("vfs_https")
   loadModule("vfs_service")
   loadModule("event_service")
   loadModule("session")
@@ -311,7 +315,6 @@ proc loadModulesDynamically*(loadModule: proc(name: string) {.raises: [].}) =
   loadModule("text")
   loadModule("render_view")
   loadModule("plugin_system_wasm")
-  loadModule("unsaved_saver")
   loadModule("language_server_document_completion")
   loadModule("undo_tree")
   loadModule("language_server_paths")
@@ -332,6 +335,7 @@ proc loadModulesDynamically*(loadModule: proc(name: string) {.raises: [].}) =
   loadModule("log_terminal")
   loadModule("markdown_component")
   loadModule("vcs_commands")
+  loadModule("unsaved_saver")
   loadModule("toolbar")
   loadModule("app")
   loadModule("image")

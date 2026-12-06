@@ -10,7 +10,7 @@ when implModule:
   import vmath as nevMath
   import nimsumtree/[buffer, sumtree, rope]
   import misc/[util, custom_logger, rope_utils, delayed_task, custom_async, arena, array_view, id, jsonex]
-  import misc/[event, timer, image_decoder, rope_regex]
+  import misc/[event, gif_player, rope_regex]
   import text/[syntax_map, snippet]
   import text/overlay_map except OverlayDef, OverlayRenderLocation
   import treesitter/[treesitter, treesitter_types, treesitter_type_conv]
@@ -35,11 +35,10 @@ when implModule:
   type
     MarkdownImage = ref object
       path: string
-      decoder: ImageDecoder
+      player: GifPlayer
       image: UiImageId
       width, height: int
-      active, loaded, visible: bool
-      visibleTimer: Timer
+      active, loaded: bool
 
     MarkdownComponent* = ref object of Component
       updateTask: DelayedTask
@@ -144,12 +143,10 @@ when implModule:
     let platform = getServiceChecked(PlatformService).platform
     for image in self.images.values:
       image.active = false
+      image.player.stop()
       platform.destroyImage(image.image)
       image.image = UiImageId(0)
     self.images.clear()
-
-  proc decodeFrameAsync(image: MarkdownImage): Future[void] {.async.} =
-    await spawnAsync(decodeNextImageFrame, image.decoder.addr)
 
   proc loadMarkdownImage(self: MarkdownComponent, document: Document,
       image: MarkdownImage): Future[void] {.async.} =
@@ -157,17 +154,18 @@ when implModule:
       let data = await document.vfs.read(image.path, {Binary})
       if not image.active:
         return
-      image.decoder.data = data
-      image.decoder.animated = image.path.markdownImageExtension == ".gif"
-      await image.decodeFrameAsync()
+      let animated = image.path.markdownImageExtension == ".gif"
+      let player = newGifPlayer(data, animated)
+      image.player = player
+      await player.decodeFrame()
       if not image.active:
         return
-      if image.decoder.error.len > 0 or image.decoder.frame == nil:
-        log lvlError, &"Failed to decode markdown image '{image.path}': {image.decoder.error}"
+      if player.decoder.error.len > 0 or player.decoder.frame == nil:
+        log lvlError, &"Failed to decode markdown image '{image.path}': {player.decoder.error}"
         image.active = false
         return
       let platform = getServiceChecked(PlatformService).platform
-      let frame = image.decoder.frame
+      let frame = player.decoder.frame
       image.width = frame.width
       image.height = frame.height
       image.image = platform.uploadImagePixels(UiImageId(0), frame.width, frame.height, frame.data)
@@ -176,38 +174,25 @@ when implModule:
         image.active = false
         return
       image.loaded = true
-      if not image.decoder.animated:
-        image.decoder.data = ""
-        image.decoder.frame = nil
+      if not animated:
+        image.player = nil
       self.scheduleImageUpdate()
-      if not image.decoder.animated:
+      if not animated:
         return
 
-      var frameTimer = startTimer()
-      while image.active and not self.closed:
-        let waitMs = if image.visible and image.visibleTimer.elapsed.ms <= 500: 20 else: 250
-        await sleepAsync(waitMs.milliseconds)
-        if not image.active or self.closed:
-          break
-        if not image.visible or image.visibleTimer.elapsed.ms > 500:
-          continue
-        if frameTimer.elapsed.float64 < max(image.decoder.delay, 0.02):
-          if image.visibleTimer.elapsed.ms > 200:
-            self.owner.DocumentEditor.markDirty()
-          continue
-        await image.decodeFrameAsync()
-        if not image.active or self.closed:
-          break
-        if image.decoder.error.len > 0 or image.decoder.frame == nil:
-          log lvlError, &"Failed to decode markdown GIF '{image.path}': {image.decoder.error}"
-          break
-        let frame = image.decoder.frame
-        if frame.width != image.width or frame.height != image.height or
-            platform.uploadImagePixels(image.image, frame.width, frame.height, frame.data).uint64 == 0:
-          log lvlError, &"Failed to update markdown GIF '{image.path}'"
-          break
-        frameTimer = startTimer()
-        self.owner.DocumentEditor.markDirty()
+      await player.play(
+        proc(): bool {.gcsafe, raises: [].} =
+          let frame = player.decoder.frame
+          if frame.width != image.width or frame.height != image.height or
+              platform.uploadImagePixels(image.image, frame.width, frame.height, frame.data).uint64 == 0:
+            log lvlError, &"Failed to update markdown GIF '{image.path}'"
+            return false
+          true,
+        proc() {.gcsafe, raises: [].} =
+          self.owner.DocumentEditor.markDirty(),
+        proc(message: string) {.gcsafe, raises: [].} =
+          log lvlError, &"Failed to decode markdown GIF '{image.path}': {message}"
+      )
     except CatchableError as e:
       if image.active:
         log lvlError, &"Failed to load markdown image '{image.path}': {e.msg}"
@@ -232,8 +217,7 @@ when implModule:
     return proc(id: int64, size: nevMath.Vec2, localOffset: int, builder: var UiBuilder): nevMath.Vec2 =
       if localOffset != 0 or not image.active or image.image.uint64 == 0:
         return nevMath.vec2(0, size.y)
-      image.visible = true
-      image.visibleTimer = startTimer()
+      image.player.markVisible()
       let width = max(size.x.float * imageScale, 1.0) * linkLength.float
       let height = width * image.height.float / image.width.float
       builder.node:
@@ -299,6 +283,7 @@ when implModule:
     for path in unusedPaths:
       let image = self.images[path]
       image.active = false
+      image.player.stop()
       platform.destroyImage(image.image)
       self.images.del(path)
 
@@ -972,6 +957,8 @@ when implModule:
       editor.onDocumentChanged.unsubscribe(self.documentChangedHandle)
       if editor.currentDocument != nil:
         self.handleDocumentChanged(editor.currentDocument, nil)
+      elif self.images.len > 0:
+        self.discardImages()
       if self.imageUpdateTask != nil:
         self.imageUpdateTask.deinit()
       if editor.getDecorationComponent().getSome(decorations):

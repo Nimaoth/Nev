@@ -10,7 +10,7 @@ include module_base
 # Implementation
 when implModule:
   import std/[options, strutils, os, json, strformat, math]
-  import misc/[util, id, jsonex, myjsonutils, custom_async, event]
+  import misc/[util, id, jsonex, myjsonutils, custom_async, event, gif_player]
   import document, document_editor, service, config_provider, vfs_service, event_service, log, command_service
   import platform, view_panel, layout/layout
   import nuigi/core/vecmath as nuiMath
@@ -41,10 +41,14 @@ when implModule:
       editors: DocumentEditorService
       platform: Platform
       image*: UiImageId
+      imagePremultiplied: bool
       imageWidth*: int
       imageHeight*: int
       loadError*: string
       loadTask: Future[void]
+      loadGeneration: int
+      player: GifPlayer
+      onImageChanged: Event[void]
       fileWatchHandle: VFSWatchHandle
 
     ImageDocumentEditor* = ref object of DocumentEditor
@@ -55,6 +59,7 @@ when implModule:
       eventBus: EventService
       layout: LayoutService
       loadedHandle: Id
+      imageChangedHandle: Id
       lastBodySize: nuiMath.Vec2
       lastFitScale*: float32
       zoom*: float32 = 1.0
@@ -83,35 +88,67 @@ when implModule:
     )
     self.fileWatchHandle.path = self.filename
 
-  proc loadAsync(self: ImageDocument): Future[void] {.async: (raises: []).} =
+  proc loadAsync(self: ImageDocument, filename: string, generation: int): Future[void] {.async: (raises: []).} =
     self.isLoadingAsync = true
     try:
-      let data = await self.vfs.read(self.filename, {Binary})
-      if not self.isInitialized:
+      let data = await self.vfs.read(filename, {Binary})
+      if not self.isInitialized or generation != self.loadGeneration:
         return
-      # Decoding and texture upload happen here on the main thread, after the
-      # asynchronous file read completed.
-      let loaded = if self.platform != nil: self.platform.loadImage(data) else: LoadedImage()
-      if not self.isInitialized:
-        if self.platform != nil:
-          self.platform.destroyImage(loaded.image)
-        return
-      if self.platform != nil:
+      if filename.splitFile.ext.toLowerAscii == ".gif" and self.platform != nil and
+          self.platform.uploadImagePixelsImpl != nil:
+        let player = newGifPlayer(data)
+        self.player = player
+        await player.decodeFrame()
+        if not self.isInitialized or generation != self.loadGeneration or not player.active:
+          return
+        if player.decoder.error.len > 0 or player.decoder.frame == nil:
+          self.loadError = "Failed to decode GIF: " & player.decoder.error
+          player.stop()
+          return
+        let frame = player.decoder.frame
+        let image = self.platform.uploadImagePixels(UiImageId(0), frame.width, frame.height, frame.data)
+        if image.uint64 == 0:
+          self.loadError = "Failed to upload GIF image"
+          player.stop()
+          return
         self.platform.destroyImage(self.image)
-      self.image = loaded.image
-      self.imageWidth = loaded.width
-      self.imageHeight = loaded.height
-      self.loadError = if loaded.image.uint64 == 0:
-          "Failed to decode image (unsupported format or corrupted file)"
-        else:
-          ""
+        self.image = image
+        self.imagePremultiplied = true
+        self.imageWidth = frame.width
+        self.imageHeight = frame.height
+        asyncSpawn player.play(
+          proc(): bool {.gcsafe, raises: [].} =
+            let frame = player.decoder.frame
+            if frame.width != self.imageWidth or frame.height != self.imageHeight or
+                self.platform.uploadImagePixels(self.image, frame.width, frame.height, frame.data).uint64 == 0:
+              log lvlError, &"Failed to update GIF '{filename}'"
+              return false
+            true,
+          proc() {.gcsafe, raises: [].} = self.onImageChanged.invoke(),
+          proc(message: string) {.gcsafe, raises: [].} =
+            log lvlError, &"Failed to decode GIF '{filename}': {message}"
+        )
+      else:
+        let loaded = if self.platform != nil: self.platform.loadImage(data) else: LoadedImage()
+        if self.platform != nil:
+          self.platform.destroyImage(self.image)
+        self.image = loaded.image
+        self.imagePremultiplied = false
+        self.imageWidth = loaded.width
+        self.imageHeight = loaded.height
+        self.loadError = if loaded.image.uint64 == 0:
+            "Failed to decode image (unsupported format or corrupted file)"
+          else:
+            ""
     except IOError as e:
-      self.loadError = e.msg
+      if self.isInitialized and generation == self.loadGeneration:
+        self.loadError = e.msg
     except CatchableError as e:
-      self.loadError = e.msg
+      if self.isInitialized and generation == self.loadGeneration:
+        self.loadError = e.msg
     finally:
-      self.isLoadingAsync = false
-      if self.isInitialized:
+      if self.isInitialized and generation == self.loadGeneration:
+        self.isLoadingAsync = false
         if self.isBackedByFile:
           self.enableAutoReload()
         self.onDocumentLoaded.invoke(self)
@@ -129,17 +166,19 @@ when implModule:
     self.requiresLoad = false
     self.loadError = ""
 
-    if self.loadTask != nil and not self.loadTask.finished:
-      self.loadTask.cancelSoon()
-    self.loadTask = self.loadAsync()
+    inc self.loadGeneration
+    self.player.stop()
+    self.player = nil
+    self.loadTask = self.loadAsync(filename, self.loadGeneration)
 
   proc imageDocumentDeinit(self: Document) =
     let self = self.ImageDocument
     if not self.isInitialized:
       return
     self.isInitialized = false
-    if self.loadTask != nil and not self.loadTask.finished:
-      self.loadTask.cancelSoon()
+    inc self.loadGeneration
+    self.player.stop()
+    self.player = nil
     self.fileWatchHandle.unwatch()
     if self.platform != nil:
       self.platform.destroyImage(self.image)
@@ -173,6 +212,7 @@ when implModule:
     let self = self.ImageDocumentEditor
     if self.document != nil:
       self.document.onDocumentLoaded.unsubscribe(self.loadedHandle)
+      self.document.onImageChanged.unsubscribe(self.imageChangedHandle)
     self.editors.unregisterEditor(self)
     self.eventBus.emit(&"editor/{self.id}/destroy", $self.id)
     if self.config.isNotNil:
@@ -295,6 +335,7 @@ when implModule:
           nui.node:
             discard nui.fit().textStyleIndex(int(UiStyleIndexDefaultText)).text("[Image rendering not supported on this platform]")
         else:
+          doc.player.markVisible()
           # Fit the image into the body, preserving its aspect ratio. The body
           # size is only known after layout, so on the first frame (or after a
           # resize) request one more frame with the updated size.
@@ -351,6 +392,7 @@ when implModule:
                 uv1: nuiMath.vec2(1, 1),
                 color: rgba(1, 1, 1, 1),
                 samplerMode: TextureSamplerMode.Nearest,
+                premultipliedAlpha: doc.imagePremultiplied,
               )
               discard nui.customRenderCommands(commands)
 
@@ -369,6 +411,8 @@ when implModule:
     self.lastBodySize = nuiMath.vec2(-1, -1)
 
     self.loadedHandle = document.onDocumentLoaded.subscribe proc(doc: Document) {.gcsafe, raises: [].} =
+      self.markDirty()
+    self.imageChangedHandle = document.onImageChanged.subscribe proc() {.gcsafe, raises: [].} =
       self.markDirty()
 
     self.getStateImpl = proc(self: DocumentEditor): JsonNode {.gcsafe, raises: [].} =

@@ -6,6 +6,8 @@ discard """
 import std/[base64, unittest, threadpool, options]
 import nimsumtree/rope
 import misc/[gif, image_decoder, rope_regex, custom_async]
+import image, vfs_service
+import nuigi
 include ../../modules/markdown_component
 import text/display_map
 import misc/generational_seq
@@ -145,6 +147,20 @@ suite "Markdown image links":
     check markdownImagePath("[x](c.bmp)") == some("c.bmp")
     check markdownImagePath("[x](a.txt)").isNone
 
+  test "accepts HTTPS queries and fragments without changing the URL":
+    check markdownImagePath("![x](https://example.com/a.PNG?v=2#preview)") ==
+      some("https://example.com/a.PNG?v=2#preview")
+    check markdownImagePath("![x](https://example.com/a.gif?token=x/)") ==
+      some("https://example.com/a.gif?token=x/")
+    check markdownImagePath("[x](https://example.com/a.txt?file=.png)").isNone
+    let document = newDocument()
+    document.filename = "local://docs/test.md"
+    document.vfs = newVFSInMemory()
+    check document.resolveImagePath("https://example.com/a.png?token=x/", @[]) ==
+      "https://example.com/a.png?token=x/"
+    check document.resolveImagePath("images/a.png", @[@["images/", "https://example.com/"]]) ==
+      "https://example.com/a.png"
+
   test "searches rope snapshots with byte-accurate ranges":
     let content = Rope.new("é ![one](a.PNG)\n![two](dir/b.gif) [x](a.txt)")
     let ranges = waitFor findAllAsync(content.slice(int), "\\[.*?\\]\\(.*?\\)")
@@ -239,3 +255,153 @@ suite "Markdown image refresh":
 
   test "superseded replacements retain in-flight renderers and retire them after installation":
     checkSupersededImageRefresh()
+
+  test "Markdown GIF playback updates the existing texture and stops when discarded":
+    let fixture = newMarkdownImageFixture()
+    defer: componentDeinitialize(fixture.markdown)
+    fixture.markdown.imageUpdateTask.deinit()
+    fixture.markdown.imageUpdateTask = nil
+    let path = "animated.gif"
+    waitFor fixture.document.vfs.write(path, decode(
+      "R0lGODlhAQABAIAAAP8AAAAA/yH5BAAFAAAALAAAAAABAAEAAAICRAEAIfkEAAoAAAAsAAAAAAEAAQAAAgJMAQA7"))
+    let uploads = new(seq[ColorRGBX])
+    let platform = gServices.getServiceChecked(PlatformService).platform
+    platform.uploadImagePixelsImpl = proc(self: Platform, image: UiImageId, width, height: int,
+        pixels: openArray[ColorRGBX]): UiImageId {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        uploads[].add(pixels[0])
+        return if image.uint64 == 0: UiImageId(99) else: image
+    let image = MarkdownImage(path: path, active: true)
+    fixture.markdown.images[path] = image
+    let task = fixture.markdown.loadMarkdownImage(fixture.document, image)
+    for i in 0 ..< 100:
+      if image.loaded:
+        break
+      waitFor sleepAsync(10.milliseconds)
+    require image.loaded
+    check image.image.uint64 == 99
+    check uploads[][0].r == 255
+    image.player.markVisible()
+    for i in 0 ..< 100:
+      if uploads[].len >= 2:
+        break
+      waitFor sleepAsync(10.milliseconds)
+    require uploads[].len >= 2
+    check uploads[][1].b == 255
+    fixture.markdown.discardImages()
+    waitFor task
+    let count = uploads[].len
+    waitFor sleepAsync(100.milliseconds)
+    check uploads[].len == count
+
+proc checkImageEditorGifPlayback() =
+  let previousServices = gServices
+  gServices = Services()
+  defer: gServices = previousServices
+  gServices.addBuiltinServices()
+  let platform = Platform()
+  gServices.getServiceChecked(PlatformService).setPlatform(platform)
+  init_module_command_service()
+  init_module_vfs_service()
+  init_module_event_service()
+  gServices.waitForServices()
+  init_module_image()
+  let editors = gServices.getServiceChecked(DocumentEditorService)
+  let vfs = gServices.getServiceChecked(VFSService).vfs
+  vfs.mount("gif-test://", newVFSInMemory())
+  let gif = decode("R0lGODlhAQABAIAAAP8AAAAA/yH5BAAFAAAALAAAAAABAAEAAAICRAEAIfkEAAoAAAAsAAAAAAEAAQAAAgJMAQA7")
+  waitFor vfs.write("gif-test://animation.gif", gif)
+  waitFor vfs.write("gif-test://invalid.gif", "invalid GIF")
+  waitFor vfs.write("gif-test://static.png", "static")
+  type Uploads = ref object
+    colors: seq[ColorRGBX]
+    destroyed: seq[uint64]
+    nextId: uint64
+  let uploads = Uploads(nextId: 40)
+  platform.uploadImagePixelsImpl = proc(self: Platform, image: UiImageId, width, height: int,
+      pixels: openArray[ColorRGBX]): UiImageId {.gcsafe, raises: [].} =
+    uploads.colors.add(pixels[0])
+    if image.uint64 != 0:
+      return image
+    inc uploads.nextId
+    UiImageId(uploads.nextId)
+  platform.destroyImageImpl = proc(self: Platform, image: UiImageId) {.gcsafe, raises: [].} =
+    uploads.destroyed.add(image.uint64)
+  platform.loadImageImpl = proc(self: Platform, data: string): LoadedImage {.gcsafe, raises: [].} =
+    LoadedImage(image: UiImageId(80), width: 10, height: 20)
+  proc waitForLoad(doc: ImageDocument) =
+    for i in 0 ..< 1000:
+      if not doc.requiresLoad and not doc.isLoadingAsync:
+        return
+      waitFor sleepAsync(1.milliseconds)
+    raise newException(AssertionDefect, "Image load did not finish")
+  proc measure(text: openArray[char], fontId: UiFontId, fontSize, maxWidth: float32,
+      flags: UiTextFlags): UiTextArrangement {.raises: [].} =
+    result.size = nuiMath.vec2(text.len.float32 * 8, 20)
+  proc render(editor: DocumentEditor, builder: var UiBuilder) =
+    discard builder.beginUiFrame(800, 600, UiInputSnapshot())
+    editor.renderNui(builder)
+    builder.endUiFrame(buildMeshRenderCommands = true)
+
+  let doc = editors.openDocument("gif-test://animation.gif").get().ImageDocument
+  let editor = editors.createEditorForDocument(doc).get()
+  doc.waitForLoad()
+  require doc.loadError == ""
+  require uploads.colors.len == 1
+  check uploads.colors[0].r == 255
+  check doc.image.uint64 == 41
+  waitFor sleepAsync(150.milliseconds)
+  check uploads.colors.len == 1
+  var builder = newBuilder(measure)
+  editor.render(builder)
+  editor.render(builder)
+  var rendered = false
+  for cmd in builder.frameOutput.commands:
+    if cmd.kind == CmdImage and cmd.imageId.uint64 == 41:
+      rendered = true
+      check cmd.premultipliedAlpha
+  check rendered
+  for i in 0 ..< 100:
+    if uploads.colors.len >= 3:
+      break
+    waitFor sleepAsync(10.milliseconds)
+  require uploads.colors.len >= 3
+  check uploads.colors[1].b == 255
+  check uploads.colors[2].r == 255
+  check doc.image.uint64 == 41
+  waitFor sleepAsync(800.milliseconds)
+  let pausedCount = uploads.colors.len
+  waitFor sleepAsync(300.milliseconds)
+  check uploads.colors.len == pausedCount
+  doc.load()
+  doc.waitForLoad()
+  check doc.image.uint64 == 42
+  check 41'u64 in uploads.destroyed
+  editor.render(builder)
+  editors.closeEditor(editor)
+  check 42'u64 in uploads.destroyed
+  let closeCount = uploads.colors.len
+  waitFor sleepAsync(300.milliseconds)
+  check uploads.colors.len == closeCount
+
+  let invalid = editors.openDocument("gif-test://invalid.gif").get().ImageDocument
+  let invalidEditor = editors.createEditorForDocument(invalid).get()
+  invalid.waitForLoad()
+  check invalid.loadError.contains("Failed to decode GIF")
+  editors.closeEditor(invalidEditor)
+
+  let superseded = editors.createDocument("image", "gif-test://animation.gif", load = false).ImageDocument
+  let supersededEditor = editors.createEditorForDocument(superseded).get()
+  let before = uploads.colors.len
+  superseded.load()
+  superseded.load("gif-test://static.png")
+  superseded.waitForLoad()
+  waitFor sleepAsync(150.milliseconds)
+  check superseded.image.uint64 == 80
+  check superseded.imageWidth == 10 and superseded.imageHeight == 20
+  check uploads.colors.len == before
+  editors.closeEditor(supersededEditor)
+
+suite "Image editor GIF playback":
+  test "plays visible frames and handles reload, close, errors, and superseded loads":
+    checkImageEditorGifPlayback()
