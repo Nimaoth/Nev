@@ -1,5 +1,5 @@
-#use toolbar
-import misc/[timer]
+#use toolbar unsaved_saver
+import misc/[timer, custom_async]
 import app_options, service, platform
 from scripting_api import Backend
 
@@ -14,14 +14,15 @@ type AppBase* = ref object of RootObj
   disableLogFrameTime*: bool = true
 
 {.push modrtl, gcsafe, raises: [].}
-proc newApp*(backend: Backend, platform: Platform, services: Services, options = AppOptions()): AppBase
+proc newApp*(backend: Backend, platform: Platform, services: Services, options = AppOptions()): Future[AppBase] {.async: (raises: []).}
 proc appLoadPlugins(self: AppBase)
-proc appShutdown(self: AppBase)
+proc appShutdown(self: AppBase): Future[void] {.async: (raises: []).}
 proc appRenderImpl(self: AppBase, frameIndex: int)
 {.pop.}
 
 proc loadPlugins*(self: AppBase) = appLoadPlugins(self)
-proc shutdown*(self: AppBase) = appShutdown(self)
+proc shutdown*(self: AppBase): Future[void] {.async: (raises: []).} =
+  await appShutdown(self)
 proc render*(self: AppBase, frameIndex: int) = appRenderImpl(self, frameIndex)
 
 when implModule:
@@ -38,6 +39,7 @@ when implModule:
   import compilation_config, vfs, vfs_service
   import layout/[layout], session, command_service, command_line, toast, plugin_service
   import event_service, vcs
+  import unsaved_saver
   import decoration_component, move_component, command_component
   import selector_popup/[selector_popup]
   import file_previewer
@@ -143,6 +145,7 @@ when implModule:
       currentMode*: string
 
       sessionFile*: string
+      pendingStateSave: Future[void].Raising([])
 
       currentLocationListIndex: int
       finderItems: seq[FinderItem]
@@ -286,7 +289,7 @@ when implModule:
     selectorPopupConfig.addCommand("", "<C-u>", "prev-x")
     selectorPopupConfig.addCommand("", "<C-d>", "next-x")
 
-  proc addSessionToRecentSessions(self: App, session: string) {.async.} =
+  proc addSessionToRecentSessions(self: App, session: string) {.async: (raises: []).} =
     try:
       var recentSessions = await self.session.getRecentSessions()
       let i = recentSessions.find(session)
@@ -302,7 +305,7 @@ when implModule:
     try:
       let stateJson = self.vfs.read(self.sessionFile).await.parseJson
       if self.config.runtime.getEditorKeepSessionHistory():
-        asyncSpawn self.addSessionToRecentSessions(self.sessionFile)
+        await self.addSessionToRecentSessions(self.sessionFile)
 
       var state = stateJson.jsonTo(EditorState, JOptions(allowMissingKeys: true, allowExtraKeys: true))
 
@@ -730,9 +733,8 @@ when implModule:
         finderFuzzyMatchConfig.useDiff =
            self.config.runtime.get("finder.scoring.use-diff", finderFuzzyMatchConfig.useDiff)
 
-  proc newApp*(backend: Backend, platform: Platform, services: Services, options = AppOptions()): AppBase =
-    var self = App()
-
+  proc newApp*(backend: Backend, platform: Platform, services: Services, options = AppOptions()): Future[AppBase] {.async: (raises: []).} =
+    let self = App()
     {.gcsafe.}:
       gApp = self
       self.platform = platform
@@ -783,7 +785,7 @@ when implModule:
     self.runEarlyCommandsFromAppOptions()
 
     # Load settings files
-    waitFor self.loadAppAndUserSettings()
+    await self.loadAppAndUserSettings()
 
     self.applySettingsFromAppOptions()
     self.runConfigCommands("startup-commands")
@@ -839,9 +841,9 @@ when implModule:
     self.runLateCommandsFromAppOptions()
 
     try:
-      waitFor self.setupSessionAndWorkspace()
-    except CatchableError:
-      discard
+      await self.setupSessionAndWorkspace()
+    except CatchableError as e:
+      log lvlError, "Failed to set up session and workspace: ", e.msg
 
     let eventBus = getServices().getServiceChecked(EventService)
     eventBus.emit(&"app/initialized", "")
@@ -948,13 +950,8 @@ when implModule:
   proc saveAppState*(self: App)
   proc printStatistics*(self: App)
 
-  proc appShutdown(self: AppBase) =
+  proc finishAppShutdown(self: AppBase) =
     let self = self.App
-    if self.config.runtime.getEditorPrintStatisticsOnShutdown():
-      self.printStatistics()
-
-    self.saveAppState()
-
     for popup in self.layout.popups:
       popup.close()
 
@@ -966,6 +963,15 @@ when implModule:
       document.deinit()
 
     self[] = default(typeof(self[]))
+
+  proc appShutdown(self: AppBase): Future[void] {.async: (raises: []).} =
+    let app = self.App
+    if app.config.runtime.getEditorPrintStatisticsOnShutdown():
+      app.printStatistics()
+    app.saveAppState()
+    if app.pendingStateSave != nil:
+      await app.pendingStateSave
+    self.finishAppShutdown()
 
   proc handleLog(self: App, level: Level, args: openArray[string]) =
     if level == lvlError:
@@ -1034,11 +1040,8 @@ when implModule:
   proc toggleShowDrawnNodes*(self: App) =
     self.platform.showDrawnNodes = not self.platform.showDrawnNodes
 
-  proc saveAppState*(self: App) =
+  proc captureAppState(self: App): EditorState =
     var state = EditorState()
-
-    let eventBus = getServices().getServiceChecked(EventService)
-    eventBus.emit(&"app/shutdown", "")
 
     if self.backend == Backend.Terminal:
       state.fontSize = self.loadedFontSize
@@ -1061,12 +1064,28 @@ when implModule:
       settings: self.workspace.settings
     )
 
-    if self.sessionFile != "":
+    return state
+
+  proc saveAppStateAsync(self: App, previous: Future[void].Raising([]), path: string, addRecent: bool): Future[void] {.async: (raises: []).} =
+    if previous != nil:
+      await previous
+    let eventBus = getServices().getServiceChecked(EventService)
+    eventBus.emit("app/shutdown", "")
+    await saveUnsavedForShutdown()
+    let state = self.captureAppState()
+    if path != "":
       try:
-        let serialized = state.toJson
-        waitFor self.vfs.write(self.sessionFile, serialized.pretty)
+        await self.vfs.write(path, state.toJson.pretty)
       except IOError as e:
         log lvlError, &"Failed to save app state: {e.msg}\n{e.getStackTrace()}"
+    if addRecent:
+      await self.addSessionToRecentSessions(path)
+
+  proc queueAppStateSave(self: App, addRecent = false) =
+    self.pendingStateSave = self.saveAppStateAsync(self.pendingStateSave, self.sessionFile, addRecent)
+
+  proc saveAppState*(self: App) =
+    self.queueAppStateSave()
 
   proc requestRender*(self: App, redrawEverything: bool = false) =
     self.platform.requestRender(redrawEverything)
@@ -2599,10 +2618,8 @@ when implModule:
     let sessionFile = if sessionFile == "": defaultSessionName else: sessionFile
     try:
       self.sessionFile = os.absolutePath(sessionFile).normalizePathUnix
-      self.saveAppState()
+      self.queueAppStateSave(self.config.runtime.getEditorKeepSessionHistory())
       self.requestRender()
-      if self.config.runtime.getEditorKeepSessionHistory():
-        asyncSpawn self.addSessionToRecentSessions(self.sessionFile)
     except Exception as e:
       log lvlError, &"Failed to save session: {e.msg}\n{e.getStackTrace()}"
 

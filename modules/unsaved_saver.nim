@@ -17,6 +17,9 @@ type
 const currentSourcePath2 = currentSourcePath()
 include module_base
 
+import misc/custom_async
+proc saveUnsavedForShutdown*(): Future[void] {.modrtl, gcsafe, async: (raises: []).}
+
 # Implementation
 when implModule:
   import std/[options, json, strformat, uri, times]
@@ -130,6 +133,10 @@ when implModule:
 
     await deleteOldUnsavedFiles()
 
+  proc saveUnsavedForShutdown*(): Future[void] {.async: (raises: []).} =
+    let config = getServices().getServiceChecked(ConfigService)
+    await saveUnsavedFiles(config.runtime.getUnsavedBehaviour())
+
   proc init_module_unsaved_saver*() {.cdecl, exportc, dynlib.} =
     let services = getServices()
     if services == nil:
@@ -151,12 +158,6 @@ when implModule:
       task.interval = max(runtimeConfig.getUnsavedInterval() * 1000, 1000)
       await saveUnsavedFiles(runtimeConfig.getUnsavedBehaviour())
     task.schedule()
-
-    proc handleShutdown(event, payload: string) {.gcsafe, raises: [].} =
-      log lvlWarn, &"handleShutdown {event}"
-      waitFor saveUnsavedFiles(runtimeConfig.getUnsavedBehaviour())
-
-    events.listen(newId(), "app/shutdown", handleShutdown)
 
     proc handleEditorRegistered(event, payload: string) {.gcsafe, raises: [].} =
       try:

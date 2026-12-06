@@ -539,7 +539,7 @@ proc main() =
     stopProfiling()
 
   profProcessAllocatorEvents()
-  let app = newApp(backend.get, plat, gServices, gAppOptions)
+  let app = waitFor newApp(backend.get, plat, gServices, gAppOptions)
   log lvlInfo, &"Finished creating app"
 
   var eventBus: EventService = getServiceChecked(EventService)
@@ -571,7 +571,7 @@ proc main() =
 
   try:
     log lvlInfo, "Shutting down editor"
-    app.shutdown()
+    waitFor app.shutdown()
     log lvlInfo, "Shutting down platform"
     plat.deinit()
 

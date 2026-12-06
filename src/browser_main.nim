@@ -56,13 +56,13 @@ initModules()
 plat.init(gAppOptions)
 
 var browserApp: AppBase
+var browserAppFuture: Future[AppBase].Raising([])
+var shutdownFuture: Future[void].Raising([])
 var frameIndex = 0
 var lastFrameTime = startTimer()
 
 proc stopBrowser() =
   emscripten_cancel_main_loop()
-  if browserApp != nil:
-    browserApp.shutdown()
   plat.deinit()
   shutdownModules()
   logger().flush()
@@ -72,21 +72,30 @@ proc browserTick() {.cdecl.} =
     gAsyncFrameTimer = startTimer()
     poll(maxPollTimeMs = 8)
 
-    if browserApp == nil:
-      case gServices.initializationState()
-      of Failed:
-        log lvlError, "Browser startup failed: a service could not be initialized"
+    if shutdownFuture != nil:
+      if shutdownFuture.finished:
         stopBrowser()
+      return
+
+    if browserApp == nil:
+      if browserAppFuture == nil:
+        case gServices.initializationState()
+        of Failed:
+          log lvlError, "Browser startup failed: a service could not be initialized"
+          stopBrowser()
+          return
+        of Running:
+          browserAppFuture = newApp(Backend.Gui, plat, gServices, gAppOptions)
+        else:
+          return
+      if not browserAppFuture.finished:
         return
-      of Running:
-        browserApp = newApp(Backend.Gui, plat, gServices, gAppOptions)
-        lastFrameTime = startTimer()
-        plat.requestedRender = true
-      else:
-        return
+      browserApp = browserAppFuture.read()
+      lastFrameTime = startTimer()
+      plat.requestedRender = true
 
     if browserApp.closeRequested:
-      stopBrowser()
+      shutdownFuture = browserApp.shutdown()
       return
 
     plat.deltaTime = lastFrameTime.elapsed.float
