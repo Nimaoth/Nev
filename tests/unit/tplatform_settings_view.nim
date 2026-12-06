@@ -85,6 +85,41 @@ proc pickerItems(builder: SelectorPopupBuilder): seq[FinderItem] =
 proc selectedItem(item: FinderItem): ISelectorPopup =
   ISelectorPopup(getSelectedItem: proc(): Option[FinderItem] = item.some)
 
+suite "Layout adjacent views":
+  test "adjacent views are found on either side of horizontal and vertical splits":
+    for vertical in [false, true]:
+      for terminalFirst in [false, true]:
+        var f = newSettingsFixture(UiBackendType.Graphical)
+        if vertical:
+          f.layout.layout = VerticalLayout(activeLeafViewImpl: layoutActiveLeafView)
+        let terminal = View()
+        let other = View()
+        if terminalFirst:
+          f.layout.addView(terminal)
+          f.layout.addView(other, slot = "+")
+        else:
+          f.layout.addView(other)
+          f.layout.addView(terminal, slot = "+")
+        check f.layout.adjacentView(terminal) == other
+        check f.layout.layout.children.len == 2
+        check f.layout.tryGetCurrentView().get(nil) == terminal
+
+  test "adjacent view lookup crosses nested tabs but ignores hidden tabs":
+    var f = newSettingsFixture(UiBackendType.Graphical)
+    let terminal = View()
+    let hidden = View()
+    let other = View()
+    let tabs = TabLayout(children: @[terminal, hidden], activeIndex: 0,
+      activeLeafViewImpl: layoutActiveLeafView)
+    f.layout.layout.children = @[View(tabs), other]
+    f.layout.registerView(terminal)
+    f.layout.registerView(hidden)
+    f.layout.registerView(other)
+    check f.layout.adjacentView(terminal) == other
+    check f.layout.adjacentView(hidden) == nil
+    f.layout.layout.children.setLen(1)
+    check f.layout.adjacentView(terminal) == nil
+
 suite "Platform settings view":
   test "split actions wrap the selected visible view in the requested direction":
     for vertical in [true, false]:
