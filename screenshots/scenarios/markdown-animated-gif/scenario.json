@@ -1,0 +1,19 @@
+{
+  "description": "Show an animated GIF playing inline in Markdown",
+  "source-media": ["markdown-animated-gif.gif", "markdown-animated-gif2.gif"],
+  "size": "1100x650",
+  "file": "beacon.md",
+  "settings": {"markdown.enabled": true, "markdown.languages": ["markdown"]},
+  "startup-idle": 0,
+  "steps": [
+    {"keys": "gg"},
+    [".markdown.set-image-scale", 1.4],
+    {"wait": 2500},
+    {"start-recording": "markdown-animated-gif"},
+    {"wait": 4000},
+    {"stop-recording": true},
+    {"start-recording": "markdown-animated-gif2"},
+    {"wait": 4000},
+    {"stop-recording": true}
+  ]
+}

@@ -34,7 +34,8 @@ Without `--gif`, frames are published directly into the output folder as
 
 Each folder in [scenarios](scenarios) contains `scenario.json` and new example
 files created specifically for documentation, not files from the original
-screenshots. The `source-media` property identifies the original image or GIF.
+screenshots. The `source-media` property identifies the original image or GIF,
+or lists them when a scenario replaces more than one.
 Every run copies the fixture folder into a fresh temporary workspace and starts
 a new SDL editor instance with user configuration and mouse input disabled.
 
@@ -58,7 +59,8 @@ The complete format is documented in
 Editor actions need a leading dot, e.g. `.get-completions`, `.set-config`,
 `.markdown.toggle-bold`. Key names are uppercase, e.g. `<ESCAPE>` and `<DOWN>`.
 
-No scenarios are currently created for `markdown-inline-images.png`,
-`markdown-animated-gif.gif`, or `markdown-animated-gif2.gif`.
+The Markdown image scenarios use local, original fixtures: two static images
+and a looping animated beacon. They produce `markdown-inline-images.png`,
+`markdown-animated-gif.gif`, and `markdown-animated-gif2.gif`.
 `graph.png` is a static VFS architecture diagram, not an editor capture,
 and is intentionally left unchanged.

@@ -1,0 +1,13 @@
+{
+  "description": "Render two local images inline in a Markdown document",
+  "source-media": "markdown-inline-images.png",
+  "size": "1100x720",
+  "file": "field-notes.md",
+  "settings": {"markdown.enabled": true, "markdown.languages": ["markdown"]},
+  "steps": [
+    {"keys": "gg"},
+    [".markdown.set-image-scale", 1.4],
+    {"wait-idle": 1000},
+    {"screenshot": "markdown-inline-images"}
+  ]
+}
