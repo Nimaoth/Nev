@@ -61,6 +61,6 @@ Editor actions need a leading dot, e.g. `.get-completions`, `.set-config`,
 
 The Markdown image scenarios use local, original fixtures: two static images
 and a looping animated beacon. They produce `markdown-inline-images.png`,
-`markdown-animated-gif.gif`, and `markdown-animated-gif2.gif`.
+and `markdown-animated-gif.gif`.
 `graph.png` is a static VFS architecture diagram, not an editor capture,
 and is intentionally left unchanged.
