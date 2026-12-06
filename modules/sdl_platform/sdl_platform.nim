@@ -2286,7 +2286,7 @@ when implModule:
       width, height: int, pixels: openArray[ColorRGBX]): UiImageId =
     if width <= 0 or height <= 0 or width > int.high div height or
         width * height != pixels.len or pixels.len > int.high div 4 or
-        pixels.len > uint32.high.int div 4:
+        uint64(pixels.len) > uint64(uint32.high) div 4:
       log lvlError, "Invalid image pixel dimensions"
       return UiImageId(0)
     when defined(emscripten):
@@ -2299,7 +2299,9 @@ when implModule:
         if texture == nil:
           log lvlError, "Failed to create image texture: ", sdl3.getError()
           return UiImageId(0)
-      if not updateTexture(texture, nil, pixels[0].unsafeAddr, (width * 4).cint):
+      if not updateTexture(texture, nil,
+          cast[ptr UncheckedArray[uint8]](pixels[0].unsafeAddr),
+          (width * 4).cint):
         log lvlError, "Failed to update image texture: ", sdl3.getError()
         if image.uint64 == 0:
           destroyTexture(texture)
