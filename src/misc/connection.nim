@@ -18,6 +18,9 @@ method send*(connection: Connection, data: string): Future[void] {.base, gcsafe,
 type ConnectionAsyncProcess = ref object of Connection
   process: AsyncProcess
 
+proc newAsyncProcessConnection*(process: AsyncProcess): Connection =
+  ConnectionAsyncProcess(process: process)
+
 method close*(connection: ConnectionAsyncProcess) =
   try:
     connection.process.destroy()

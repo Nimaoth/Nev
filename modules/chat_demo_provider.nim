@@ -1,0 +1,300 @@
+#use agent_chat chat_history
+import std/[os, tables, times]
+import results
+import agent_chat, chat_history
+import misc/custom_async
+
+const currentSourcePath2 = currentSourcePath()
+include module_base
+
+{.push gcsafe, raises: [].}
+
+type
+  DemoStream = object
+    messageId: string
+    blockId: string
+    text: string
+
+  DemoConversation = ref object
+    sessionId: string
+    location: string
+    messages: seq[ChatMessage]
+    revision: uint64
+    nextId: int
+    attachedViews: int
+    nextAutonomousUpdate: float
+    activeStream: DemoStream
+    streamOffset: int
+    lastChunkAt: float
+    queuedStreams: seq[DemoStream]
+
+  DemoChatProvider = ref object of AgentChatProvider
+    conversation: DemoConversation
+    conversations: Table[string, DemoConversation]
+    nextSessionId: int
+
+{.push modrtl, gcsafe, raises: [].}
+proc init_module_chat_demo_provider*() {.cdecl, exportc, dynlib.}
+proc shutdown_module_chat_demo_provider*() {.cdecl, exportc, dynlib.}
+{.pop.}
+
+proc ready[T](value: T): AgentChatFuture[T] =
+  toFuture(Result[T, AgentChatError].ok(value))
+
+proc readyVoid(): AgentChatFuture[void] =
+  toFuture(Result[void, AgentChatError].ok())
+
+proc cloneMessages(messages: seq[ChatMessage]): seq[ChatMessage] =
+  for message in messages:
+    var copy = message
+    copy.blocks = @[]
+    for content in message.blocks:
+      copy.blocks.add content
+    result.add copy
+
+proc nextIdentity(conversation: DemoConversation, prefix: string): string =
+  inc conversation.nextId
+  prefix & $conversation.nextId
+
+proc conversationId(conversation: DemoConversation): string =
+  if conversation.sessionId.len == 0: "demo-streaming-session" else: conversation.sessionId
+
+proc findConversation(provider: DemoChatProvider, session: AgentChatSessionRef): DemoConversation =
+  if session.sessionId == provider.conversation.conversationId:
+    return provider.conversation
+  provider.conversations.getOrDefault(session.sessionId)
+
+proc publishMessage(provider: DemoChatProvider, conversation: DemoConversation, message: ChatMessage) =
+  conversation.messages.add message
+  inc conversation.revision
+  provider.publishUpdate(AgentChatUpdate(
+    sessionId: conversation.conversationId,
+    revision: conversation.revision,
+    kind: ChatMessageInserted,
+    message: message))
+
+proc activity(conversation: DemoConversation): ChatActivity =
+  if conversation.activeStream.messageId.len > 0 or conversation.queuedStreams.len > 0:
+    ChatActivityActive
+  else:
+    ChatActivityIdle
+
+proc publishActivity(provider: DemoChatProvider, conversation: DemoConversation, activity: ChatActivity) =
+  inc conversation.revision
+  provider.publishUpdate(AgentChatUpdate(
+    sessionId: conversation.conversationId,
+    revision: conversation.revision,
+    kind: ChatActivityUpdated,
+    activity: activity))
+
+proc queueAssistant(provider: DemoChatProvider, text: string,
+    selected: DemoConversation = nil) =
+  let conversation = if selected == nil: provider.conversation else: selected
+  let wasIdle = conversation.activity == ChatActivityIdle
+  let messageId = conversation.nextIdentity("demo-assistant-")
+  let blockId = messageId & "-text"
+  provider.publishMessage(conversation, ChatMessage(id: messageId, role: Assistant,
+    author: "Demo Agent", blocks: @[
+      ChatBlock(id: blockId, kind: Text, text: "")]))
+  conversation.queuedStreams.add DemoStream(
+    messageId: messageId, blockId: blockId, text: text)
+  if wasIdle:
+    provider.publishActivity(conversation, ChatActivityActive)
+
+proc startNextStream(conversation: DemoConversation) =
+  if conversation.activeStream.messageId.len == 0 and
+      conversation.queuedStreams.len > 0:
+    conversation.activeStream = conversation.queuedStreams[0]
+    conversation.queuedStreams.delete(0)
+    conversation.streamOffset = 0
+    conversation.lastChunkAt = epochTime()
+
+proc nextUtf8Offset(text: string, offset, maxBytes: int): int =
+  result = min(text.len, offset + maxBytes)
+  while result < text.len and (ord(text[result]) and 0xC0) == 0x80:
+    inc result
+
+proc publishStatus(provider: DemoChatProvider, conversation: DemoConversation, status: string) =
+  inc conversation.revision
+  provider.publishUpdate(AgentChatUpdate(
+    sessionId: conversation.conversationId,
+    revision: conversation.revision,
+    kind: ChatStatusUpdated,
+    status: status))
+
+proc listSessions(provider: AgentChatProvider, cursor: string,
+    limit: int): AgentChatFuture[AgentChatSessionPage] =
+  let demo = provider.DemoChatProvider
+  var page = AgentChatSessionPage(sessions: @[
+    AgentChatSession(id: "demo-streaming-session", title: "Streaming demo",
+      status: "live", location: "demo://local")])
+  for conversation in demo.conversations.values:
+    page.sessions.add AgentChatSession(id: conversation.sessionId,
+      title: "Demo " & conversation.sessionId, status: "live", location: conversation.location)
+  ready(page)
+
+proc createSession(provider: AgentChatProvider, location: string): AgentChatFuture[AgentChatSession] =
+  if location.len == 0 or not location.isAbsolute:
+    return toFuture(Result[AgentChatSession, AgentChatError].err(
+      AgentChatError(code: "invalid-location", message: "Demo requires an absolute working directory.")))
+  let demo = provider.DemoChatProvider
+  inc demo.nextSessionId
+  let id = "demo-session-" & $demo.nextSessionId
+  demo.conversations[id] = DemoConversation(sessionId: id, location: location)
+  ready(AgentChatSession(id: id, title: "Demo " & id, status: "live", location: location))
+
+proc loadSession(provider: AgentChatProvider,
+    session: AgentChatSessionRef): AgentChatFuture[AgentChatSnapshot] =
+  let demo = provider.DemoChatProvider
+  let conversation = demo.findConversation(session)
+  if conversation == nil:
+    return toFuture(Result[AgentChatSnapshot, AgentChatError].err(
+      AgentChatError(code: "not-found", message: "Demo session not found.")))
+  ready(AgentChatSnapshot(messages: cloneMessages(conversation.messages),
+    revision: conversation.revision, activity: conversation.activity))
+
+proc sendPrompt(provider: AgentChatProvider, session: AgentChatSessionRef,
+    prompt: string): AgentChatFuture[void] =
+  let demo = provider.DemoChatProvider
+  let conversation = demo.findConversation(session)
+  if conversation == nil:
+    return toFuture(Result[void, AgentChatError].err(
+      AgentChatError(code: "not-found", message: "Demo session not found.")))
+  let messageId = conversation.nextIdentity("demo-user-")
+  demo.publishMessage(conversation, ChatMessage(id: messageId, role: User, author: "You",
+    blocks: @[ChatBlock(id: messageId & "-text", kind: Text, text: prompt)]))
+  demo.queueAssistant("You said: " & prompt &
+    "\n\nThis response is arriving incrementally from the demo provider.", conversation)
+  readyVoid()
+
+proc cancelTurn(provider: AgentChatProvider,
+    session: AgentChatSessionRef): AgentChatFuture[void] =
+  let demo = provider.DemoChatProvider
+  let conversation = demo.findConversation(session)
+  if conversation == nil:
+    return toFuture(Result[void, AgentChatError].err(
+      AgentChatError(code: "not-found", message: "Demo session not found.")))
+  let wasActive = conversation.activity == ChatActivityActive
+  conversation.activeStream = DemoStream()
+  conversation.streamOffset = 0
+  conversation.queuedStreams.setLen(0)
+  if wasActive:
+    demo.publishActivity(conversation, ChatActivityIdle)
+  demo.publishStatus(conversation, "Demo turn cancelled.")
+  readyVoid()
+
+proc attachSession(provider: AgentChatProvider, session: AgentChatSessionRef) =
+  let demo = provider.DemoChatProvider
+  let conversation = demo.findConversation(session)
+  if conversation != nil:
+    inc conversation.attachedViews
+    if conversation.attachedViews == 1:
+      conversation.nextAutonomousUpdate = epochTime() + 2.0
+
+proc detachSession(provider: AgentChatProvider, session: AgentChatSessionRef) =
+  let demo = provider.DemoChatProvider
+  let conversation = demo.findConversation(session)
+  if conversation != nil:
+    conversation.attachedViews = max(0, conversation.attachedViews - 1)
+
+proc tickConversation(demo: DemoChatProvider, conversation: DemoConversation) =
+  if conversation.attachedViews == 0:
+    return
+
+  let now = epochTime()
+  conversation.startNextStream()
+  if conversation.activeStream.messageId.len == 0 and
+      now >= conversation.nextAutonomousUpdate:
+    demo.queueAssistant(
+      "Live update: the demo provider is still connected and can stream changes.", conversation)
+    conversation.nextAutonomousUpdate = now + 12.0
+    conversation.startNextStream()
+
+  if conversation.activeStream.messageId.len == 0 or
+      now - conversation.lastChunkAt < 0.06:
+    return
+
+  let stream = conversation.activeStream
+  conversation.streamOffset = nextUtf8Offset(stream.text, conversation.streamOffset, 5)
+  conversation.lastChunkAt = now
+  for message in conversation.messages.mitems:
+    if message.id == stream.messageId:
+      for content in message.blocks.mitems:
+        if content.id == stream.blockId:
+          content.text = stream.text[0 ..< conversation.streamOffset]
+          demo.publishUpdate(AgentChatUpdate(
+            sessionId: conversation.conversationId,
+            revision: conversation.revision + 1,
+            kind: ChatBlockUpdated,
+            messageId: message.id,
+            blockId: content.id,
+            content: content))
+          inc conversation.revision
+          break
+      break
+
+  if conversation.streamOffset >= stream.text.len:
+    conversation.activeStream = DemoStream()
+    conversation.nextAutonomousUpdate = now + 12.0
+    if conversation.activity == ChatActivityIdle:
+      demo.publishActivity(conversation, ChatActivityIdle)
+
+proc tick(provider: AgentChatProvider) =
+  let demo = provider.DemoChatProvider
+  demo.tickConversation(demo.conversation)
+  for conversation in demo.conversations.values:
+    demo.tickConversation(conversation)
+
+proc shutdown(provider: AgentChatProvider) =
+  let demo = provider.DemoChatProvider
+  demo.conversation.attachedViews = 0
+  for conversation in demo.conversations.values:
+    conversation.attachedViews = 0
+
+when implModule:
+  import misc/custom_logger
+
+  logCategory "chat-demo-provider"
+
+  var gDemoProvider: AgentChatProvider
+
+  proc init_module_chat_demo_provider*() {.cdecl, exportc, dynlib.} =
+    let conversation = DemoConversation(
+      messages: @[
+        ChatMessage(id: "demo-welcome-user", role: User, author: "You",
+          blocks: @[ChatBlock(id: "demo-welcome-user-text", kind: Text,
+            text: "Can I see live updates here?")]),
+        ChatMessage(id: "demo-welcome-assistant", role: Assistant,
+          author: "Demo Agent", blocks: @[
+            ChatBlock(id: "demo-welcome-assistant-text", kind: Text,
+              text: "Yes. This conversation is supplied by a separate provider. " &
+                "Select it and watch new messages and streamed text arrive.")])
+      ],
+      revision: 1,
+      queuedStreams: @[])
+    let provider = DemoChatProvider(
+      instanceId: "nev-demo",
+      source: "Demo",
+      available: true,
+      capabilities: {ListSessions, CreateSession, LoadSession, SendPrompt, CancelTurn},
+      conversation: conversation,
+      listSessionsImpl: listSessions,
+      createSessionImpl: createSession,
+      loadSessionImpl: loadSession,
+      sendPromptImpl: sendPrompt,
+      cancelTurnImpl: cancelTurn,
+      attachSessionImpl: attachSession,
+      detachSessionImpl: detachSession,
+      tickImpl: tick,
+      shutdownImpl: shutdown)
+    if not provider.registerProvider():
+      log lvlError, "Failed to register the streaming demo chat provider"
+      return
+    {.cast(gcsafe).}:
+      gDemoProvider = provider
+
+  proc shutdown_module_chat_demo_provider*() {.cdecl, exportc, dynlib.} =
+    {.cast(gcsafe).}:
+      if gDemoProvider != nil:
+        discard gDemoProvider.instanceId.unregisterProvider()
+        gDemoProvider = nil

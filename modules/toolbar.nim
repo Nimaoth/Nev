@@ -160,4 +160,6 @@ when implModule:
       iconSvg("M3 6 H8 M12 6 H21 M3 12 H14 M18 12 H21 M3 18 H5 M9 18 H21 M8 3 V9 H12 V3 Z M14 9 V15 H18 V9 Z M5 15 V21 H9 V15 Z"))
     self.addEntry("🖳", "Platform Settings", "open-platform-settings",
       iconSvg("M2 3 H22 V17 H2 Z M8 21 H16 M12 17 V21"))
+    self.addEntry("💬", "Agent Chat", "agent-chat.open",
+      iconSvg("M3 3 H21 V17 H10 L5 21 V17 H3 Z M7 7 H17 M7 11 H14"))
     getServices().addService(self)

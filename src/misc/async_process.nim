@@ -75,6 +75,10 @@ type AsyncProcess* = ref object
 proc isAlive*(process: AsyncProcess): bool =
   return process.process.isNotNil and process.process.running
 
+proc terminate*(process: AsyncProcess) {.raises: [OSError].} =
+  if process.process != nil and process.process.running:
+    process.process.terminate()
+
 proc newAsyncChannel*[T](name: string = ""): AsyncChannel[T] =
   new result
   result.chan = Arc[OwnedChannel[T]].new()

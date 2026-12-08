@@ -1,0 +1,1750 @@
+#use layout command_service text_editor_component input_handler markdown_renderer
+import std/tables
+import service, view
+import input_handler/input_handler
+from nuigi import UiBuilder, UiImageId, UiNodeId
+from nuigi/widgets/anchored_virtuallist import UiAnchoredVirtualListStorage, UiListViewportPosition
+
+const currentSourcePath2 = currentSourcePath()
+include module_base
+
+{.push gcsafe, raises: [].}
+
+type
+  ChatRole* = enum
+    User, Assistant, Tool, System
+
+  ChatBlockKind* = enum
+    Text, Heading, Code, Output, Image, Interaction, Custom
+
+  ChatStepStatus* = enum
+    StepUnknown, StepPending, StepCompleted, StepFailed
+
+  ChatInteractionChoice* = object
+    id*: string
+    label*: string
+
+  ChatInteractionResponse* = object
+    choiceId*: string
+    freeform*: string
+    rejected*: bool
+    cancelled*: bool
+
+  ChatBlock* = object
+    id*: string ## Stable within its message; generated when omitted.
+    kind*: ChatBlockKind
+    text*: string ## Body, image description, or custom-renderer payload.
+    language*: string
+    title*: string
+    initiallyCollapsed*: bool
+    isThinking*: bool ## Reasoning or intermediate work grouped under the run summary.
+    stepStatus*: ChatStepStatus
+    startedAt*, finishedAt*: float64 ## Unix seconds; zero means unavailable.
+    image*: UiImageId ## Borrowed texture; its owner must keep it alive while displayed.
+    imageWidth*, imageHeight*: float32
+    premultipliedAlpha*: bool
+    svgSource*: string ## Optional alternative to a borrowed image.
+    choices*: seq[ChatInteractionChoice]
+    allowFreeform*: bool
+    allowReject*: bool
+    allowCancel*: bool
+    overlay*: bool ## Present pending interactions above the composer, not in history.
+    render*: proc(b: var UiBuilder, text: string) {.gcsafe, raises: [].}
+      ## Custom content must size the current node, normally with fillX/fitY.
+
+  ChatMessage* = object
+    id*: string ## Stable message identity; generated when omitted.
+    role*: ChatRole
+    author*: string
+    checkpointId*: string ## Optional opaque checkpoint identifier for an adapter.
+    blocks*: seq[ChatBlock]
+
+  ChatSessionEntry* = object
+    id*: string
+    title*: string
+    source*: string
+    status*: string
+    location*: string
+    updatedAt*: float64 ## Unix seconds; zero means unavailable.
+
+  ChatSessionSourceError* = object
+    source*: string
+    message*: string
+
+  ChatSessionProvider* = object
+    id*, label*: string
+
+  ChatPresentationStatus* = enum
+    ChatReady, ChatLoading, ChatDisconnected, ChatFailed
+
+  ChatActivity* = enum
+    ChatActivityUnknown, ChatActivityIdle, ChatActivityActive
+
+  ChatModelOption* = object
+    id*, name*: string
+
+  ChatUsage* = object
+    contextUsed*, contextSize*: int64 ## Tokens; zero size means unknown.
+    hasCost*: bool
+    cost*: float64
+    currency*: string
+    model*: string
+    modelId*: string
+    models*: seq[ChatModelOption] ## Selectable models; empty if switching is unsupported.
+
+  ChatSessionIdentity* = object
+    providerId*, sessionId*, location*, context*: string
+    providerName*, sessionName*: string
+
+  ChatPromptSubmitted* = proc(view: ChatHistoryView, prompt: string)
+    {.gcsafe, raises: [].}
+
+  ChatSessionSelected* = proc(view: ChatHistoryView, sessionId: string)
+    {.gcsafe, raises: [].}
+
+  ChatCancelRequested* = proc(view: ChatHistoryView)
+    {.gcsafe, raises: [].}
+
+  ChatModelSelected* = proc(view: ChatHistoryView, modelId: string)
+    {.gcsafe, raises: [].}
+
+  ChatSessionsRequested* = proc(view: ChatHistoryView, loadMore: bool)
+    {.gcsafe, raises: [].}
+
+  ChatSessionCreateRequested* = proc(view: ChatHistoryView, providerId, location: string)
+    {.gcsafe, raises: [].}
+
+  ChatInteractionResponded* = proc(view: ChatHistoryView, messageId, blockId: string,
+    response: ChatInteractionResponse) {.gcsafe, raises: [].}
+
+  ChatHistoryRow = tuple[message, content, run: int]
+
+  ChatThinkingRun = object
+    id: string
+    completed: bool
+    steps: seq[ChatHistoryRow]
+
+  ChatStepTiming = object
+    startedAt, finishedAt: float64
+
+  ChatHistoryView* = ref object of View
+    messages: seq[ChatMessage]
+    rows: seq[ChatHistoryRow] ## content: -1 = prompt actions, -2 = run summary.
+    thinkingRuns: seq[ChatThinkingRun]
+    expandedRuns: Table[string, bool]
+    stepTimings: Table[tuple[message, content: string], ChatStepTiming]
+    runTimings: Table[string, ChatStepTiming]
+    lastTimerSecond: int64
+    list: UiAnchoredVirtualListStorage
+    revealLatest: bool
+    restoreViewport: bool
+    savedViewport: UiListViewportPosition
+    draft: string
+    expanded: Table[tuple[message, content: string], bool]
+    interactionDrafts: Table[tuple[message, content: string], string]
+    showSessions: bool
+    notice: string
+    nextContentId: uint64
+    sessions: seq[ChatSessionEntry]
+    sessionErrors: seq[ChatSessionSourceError]
+    sessionsLoading: bool
+    sessionsHaveMore: bool
+    sessionProviders: seq[ChatSessionProvider]
+    newSessionProvider: string
+    newSessionLocation: string
+    newSessionError: string
+    sessionCreationNotice: string
+    creatingSession: bool
+    presentationStatus: ChatPresentationStatus
+    statusMessage: string
+    activity: ChatActivity
+    managedByAgentChat*: bool
+    sessionIdentity*: ChatSessionIdentity
+    cancelAvailable: bool
+    usage: ChatUsage
+    onSessionsRequested*: ChatSessionsRequested
+    onSessionCreateRequested*: ChatSessionCreateRequested
+    onSessionCreateCancelled*: ChatCancelRequested
+    onPromptSubmitted*: ChatPromptSubmitted
+    onSessionSelected*: ChatSessionSelected
+    onCancelRequested*: ChatCancelRequested
+    onModelSelected*: ChatModelSelected
+    modelMenuOpen: bool
+    onInteractionResponded*: ChatInteractionResponded
+    onForkRequested*: ChatPromptAction
+    onRestoreCheckpointRequested*: ChatPromptAction
+    selectionReference: string
+    inputHandler: EventHandler
+    promptNodeId: UiNodeId
+
+  ChatPromptAction* = proc(view: ChatHistoryView, messageIndex: int,
+    message: ChatMessage) {.gcsafe, raises: [].}
+    ## Called at the boundary immediately before the selected user prompt.
+
+{.push rtl.}
+proc chatHistoryNew(): ChatHistoryView
+proc chatHistorySetMessages(self: ChatHistoryView, messages: seq[ChatMessage])
+proc chatHistorySyncMessages(self: ChatHistoryView, messages: seq[ChatMessage])
+proc chatHistoryAppendMessage(self: ChatHistoryView, message: ChatMessage)
+proc chatHistoryInsertMessage(self: ChatHistoryView, message: ChatMessage,
+  beforeId: string): bool
+proc chatHistoryUpdateMessage(self: ChatHistoryView, messageId: string,
+  message: ChatMessage): bool
+proc chatHistoryRemoveMessage(self: ChatHistoryView, messageId: string): bool
+proc chatHistoryInsertBlock(self: ChatHistoryView, messageId: string,
+  content: ChatBlock, beforeId: string): bool
+proc chatHistoryUpdateBlock(self: ChatHistoryView, messageId, blockId: string,
+  content: ChatBlock): bool
+proc chatHistoryRemoveBlock(self: ChatHistoryView, messageId, blockId: string): bool
+proc chatHistorySetSessions(self: ChatHistoryView, sessions: seq[ChatSessionEntry],
+  loading: bool, errors: seq[ChatSessionSourceError], hasMore: bool)
+proc chatHistorySetPresentationStatus(self: ChatHistoryView,
+  status: ChatPresentationStatus, message: string)
+proc chatHistorySetCancelAvailable(self: ChatHistoryView, available: bool)
+proc chatHistorySetActivity(self: ChatHistoryView, activity: ChatActivity)
+proc chatHistorySetUsage(self: ChatHistoryView, usage: ChatUsage)
+proc chatHistoryShowSessionList(self: ChatHistoryView)
+proc chatHistoryShowConversation(self: ChatHistoryView)
+proc chatHistorySetSessionProviders(self: ChatHistoryView, providers: seq[ChatSessionProvider],
+  defaultLocation: string)
+proc chatHistorySetSessionCreationStatus(self: ChatHistoryView, creating: bool, error: string)
+{.pop.}
+
+proc new*(_: typedesc[ChatHistoryView]): ChatHistoryView =
+  ## Creates an empty, agent-independent history view.
+  chatHistoryNew()
+
+proc setMessages*(self: ChatHistoryView, messages: seq[ChatMessage]) =
+  ## Replaces the history and scrolls to the latest content.
+  chatHistorySetMessages(self, messages)
+
+proc syncMessages*(self: ChatHistoryView, messages: seq[ChatMessage]) =
+  ## Applies a snapshot, following the end or retaining the visible stable row anchor.
+  chatHistorySyncMessages(self, messages)
+
+proc appendMessage*(self: ChatHistoryView, message: ChatMessage) =
+  ## Follows new content only when the reader is already at the end.
+  chatHistoryAppendMessage(self, message)
+
+proc insertMessage*(self: ChatHistoryView, message: ChatMessage,
+    beforeId = ""): bool =
+  ## Inserts a message before another message, or appends when beforeId is empty.
+  chatHistoryInsertMessage(self, message, beforeId)
+
+proc updateMessage*(self: ChatHistoryView, messageId: string,
+    message: ChatMessage): bool =
+  ## Replaces one message while retaining its stable identity.
+  chatHistoryUpdateMessage(self, messageId, message)
+
+proc removeMessage*(self: ChatHistoryView, messageId: string): bool =
+  ## Removes one message and its content rows.
+  chatHistoryRemoveMessage(self, messageId)
+
+proc insertBlock*(self: ChatHistoryView, messageId: string, content: ChatBlock,
+    beforeId = ""): bool =
+  ## Inserts a content block before another block, or appends when beforeId is empty.
+  chatHistoryInsertBlock(self, messageId, content, beforeId)
+
+proc updateBlock*(self: ChatHistoryView, messageId, blockId: string,
+    content: ChatBlock): bool =
+  ## Replaces one block while retaining its stable identity.
+  chatHistoryUpdateBlock(self, messageId, blockId, content)
+
+proc removeBlock*(self: ChatHistoryView, messageId, blockId: string): bool =
+  ## Removes one content block.
+  chatHistoryRemoveBlock(self, messageId, blockId)
+
+proc setSessions*(self: ChatHistoryView, sessions: seq[ChatSessionEntry],
+    loading = false, errors: seq[ChatSessionSourceError] = @[],
+    hasMore = false) =
+  ## Replaces the generic session-list snapshot, including independent source errors.
+  chatHistorySetSessions(self, sessions, loading, errors, hasMore)
+
+proc showSessionList*(self: ChatHistoryView) =
+  ## Switches to the provider-neutral session list.
+  chatHistoryShowSessionList(self)
+
+proc showConversation*(self: ChatHistoryView) =
+  chatHistoryShowConversation(self)
+
+proc setSessionProviders*(self: ChatHistoryView, providers: seq[ChatSessionProvider],
+    defaultLocation = "") =
+  chatHistorySetSessionProviders(self, providers, defaultLocation)
+
+proc setSessionCreationStatus*(self: ChatHistoryView, creating: bool, error = "") =
+  chatHistorySetSessionCreationStatus(self, creating, error)
+
+proc setPresentationStatus*(self: ChatHistoryView,
+    status: ChatPresentationStatus, message = "") =
+  ## Sets a backend-neutral connection/loading status displayed by the view.
+  chatHistorySetPresentationStatus(self, status, message)
+
+proc setCancelAvailable*(self: ChatHistoryView, available: bool) =
+  ## Controls whether the generic cancel callback is presented.
+  chatHistorySetCancelAvailable(self, available)
+
+proc setActivity*(self: ChatHistoryView, activity: ChatActivity) =
+  ## Sets the provider's current execution state independently of connection status.
+  chatHistorySetActivity(self, activity)
+
+proc setUsage*(self: ChatHistoryView, usage: ChatUsage) =
+  ## Sets context and credit usage shown below the composer.
+  chatHistorySetUsage(self, usage)
+
+when implModule:
+  import std/[json, options, sets, strutils, tables, times]
+  import misc/[custom_logger, id, jsonex, myjsonutils]
+  import layout/[layout, layouts], command_service, config_provider, platform, view_panel
+  import document, document_editor, text_editor_component
+  import markdown_renderer
+  import nimsumtree/[arc, rope]
+  import nuigi
+  import nuigi/core/[arena, array_view]
+  import nuigi/core/vecmath as nuiMath
+  import nuigi/rendering/mesh
+  import nuigi/widgets
+  import nuigi/layout/flex
+  import nuigi/widgets/anchored_virtuallist
+  from nuigi/widgets/dynamic_virtuallist import itemHeight
+
+  logCategory "chat-history"
+
+  var gChatHistoryView: ChatHistoryView
+
+  proc selectionReference(path: string, selection: Range[Point]): string =
+    if path.len == 0 or selection.a == selection.b:
+      return ""
+    let first = min(selection.a, selection.b)
+    let last = max(selection.a, selection.b)
+    path & ":" & $(int(first.row) + 1) & ":" & $(int(first.column) + 1) &
+      "-" & $(int(last.row) + 1) & ":" & $(int(last.column) + 1)
+
+  proc editorSelectionReference(editor: DocumentEditor): string =
+    if editor == nil or editor.currentDocument == nil:
+      return ""
+    let doc = editor.currentDocument
+    if doc.filename.len == 0:
+      return ""
+    let textEditor = editor.getTextEditorComponent()
+    if textEditor.isNone or textEditor.get.selections.len == 0:
+      return ""
+    let path = if not doc.vfs.isNil: doc.localizedPath() else: doc.filename
+    selectionReference(path, textEditor.get.selections[^1])
+
+  proc currentSelectionReference(layout: LayoutService): string =
+    let current = layout.getActiveEditor(includeCommandLine = false, includePopups = false)
+    if current.isSome:
+      return editorSelectionReference(current.get)
+    let views = layout.allViews
+    for i in countdown(views.high, 0):
+      let view = views[i]
+      if view of EditorView:
+        return editorSelectionReference(view.EditorView.editor)
+
+  proc updateSelectionReference(self: ChatHistoryView, layout: LayoutService) =
+    let reference = currentSelectionReference(layout)
+    if self.selectionReference != reference:
+      self.selectionReference = reference
+      self.markDirty()
+
+  proc addSelectionReference(self: ChatHistoryView) =
+    if self.selectionReference.len == 0:
+      return
+    if self.draft.len > 0 and not self.draft[^1].isSpaceAscii:
+      self.draft.add ' '
+    self.draft.add self.selectionReference
+    self.markDirty()
+
+  proc getChatHistoryView(): ChatHistoryView =
+    let layout = getServiceChecked(LayoutService)
+    let current = layout.tryGetCurrentView().get(nil)
+    if current != nil and current of ChatHistoryView:
+      return current.ChatHistoryView
+    for view in layout.allViews:
+      if view of ChatHistoryView and layout.isViewVisible(view):
+        return view.ChatHistoryView
+    for view in layout.allViews:
+      if view of ChatHistoryView:
+        return view.ChatHistoryView
+    {.cast(gcsafe).}:
+      gChatHistoryView
+
+  proc atLatest(self: ChatHistoryView): bool =
+    if self.list == nil or self.rows.len == 0:
+      return true
+    let visible = self.list.visibleItemRange()
+    visible.last == self.rows.high and
+      self.list.itemViewportTop(self.rows.high) + self.list.itemHeight(self.rows.high) <=
+        self.list.viewportHeight + 1
+
+  proc collectRows(self: ChatHistoryView) =
+    let now = epochTime()
+    var stepTimings = initTable[tuple[message, content: string], ChatStepTiming]()
+    var runTimings = initTable[string, ChatStepTiming]()
+    var previousRuns = initTable[string, bool]()
+    for run in self.thinkingRuns:
+      previousRuns[run.id] = run.completed
+    self.thinkingRuns = @[]
+    self.rows.setLen(0)
+    var activeRuns = initTable[string, bool]()
+    var first = 0
+    while first < self.messages.len:
+      var last = first + 1
+      while last < self.messages.len and self.messages[last].role != User:
+        inc last
+      var run = ChatThinkingRun(id: self.messages[first].id,
+        completed: last < self.messages.len or self.activity == ChatActivityIdle)
+      var runTiming = self.runTimings.getOrDefault(run.id)
+      if not run.completed and self.activity == ChatActivityActive and runTiming.startedAt == 0:
+        runTiming.startedAt = now
+      if run.completed and runTiming.startedAt > 0 and runTiming.finishedAt == 0:
+        runTiming.finishedAt = now
+      if not run.completed:
+        runTiming.finishedAt = 0
+      var lastWork = (message: -1, content: -1)
+      for index in first ..< last:
+        for content, item in self.messages[index].blocks:
+          if item.kind != Interaction and
+              (item.isThinking or self.messages[index].role == Tool):
+            lastWork = (index, content)
+      var ordinary: seq[ChatHistoryRow]
+      var insertion = -1
+      for index in first ..< last:
+        let message = self.messages[index]
+        if message.role == User and message.checkpointId.len > 0 and
+            (self.onForkRequested != nil or self.onRestoreCheckpointRequested != nil):
+          ordinary.add (index, -1, -1)
+        if message.blocks.len == 0:
+          continue
+        for content, item in message.blocks:
+          if item.kind == Interaction and item.overlay:
+            continue
+          if item.kind != Interaction and
+              (item.isThinking or message.role == Tool or
+                (message.role == Assistant and (index, content) < lastWork)):
+            if insertion < 0:
+              insertion = ordinary.len
+            run.steps.add (index, content, self.thinkingRuns.len)
+          else:
+            ordinary.add (index, content, -1)
+      if run.steps.len > 0:
+        for stepIndex, step in run.steps:
+          let message = self.messages[step.message]
+          let content = message.blocks[step.content]
+          let key = (message.id, content.id)
+          var timing = self.stepTimings.getOrDefault(key)
+          if content.startedAt > 0:
+            timing.startedAt = content.startedAt
+          if content.finishedAt > 0:
+            timing.finishedAt = content.finishedAt
+          let active = not run.completed and
+            (content.stepStatus == StepPending or
+              (content.stepStatus == StepUnknown and stepIndex == run.steps.high))
+          if active and self.activity == ChatActivityActive and timing.startedAt == 0:
+            timing.startedAt = now
+          if not active and timing.startedAt > 0 and timing.finishedAt == 0:
+            timing.finishedAt = now
+          stepTimings[key] = timing
+          if timing.startedAt > 0:
+            if runTiming.startedAt == 0 or timing.startedAt < runTiming.startedAt:
+              runTiming.startedAt = timing.startedAt
+            if run.completed:
+              runTiming.finishedAt = max(runTiming.finishedAt, timing.finishedAt)
+        let wasCompleted = previousRuns.getOrDefault(run.id)
+        if run.completed and not wasCompleted:
+          self.expandedRuns[run.id] = false
+          for step in run.steps:
+            let message = self.messages[step.message]
+            self.expanded[(message.id, message.blocks[step.content].id)] = false
+        elif not run.completed and wasCompleted:
+          self.expandedRuns[run.id] = true
+        let expanded = self.expandedRuns.getOrDefault(run.id, not run.completed)
+        activeRuns[run.id] = expanded
+        let runIndex = self.thinkingRuns.len
+        self.thinkingRuns.add run
+        for index in 0 .. ordinary.len:
+          if index == insertion:
+            self.rows.add (run.steps[0].message, -2, runIndex)
+            if expanded:
+              self.rows.add run.steps
+          if index < ordinary.len:
+            self.rows.add ordinary[index]
+      else:
+        self.rows.add ordinary
+      runTimings[run.id] = runTiming
+      first = last
+    self.expandedRuns = activeRuns
+    self.stepTimings = stepTimings
+    self.runTimings = runTimings
+
+  proc newContentId(self: ChatHistoryView, prefix: string): string =
+    while true:
+      inc self.nextContentId
+      result = prefix & $self.nextContentId
+      var exists = false
+      for message in self.messages:
+        if message.id == result:
+          exists = true
+          break
+        for content in message.blocks:
+          if content.id == result:
+            exists = true
+            break
+        if exists:
+          break
+      if not exists:
+        return
+
+  proc normalizeMessage(self: ChatHistoryView, message: var ChatMessage,
+      exceptIndex = -1) =
+    var usedMessages = initHashSet[string]()
+    for index, existing in self.messages:
+      if index != exceptIndex:
+        usedMessages.incl(existing.id)
+    if message.id.len == 0 or message.id in usedMessages:
+      if message.id in usedMessages:
+        log lvlError, "Duplicate chat message ID: ", message.id
+      message.id = self.newContentId("message-")
+      while message.id in usedMessages:
+        message.id = self.newContentId("message-")
+
+    var usedBlocks = initHashSet[string]()
+    for content in message.blocks.mitems:
+      if content.id.len == 0 or content.id in usedBlocks:
+        if content.id in usedBlocks:
+          log lvlError, "Duplicate chat block ID in message ", message.id, ": ", content.id
+        content.id = self.newContentId("block-")
+        while content.id in usedBlocks:
+          content.id = self.newContentId("block-")
+      usedBlocks.incl(content.id)
+
+  proc rowIdentity(self: ChatHistoryView, index: int):
+      tuple[message, content: string, prompt, summary: bool] =
+    let row = self.rows[index]
+    result.message = self.messages[row.message].id
+    result.prompt = row.content == -1
+    result.summary = row.content == -2
+    if row.content == -2:
+      result.message = self.thinkingRuns[row.run].id
+      result.content = "run-summary"
+    if row.content >= 0 and row.content < self.messages[row.message].blocks.len:
+      result.content = self.messages[row.message].blocks[row.content].id
+
+  type ChatViewportAnchor = object
+    position: UiListViewportPosition
+    identity: tuple[message, content: string, prompt, summary: bool]
+    followLatest: bool
+
+  proc captureViewport(self: ChatHistoryView): ChatViewportAnchor =
+    result.position.itemIndex = -1
+    result.followLatest = self.revealLatest or self.atLatest()
+    if self.list != nil:
+      result.position = self.list.getViewportPosition()
+      if result.position.itemIndex >= 0 and result.position.itemIndex < self.rows.len:
+        result.identity = self.rowIdentity(result.position.itemIndex)
+
+  proc rebuildRows(self: ChatHistoryView, anchor: ChatViewportAnchor) =
+    self.collectRows()
+    var activeExpansion = initTable[tuple[message, content: string], bool]()
+    var activeDrafts = initTable[tuple[message, content: string], string]()
+    for message in self.messages:
+      for content in message.blocks:
+        let key = (message.id, content.id)
+        if self.expanded.hasKey(key):
+          activeExpansion[key] = self.expanded[key]
+        if self.interactionDrafts.hasKey(key):
+          activeDrafts[key] = self.interactionDrafts[key]
+    self.expanded = activeExpansion
+    self.interactionDrafts = activeDrafts
+    if self.list != nil:
+      self.list.clearMeasuredHeights()
+      var target = min(max(anchor.position.itemIndex, 0), max(0, self.rows.high))
+      var pixelOffset = anchor.position.pixelOffset
+      if anchor.identity.message.len > 0:
+        var found = false
+        for index in 0 ..< self.rows.len:
+          if self.rowIdentity(index) == anchor.identity:
+            target = index
+            found = true
+            break
+        if not found:
+          for runIndex, run in self.thinkingRuns:
+            for step in run.steps:
+              let message = self.messages[step.message]
+              if message.id == anchor.identity.message and
+                  message.blocks[step.content].id == anchor.identity.content:
+                for index, row in self.rows:
+                  if row.content == -2 and row.run == runIndex:
+                    target = index
+                    pixelOffset = 0
+                    break
+      self.list.setViewportPosition(target, pixelOffset)
+    self.revealLatest = anchor.followLatest
+    self.markDirty()
+
+  proc findMessage(self: ChatHistoryView, messageId: string): int =
+    for index, message in self.messages:
+      if message.id == messageId:
+        return index
+    -1
+
+  proc findBlock(message: ChatMessage, blockId: string): int =
+    for index, content in message.blocks:
+      if content.id == blockId:
+        return index
+    -1
+
+  proc chatHistorySetMessages(self: ChatHistoryView, messages: seq[ChatMessage]) =
+    self.messages = messages
+    for index in 0 ..< self.messages.len:
+      self.normalizeMessage(self.messages[index], index)
+    self.rows.setLen(0)
+    self.expanded.clear()
+    self.stepTimings.clear()
+    self.runTimings.clear()
+    self.expandedRuns.clear()
+    self.thinkingRuns.setLen(0)
+    self.interactionDrafts.clear()
+    self.restoreViewport = false
+    self.collectRows()
+    if self.list != nil:
+      self.list.clearMeasuredHeights()
+      self.list.scrollByY(0)
+      self.list.setViewportPosition(0, 0)
+    self.revealLatest = true
+    self.markDirty()
+
+  proc chatHistorySyncMessages(self: ChatHistoryView, messages: seq[ChatMessage]) =
+    let anchor = self.captureViewport()
+    self.messages = messages
+    for index in 0 ..< self.messages.len:
+      self.normalizeMessage(self.messages[index], index)
+    self.rebuildRows(anchor)
+
+  proc chatHistoryAppendMessage(self: ChatHistoryView, message: ChatMessage) =
+    let anchor = self.captureViewport()
+    var message = message
+    self.normalizeMessage(message)
+    self.messages.add message
+    self.rebuildRows(anchor)
+
+  proc chatHistoryInsertMessage(self: ChatHistoryView, message: ChatMessage,
+      beforeId: string): bool =
+    var index = self.messages.len
+    if beforeId.len > 0:
+      index = self.findMessage(beforeId)
+      if index < 0:
+        log lvlError, "Cannot insert chat message before unknown ID: ", beforeId
+        return false
+    var message = message
+    self.normalizeMessage(message)
+    let anchor = self.captureViewport()
+    self.messages.insert(message, index)
+    self.rebuildRows(anchor)
+    true
+
+  proc chatHistoryUpdateMessage(self: ChatHistoryView, messageId: string,
+      message: ChatMessage): bool =
+    let index = self.findMessage(messageId)
+    if index < 0:
+      log lvlError, "Cannot update unknown chat message ID: ", messageId
+      return false
+    var updated = message
+    updated.id = messageId
+    self.normalizeMessage(updated, index)
+    let anchor = self.captureViewport()
+    self.messages[index] = updated
+    self.rebuildRows(anchor)
+    true
+
+  proc chatHistoryRemoveMessage(self: ChatHistoryView, messageId: string): bool =
+    let index = self.findMessage(messageId)
+    if index < 0:
+      log lvlError, "Cannot remove unknown chat message ID: ", messageId
+      return false
+    let anchor = self.captureViewport()
+    self.messages.delete(index)
+    self.rebuildRows(anchor)
+    true
+
+  proc chatHistoryInsertBlock(self: ChatHistoryView, messageId: string,
+      content: ChatBlock, beforeId: string): bool =
+    let messageIndex = self.findMessage(messageId)
+    if messageIndex < 0:
+      log lvlError, "Cannot insert block into unknown chat message ID: ", messageId
+      return false
+    var blockIndex = self.messages[messageIndex].blocks.len
+    if beforeId.len > 0:
+      blockIndex = self.messages[messageIndex].findBlock(beforeId)
+      if blockIndex < 0:
+        log lvlError, "Cannot insert chat block before unknown ID: ", beforeId
+        return false
+    var inserted = content
+    var temporary = ChatMessage(blocks: @[inserted])
+    self.normalizeMessage(temporary)
+    inserted = temporary.blocks[0]
+    for existing in self.messages[messageIndex].blocks:
+      if existing.id == inserted.id:
+        log lvlError, "Duplicate chat block ID in message ", messageId, ": ", inserted.id
+        inserted.id = self.newContentId("block-")
+        break
+    let anchor = self.captureViewport()
+    self.messages[messageIndex].blocks.insert(inserted, blockIndex)
+    self.rebuildRows(anchor)
+    true
+
+  proc chatHistoryUpdateBlock(self: ChatHistoryView, messageId, blockId: string,
+      content: ChatBlock): bool =
+    let messageIndex = self.findMessage(messageId)
+    if messageIndex < 0:
+      log lvlError, "Cannot update block in unknown chat message ID: ", messageId
+      return false
+    let blockIndex = self.messages[messageIndex].findBlock(blockId)
+    if blockIndex < 0:
+      log lvlError, "Cannot update unknown chat block ID: ", blockId
+      return false
+    var updated = content
+    updated.id = blockId
+    let anchor = self.captureViewport()
+    self.messages[messageIndex].blocks[blockIndex] = updated
+    self.rebuildRows(anchor)
+    true
+
+  proc chatHistoryRemoveBlock(self: ChatHistoryView, messageId, blockId: string): bool =
+    let messageIndex = self.findMessage(messageId)
+    if messageIndex < 0:
+      log lvlError, "Cannot remove block from unknown chat message ID: ", messageId
+      return false
+    let blockIndex = self.messages[messageIndex].findBlock(blockId)
+    if blockIndex < 0:
+      log lvlError, "Cannot remove unknown chat block ID: ", blockId
+      return false
+    let anchor = self.captureViewport()
+    self.messages[messageIndex].blocks.delete(blockIndex)
+    self.rebuildRows(anchor)
+    true
+
+  proc chatHistorySetSessions(self: ChatHistoryView,
+      sessions: seq[ChatSessionEntry], loading: bool,
+      errors: seq[ChatSessionSourceError], hasMore: bool) =
+    self.sessions = sessions
+    self.sessionsLoading = loading
+    self.sessionErrors = errors
+    self.sessionsHaveMore = hasMore
+    self.markDirty()
+
+  proc chatHistorySetPresentationStatus(self: ChatHistoryView,
+      status: ChatPresentationStatus, message: string) =
+    self.presentationStatus = status
+    self.statusMessage = message
+    self.markDirty()
+
+  proc chatHistorySetCancelAvailable(self: ChatHistoryView, available: bool) =
+    self.cancelAvailable = available
+    self.markDirty()
+
+  proc chatHistorySetActivity(self: ChatHistoryView, activity: ChatActivity) =
+    if self.activity == activity:
+      return
+    let anchor = self.captureViewport()
+    self.activity = activity
+    self.rebuildRows(anchor)
+
+  proc chatHistorySetUsage(self: ChatHistoryView, usage: ChatUsage) =
+    if self.usage == usage:
+      return
+    self.usage = usage
+    self.markDirty()
+
+  proc chatHistoryShowSessionList(self: ChatHistoryView) =
+    self.showSessions = true
+    self.markDirty()
+
+  proc chatHistoryShowConversation(self: ChatHistoryView) =
+    self.showSessions = false
+    self.newSessionProvider = ""
+    self.creatingSession = false
+    self.newSessionError = ""
+    self.markDirty()
+
+  proc chatHistorySetSessionProviders(self: ChatHistoryView,
+      providers: seq[ChatSessionProvider], defaultLocation: string) =
+    self.sessionProviders = providers
+    if self.newSessionLocation.len == 0:
+      self.newSessionLocation = defaultLocation
+    self.markDirty()
+
+  proc chatHistorySetSessionCreationStatus(self: ChatHistoryView, creating: bool, error: string) =
+    self.creatingSession = creating
+    self.newSessionError = error
+    self.markDirty()
+
+  proc cancelSessionCreation(self: ChatHistoryView) =
+    if self.creatingSession:
+      self.sessionCreationNotice = "The session may still be created. Refresh the list before retrying."
+    if self.onSessionCreateCancelled != nil:
+      self.onSessionCreateCancelled(self)
+    self.newSessionProvider = ""
+    self.creatingSession = false
+    self.newSessionError = ""
+    self.markDirty()
+
+  proc requestInteractionResponse(self: ChatHistoryView, messageId, blockId: string,
+      response: ChatInteractionResponse) =
+    if self.onInteractionResponded == nil:
+      log lvlError, "Cannot respond to chat interaction without a provider callback"
+      return
+    self.onInteractionResponded(self, messageId, blockId, response)
+
+  proc chatText(b: var UiBuilder, value: string,
+      style = UiStyleIndexDefaultText, bold = false, mono = false) =
+    b.node:
+      discard b.fillX().fitY().textStyleIndex(int(style)).wrapText()
+      if bold:
+        discard b.textFlags({UiTextFlag.Bold})
+      if mono:
+        let monoStyle = b.themeTextStyle(UiStyleIndexDefaultMono)
+        discard b.fontId(monoStyle.fontId).fontSize(monoStyle.fontSize)
+      discard b.text(value)
+
+  proc renderImage(b: var UiBuilder, content: ChatBlock) =
+    if b.backendType == UiBackendType.Terminal:
+      b.chatText("[Image: " & content.text & "]", UiStyleIndexMutedText)
+      return
+    let style = b.nodeStyle(b.currentNode)
+    let available = max(1.0'f32, b.currentNode.size.x - style.paddingX * 2)
+    if content.imageWidth <= 0 or content.imageHeight <= 0:
+      b.chatText("Image unavailable: invalid dimensions", UiStyleIndexErrorText)
+      return
+    let w = min(available, content.imageWidth)
+    let h = w * content.imageHeight / content.imageWidth
+    b.node:
+      if content.image.uint64 != 0:
+        discard b.size(w, h)
+        var commands = b.frame.arena[].allocArray(1, UiRenderCommand)
+        commands[0] = UiRenderCommand(
+          kind: CmdImage, imageId: content.image,
+          size: nuiMath.vec2(w, h), uv1: nuiMath.vec2(1, 1),
+          color: rgba(1, 1, 1, 1), premultipliedAlpha: content.premultipliedAlpha)
+        discard b.customRenderCommands(commands)
+      elif content.svgSource.len > 0 and b.svg(content.svgSource, w, h,
+          b.themeTextStyle(UiStyleIndexInfoText).textColor):
+        discard
+      else:
+        discard b.fillX().fitY().wrapText().textStyleIndex(int(UiStyleIndexMutedText))
+          .text("[Image unavailable: " & content.text & "]")
+    b.chatText(content.text, UiStyleIndexMutedText)
+
+  proc renderInteractionActions(self: ChatHistoryView, b: var UiBuilder,
+      messageId: string, content: ChatBlock) =
+    b.node("chat-interaction-actions"):
+      discard b.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow)
+        .flexWrap(FlexWrap).backendGap(4, 0)
+      if self.onInteractionResponded == nil:
+        b.chatText("No interaction handler is attached.", UiStyleIndexMutedText)
+        for choice in content.choices:
+          b.chatText(choice.label, UiStyleIndexMutedText)
+        if content.allowFreeform:
+          b.chatText("Free-form response is available.", UiStyleIndexMutedText)
+        if content.allowReject:
+          b.chatText("Rejection is available.", UiStyleIndexMutedText)
+        if content.allowCancel:
+          b.chatText("Cancellation is available.", UiStyleIndexMutedText)
+      else:
+        for index, choice in content.choices:
+          b.pushId(index.uint64)
+          if b.button(choice.label):
+            let blockId = content.id
+            let response = ChatInteractionResponse(choiceId: choice.id)
+            b.enqueueNextFrame(proc() =
+              self.requestInteractionResponse(messageId, blockId, response))
+          b.popId()
+        if content.allowFreeform:
+          let key = (messageId, content.id)
+          var answer = self.interactionDrafts.getOrDefault(key)
+          let submitted = b.textField(answer, "Your answer...")
+          self.interactionDrafts[key] = answer
+          if (b.button("Submit answer") or submitted) and answer.strip.len > 0:
+            let blockId = content.id
+            let response = ChatInteractionResponse(freeform: answer)
+            b.enqueueNextFrame(proc() =
+              self.requestInteractionResponse(messageId, blockId, response))
+        if content.allowReject and b.button("Reject"):
+          let blockId = content.id
+          let response = ChatInteractionResponse(rejected: true)
+          b.enqueueNextFrame(proc() =
+            self.requestInteractionResponse(messageId, blockId, response))
+        if content.allowCancel and b.button("Cancel request"):
+          let blockId = content.id
+          let response = ChatInteractionResponse(cancelled: true)
+          b.enqueueNextFrame(proc() =
+            self.requestInteractionResponse(messageId, blockId, response))
+
+  proc renderInteraction(self: ChatHistoryView, b: var UiBuilder,
+      messageId: string, content: ChatBlock, pinned = false) =
+    b.node("chat-interaction"):
+      discard b.fillX().fillBackground().styleIndex(UiStyleIndexHeader)
+        .backendPadding(4, 0).backendGap(4, 0)
+        .flexLayout().flexDirection(FlexDirectionColumn)
+      if pinned:
+        discard b.fillY()
+      else:
+        discard b.fitY()
+      b.node("chat-interaction-header"):
+        discard b.fillX().fitY().flex(0, 0)
+        b.chatText(if content.title.len > 0: content.title else: "Request",
+          UiStyleIndexHeadingText, bold = true)
+      b.node("chat-interaction-details"):
+        discard b.fillX()
+        if pinned:
+          discard b.fillY().flex(1, 1, 0).minHeight(0).maskChildren()
+          b.scrollBox:
+            discard b.fillX().fitY()
+            b.chatText(content.text)
+        else:
+          discard b.fitY().flex(0, 0)
+          b.chatText(content.text)
+      b.node:
+        discard b.fillX().fitY().flex(0, 0)
+        self.renderInteractionActions(b, messageId, content)
+
+  proc buildChatChevron(b: var UiBuilder, nodeIndex, expanded: int) =
+    let arena = b.frame.arena
+    if arena == nil or nodeIndex < 0 or nodeIndex >= b.frame.nodes.len:
+      return
+    let node = b.frame.nodes[nodeIndex].addr
+    let inset = 2.0'f32
+    let size = nuiMath.vec2(node.size.x - inset * 2, node.size.y - inset * 2)
+    if size.x <= 0 or size.y <= 0:
+      return
+    let style = b.nodeStyle(node)
+    let origin = nuiMath.vec2(inset - style.paddingX, inset - style.paddingY)
+    let direction = if expanded != 0: nuiMath.vec2(0, 1) else: nuiMath.vec2(1, 0)
+    let color = b.nodeText(node).textColor
+    let (vertices, count) = buildChevronVertices(arena, origin, size, direction, color,
+      antialiasMeshWidth = b.antialiasMeshWidth)
+    if vertices == nil or count == 0:
+      return
+    var commands = arena[].allocEmptyArray(1, UiRenderCommand)
+    commands.add UiRenderCommand(kind: CmdRawVertices, vertexData: vertices,
+      vertexCount: count.int32, vertexCoordinatesLocal: true, color: color)
+    b.withParent(nodeIndex):
+      discard b.customRenderCommands(commands)
+
+  proc elapsedLabel(timing: ChatStepTiming, now: float64): string =
+    if timing.startedAt <= 0:
+      return "--"
+    let seconds = int(max(0.0, (if timing.finishedAt > 0: timing.finishedAt else: now) -
+      timing.startedAt))
+    if seconds >= 60: $(seconds div 60) & "m " & $(seconds mod 60) & "s"
+    else: $seconds & "s"
+
+  proc updateTimer(self: ChatHistoryView, now: float64) =
+    let second = now.int64
+    if self.activity == ChatActivityActive and second != self.lastTimerSecond:
+      self.lastTimerSecond = second
+      self.markDirty()
+
+  proc chatDisclosure(b: var UiBuilder, label: string, expanded: var bool,
+      thinking = false, status = StepUnknown, elapsed = "") =
+    b.layoutHorizontal:
+      discard b.fillX().fitY().backendGap(4).noChildHover()
+        .flexLayout().flexDirection(FlexDirectionRow).alignItems(FlexAlignCenter)
+        .alignContent(FlexContentStart)
+        .focusable({FocusTabStop, FocusActivatable}).semanticRole(SemanticButton)
+        .semanticState(if expanded: {SemanticExpanded} else: {SemanticCollapsed})
+      let id = b.currentNode.id
+      let highlighted = expanded or b.wasHovered(includeChildren = true)
+      let titleStyle = if thinking: UiStyleIndexDefaultText else: UiStyleIndexMutedText
+      var titleColor = b.themeTextStyle(titleStyle).textColor
+      if thinking and not highlighted:
+        titleColor.a *= 0.65'f32
+      if status != StepUnknown:
+        let colorStyle = case status
+          of StepPending: UiStyleIndexTerminalAnsiBlueText
+          of StepCompleted: UiStyleIndexTerminalAnsiGreenText
+          of StepFailed: UiStyleIndexTerminalAnsiRedText
+          of StepUnknown: UiStyleIndexDefaultText
+        b.node:
+          b.debugName("chat-step-status")
+          discard b.semanticHidden()
+          if b.backendType == UiBackendType.Terminal:
+            discard b.size(1, 1).flex(0, 0).textStyleIndex(int(colorStyle)).text("●")
+          else:
+            discard b.size(6, 6).flex(0, 0).fillBackground().cornerRadius(3)
+              .backgroundColor(b.themeTextStyle(colorStyle).textColor)
+      b.node:
+        b.debugName("chat-disclosure-chevron")
+        discard b.semanticHidden().flex(0, 0).textStyleIndex(int(UiStyleIndexDefaultText))
+        if thinking:
+          discard b.textColor(titleColor)
+        if b.backendType == UiBackendType.Terminal:
+          discard b.size(1, 1)
+            .text(if expanded: "▾" else: "▸")
+        else:
+          discard b.size(14, 14)
+            .deferBuild(buildChatChevron, int(expanded))
+      b.node:
+        discard b.fitY().flex(1, 1, 0).textStyleIndex(int(titleStyle)).wrapText()
+        if thinking:
+          discard b.textColor(titleColor)
+        discard b.text(label)
+      if elapsed.len > 0:
+        b.node:
+          discard b.fit().flex(0, 0).textStyleIndex(int(UiStyleIndexDefaultText))
+            .textColor(titleColor).text(elapsed)
+      if b.wasClicked() or b.wasFocusActivated():
+        b.requestFocus()
+        expanded = not expanded
+      discard b.applySemanticExpanded(id, expanded, activate = true)
+      discard b.focusHighlight()
+
+  proc renderChatBlock(self: ChatHistoryView, b: var UiBuilder,
+      message: ChatMessage, content: ChatBlock, step = false) =
+    var status = content.stepStatus
+    let timing = self.stepTimings.getOrDefault((message.id, content.id))
+    if status == StepPending and timing.finishedAt > 0:
+      status = StepCompleted
+    if step and status == StepUnknown:
+      status = if timing.startedAt > 0 and timing.finishedAt == 0: StepPending
+        else: StepCompleted
+    let elapsed = if step: timing.elapsedLabel(epochTime()) else: ""
+    if step and content.kind notin {Code, Output}:
+      var details = content
+      details.isThinking = false
+      let key = (message.id, content.id)
+      var expanded = self.expanded.getOrDefault(key, not content.initiallyCollapsed)
+      let before = expanded
+      b.chatDisclosure(if content.title.len > 0: content.title else: "Update",
+        expanded, thinking = true, status = status, elapsed = elapsed)
+      if expanded:
+        self.renderChatBlock(b, message, details)
+      if expanded != before:
+        self.expanded[key] = expanded
+        self.markDirty()
+      return
+    case content.kind
+    of Text:
+      if message.role == Assistant:
+        b.node:
+          b.debugName("chat-agent-markdown")
+          discard b.fillX().fitY()
+          b.renderMarkdown(content.text)
+      else:
+        b.chatText(content.text)
+    of Heading:
+      b.chatText(content.text, UiStyleIndexHeadingText, bold = true)
+    of Code, Output:
+      b.layoutVertical:
+        discard b.fillX().fitY().backendGap(4, 0)
+        let label = if content.title.len > 0: content.title
+          elif content.kind == Code: "Code" else: "Output"
+        let key = (message.id, content.id)
+        var expanded = self.expanded.getOrDefault(key, not content.initiallyCollapsed)
+        let before = expanded
+        b.chatDisclosure(label &
+          (if content.language.len > 0: "  /  " & content.language else: ""), expanded,
+          thinking = step or content.isThinking, status = status, elapsed = elapsed)
+        if expanded:
+          if step or content.isThinking:
+            b.layoutHorizontal:
+              discard b.fillX().fitY().gap(0)
+              b.node:
+                let indent = if b.backendType == UiBackendType.Terminal:
+                    (if status == StepUnknown: 1 else: 2)
+                  else:
+                    (if status == StepUnknown: 18 else: 28)
+                discard b.size(indent.float32, 0)
+              b.layoutVertical:
+                b.debugName("chat-thinking-output")
+                var background = b.themeStyle(
+                  if self.active: UiStyleIndexPanelActive else: UiStyleIndexPanel)[].fillColor
+                background.r *= 0.9'f32
+                background.g *= 0.9'f32
+                background.b *= 0.9'f32
+                discard b.fillX().fitY().fillBackground().backgroundColor(background)
+                  .backendPadding(8, 0)
+                b.chatText(content.text,
+                  if content.kind == Output: UiStyleIndexMutedText else: UiStyleIndexDefaultText,
+                  mono = true)
+          else:
+            b.chatText(content.text,
+              if content.kind == Output: UiStyleIndexMutedText else: UiStyleIndexDefaultText,
+              mono = true)
+        if expanded != before:
+          self.expanded[key] = expanded
+          self.markDirty()
+    of Image:
+      b.renderImage(content)
+    of Interaction:
+      self.renderInteraction(b, message.id, content)
+    of Custom:
+      if content.render != nil:
+        b.node:
+          content.render(b, content.text)
+      else:
+        b.chatText("Custom block has no renderer", UiStyleIndexErrorText)
+
+  proc renderChatRow(b: var UiBuilder, index, userData: int)
+      {.nimcall, gcsafe, raises: [].} =
+    let self = cast[ChatHistoryView](userData)
+    let row = self.rows[index]
+    let message = self.messages[row.message]
+    discard b.fitY()
+    b.pushId(message.id)
+    defer: b.popId()
+    b.layoutVertical:
+      discard b.fillX().fitY().backendPadding(8, 1).backendGap(6, 0)
+      if row.run >= 0:
+        discard b.paddingY(if b.backendType == UiBackendType.Terminal: 0 else: 4)
+      if row.content == -2:
+        let run = self.thinkingRuns[row.run]
+        var expanded = self.expandedRuns.getOrDefault(run.id, not run.completed)
+        let before = expanded
+        b.chatDisclosure((if run.completed: "Completed " else: "Working: ") &
+          $run.steps.len & (if run.steps.len == 1: " step" else: " steps"), expanded,
+          thinking = true, elapsed = self.runTimings.getOrDefault(run.id).elapsedLabel(epochTime()))
+        if expanded != before:
+          let runId = run.id
+          let open = expanded
+          b.enqueueNextFrame(proc() =
+            let anchor = self.captureViewport()
+            self.expandedRuns[runId] = open
+            self.rebuildRows(anchor))
+        return
+      if row.content == -1:
+        b.layoutHorizontal:
+          discard b.fillX().fitY().backendGap(4)
+          if self.onForkRequested != nil and message.checkpointId.len > 0:
+            if b.button("Fork"):
+              let messageIndex = row.message
+              let selectedMessage = message
+              let callback = self.onForkRequested
+              b.enqueueNextFrame(proc() =
+                callback(self, messageIndex, selectedMessage))
+          if self.onRestoreCheckpointRequested != nil and message.checkpointId.len > 0:
+            if b.button("Restore checkpoint"):
+              let messageIndex = row.message
+              let selectedMessage = message
+              let callback = self.onRestoreCheckpointRequested
+              b.enqueueNextFrame(proc() =
+                callback(self, messageIndex, selectedMessage))
+      if row.content >= 0 and row.content < message.blocks.len:
+        let content = message.blocks[row.content]
+        b.pushId(content.id)
+        if message.role == User:
+          b.node("chat-user-row"):
+            discard b.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow)
+              .justifyContent(FlexJustifyEnd)
+            let available = max(1.0'f32, b.currentNode.size.x * 0.9'f32)
+            b.layoutVertical("chat-user-message"):
+              discard b.width(available).maxWidth(available).fitY().fillBackground()
+                .styleIndex(b.themeStyleIndices.getOrDefault(
+                  "chat-user-message", UiStyleIndexSelection.uint16))
+                .backendPadding(8, 1).cornerRadius(4)
+              if content.kind == Text:
+                discard b.textStyleIndex(int(UiStyleIndexDefaultText))
+                  .wrapText().text(content.text).fitX()
+              else:
+                self.renderChatBlock(b, message, content)
+        else:
+          b.layoutVertical("chat-agent-message"):
+            discard b.fillX().fitY()
+            if row.run >= 0:
+              discard b.backendPadding(8, 1).paddingY(0)
+            self.renderChatBlock(b, message, content, step = row.run >= 0)
+        b.popId()
+
+  proc copyChat(self: ChatHistoryView): ChatHistoryView =
+    result = ChatHistoryView.new()
+    result.setMessages(self.messages)
+    for key, expanded in self.expanded:
+      result.expanded[key] = expanded
+    for key, draft in self.interactionDrafts:
+      result.interactionDrafts[key] = draft
+    result.draft = self.draft
+    result.sessions = self.sessions
+    result.sessionErrors = self.sessionErrors
+    result.sessionsLoading = self.sessionsLoading
+    result.sessionsHaveMore = self.sessionsHaveMore
+    result.sessionProviders = self.sessionProviders
+    result.newSessionLocation = self.newSessionLocation
+    result.presentationStatus = self.presentationStatus
+    result.statusMessage = self.statusMessage
+    result.activity = self.activity
+    result.managedByAgentChat = self.managedByAgentChat
+    result.sessionIdentity = self.sessionIdentity
+    result.cancelAvailable = self.cancelAvailable
+    result.usage = self.usage
+    result.onSessionsRequested = self.onSessionsRequested
+    result.onSessionCreateRequested = self.onSessionCreateRequested
+    result.onSessionCreateCancelled = self.onSessionCreateCancelled
+    result.onPromptSubmitted = self.onPromptSubmitted
+    result.onSessionSelected = self.onSessionSelected
+    result.onCancelRequested = self.onCancelRequested
+    result.onModelSelected = self.onModelSelected
+    result.onInteractionResponded = self.onInteractionResponded
+    result.onForkRequested = self.onForkRequested
+    result.onRestoreCheckpointRequested = self.onRestoreCheckpointRequested
+    result.thinkingRuns = self.thinkingRuns
+    result.expandedRuns = self.expandedRuns
+    result.stepTimings = self.stepTimings
+    result.runTimings = self.runTimings
+    result.collectRows()
+    if self.list != nil:
+      result.savedViewport = self.list.getViewportPosition()
+      result.restoreViewport = true
+      result.revealLatest = false
+
+  proc submitPrompt(self: ChatHistoryView, b: var UiBuilder) =
+    let value = self.draft.strip
+    if value.len == 0:
+      return
+    if self.onPromptSubmitted != nil:
+      let callback = self.onPromptSubmitted
+      self.draft.setLen(0)
+      self.markDirty()
+      b.enqueueNextFrame(proc() = callback(self, value))
+    else:
+      log lvlError, "Cannot submit chat prompt without a provider callback"
+
+  proc requestCancel(self: ChatHistoryView) =
+    if self.onCancelRequested == nil:
+      log lvlError, "Cannot cancel chat: no provider callback is attached"
+      return
+    self.onCancelRequested(self)
+
+  proc presentationLabel(self: ChatHistoryView): string =
+    if self.statusMessage.len > 0:
+      return self.statusMessage
+    case self.presentationStatus
+    of ChatReady: "Ready"
+    of ChatLoading: "Loading chat..."
+    of ChatDisconnected: "Disconnected"
+    of ChatFailed: "Chat provider failed"
+
+  proc sessionDescription(self: ChatHistoryView): string =
+    let title = self.sessionIdentity.sessionName.strip()
+    if title.len > 0 and title != self.sessionIdentity.sessionId:
+      return title.splitWhitespace().join(" ")
+    for message in self.messages:
+      if message.role != User:
+        continue
+      for content in message.blocks:
+        if content.kind != Text:
+          continue
+        let words = content.text.splitWhitespace()
+        if words.len == 0:
+          continue
+        for index, word in words:
+          if result.len > 0:
+            result.add " "
+          result.add word
+          if word[^1] in {'.', '!', '?'}:
+            return
+          if index == 19:
+            if words.len > 20:
+              result.add "..."
+            return
+        return
+    if self.managedByAgentChat: "New session" else: "Chat"
+
+  proc buildChatStatus(self: ChatHistoryView, b: var UiBuilder) =
+    b.layoutHorizontal:
+      b.debugName("chat-header-status")
+      discard b.fillX().fitY().flex(1, 1, 0).minWidth(0).backendGap(8, 1)
+        .flexLayout().flexDirection(FlexDirectionRow).alignItems(FlexAlignCenter)
+      b.node:
+        b.debugName("chat-header-provider")
+        let style = b.themeTextStyle(UiStyleIndexDefaultText)
+        var color = style.textColor
+        color.a *= 0.65'f32
+        discard b.fit().flex(0, 0).textStyleIndex(int(UiStyleIndexDefaultText))
+          .fontSize(if b.backendType == UiBackendType.Terminal: style.fontSize else: style.fontSize * 0.85'f32)
+          .textColor(color).text(self.sessionIdentity.providerName)
+      b.node:
+        b.debugName("chat-header-session")
+        discard b.fitY().flex(1, 1, 0).minWidth(0).maskChildren()
+          .textStyleIndex(int(UiStyleIndexDefaultText)).textFlags({UiTextFlag.Bold})
+          .text(if self.showSessions: "Sessions"
+            else: self.sessionDescription())
+      b.node:
+        b.debugName("chat-header-activity")
+        let status = if self.notice.len > 0: self.notice
+          elif self.presentationStatus != ChatReady: self.presentationLabel()
+          elif self.managedByAgentChat:
+            case self.activity
+            of ChatActivityUnknown: "Unknown"
+            of ChatActivityIdle: "Idle"
+            of ChatActivityActive: "Active"
+          else: self.presentationLabel()
+        discard b.fit().flex(0, 0).textStyleIndex(int(UiStyleIndexMutedText)).text(status)
+
+  proc formatTokens(n: int64): string =
+    if n >= 1_000_000: formatFloat(n.float / 1_000_000, ffDecimal, 1) & "M"
+    elif n >= 1000: formatFloat(n.float / 1000, ffDecimal, 1) & "k"
+    else: $n
+
+  proc contextLabel(usage: ChatUsage): string =
+    if usage.contextSize <= 0:
+      return ""
+    let percent = int(usage.contextUsed.float * 100 / usage.contextSize.float)
+    "Context: " & formatTokens(usage.contextUsed) & " / " &
+      formatTokens(usage.contextSize) & " (" & $percent & "%)"
+
+  proc creditLabel(usage: ChatUsage): string =
+    if not usage.hasCost:
+      return ""
+    "Credits: " & formatFloat(usage.cost, ffDecimal, 2) &
+      (if usage.currency.len > 0 and usage.currency != "credits": " " & usage.currency else: "")
+
+  proc chatComposerButton(b: var UiBuilder, label, source, fallback: string): bool =
+    let index = b.nodes.len
+    result = b.button("")
+    b.withParent(index):
+      b.currentNode.flags.excl DrawText
+      b.debugName("chat-" & label.toLowerAscii())
+      discard b.semanticLabel(label).noChildHover().flex(0, 0)
+      b.node:
+        discard b.textStyleIndex(int(UiStyleIndexButtonText))
+        if b.backendType == UiBackendType.Terminal or
+            not b.svg(source, 16, 16, b.themeTextStyle(UiStyleIndexButtonText).textColor):
+          discard b.fit().text(fallback)
+
+  proc alignLatestAfterLayout(b: var UiBuilder, nodeIndex, userData: int) =
+    let self = cast[ChatHistoryView](userData)
+    if not self.revealLatest or self.list == nil or self.rows.len == 0 or
+        self.list.viewportHeight <= 0:
+      return
+    self.revealLatest = false
+    if not self.atLatest():
+      let last = self.rows.high
+      self.list.setViewportPosition(last,
+        self.list.viewportHeight - self.list.itemHeight(last))
+      self.list.scrollByY(0)
+      self.markDirty()
+
+  proc buildInteractionOverlay(b: var UiBuilder, nodeIndex, userData: int) =
+    let self = cast[ChatHistoryView](userData)
+    let parent = b.frame.nodes[nodeIndex].parent
+    if parent >= 0:
+      b.frame.nodes[nodeIndex].pos.y = max(0.0'f32,
+        b.frame.nodes[parent].size.y - b.frame.nodes[nodeIndex].size.y)
+    for message in self.messages:
+      for content in message.blocks:
+        if content.kind == Interaction and content.overlay:
+          b.pushId(message.id)
+          b.pushId(content.id)
+          self.renderInteraction(b, message.id, content, pinned = true)
+          b.popId()
+          b.popId()
+          return
+
+  proc buildLatestOverlay(b: var UiBuilder, nodeIndex, userData: int) =
+    let self = cast[ChatHistoryView](userData)
+    if self.revealLatest or self.atLatest():
+      return
+    const arrowSvg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">" &
+      "<path fill=\"none\" stroke=\"white\" stroke-width=\"2\" " &
+      "stroke-linecap=\"round\" stroke-linejoin=\"round\" d=\"M12 4 V20 M5 13 L12 20 L19 13\"/></svg>"
+    let buttonIndex = b.nodes.len
+    if b.chatComposerButton("Latest", arrowSvg, "↓"):
+      b.enqueueNextFrame(proc() =
+        self.revealLatest = true
+        self.markDirty())
+    b.withParent(buttonIndex):
+      let right = if b.backendType == UiBackendType.Terminal: 2.0'f32 else: 18.0'f32
+      let bottom = if b.backendType == UiBackendType.Terminal: 1.0'f32 else: 8.0'f32
+      discard b.anchors(1, 1, 1, 1).offsets(-right, -bottom, -right, -bottom)
+        .pivot(1, 1).finishAnchors()
+
+  proc chatInputPanel(self: ChatHistoryView, b: var UiBuilder) =
+    var background = b.themeStyle(
+      if self.active: UiStyleIndexPanelActive else: UiStyleIndexPanel)[].fillColor
+    background.r += (1 - background.r) * 0.05'f32
+    background.g += (1 - background.g) * 0.05'f32
+    background.b += (1 - background.b) * 0.05'f32
+    discard b.fillX().fitY().flex(0, 0).backendGap(8).cornerRadius(4)
+      .fillBackground().backgroundColor(background).backendPadding(12, 1)
+
+  proc buildChatContent(self: ChatHistoryView, b: var UiBuilder) =
+    b.node("chat-history-body"):
+      discard b.fill().flexLayout().flexDirection(FlexDirectionColumn).backendGap(4)
+      b.node("chat-history-list"):
+        discard b.fillX().flex(1, 1, 0).maskChildren()
+        let previous = self.list
+        self.list = b.anchoredVirtualList(self.rows.len,
+          if b.backendType == UiBackendType.Terminal: 4.0'f32 else: 100.0'f32,
+          renderChatRow, cast[int](self))
+        if previous != nil and previous != self.list:
+          let position = previous.getViewportPosition()
+          self.list.setViewportPosition(position.itemIndex, position.pixelOffset)
+        if self.restoreViewport:
+          self.list.setViewportPosition(self.savedViewport.itemIndex, self.savedViewport.pixelOffset)
+          self.restoreViewport = false
+        if self.revealLatest and self.rows.len > 0:
+          # Seek directly to the last block, rather than measuring the intervening history.
+          self.list.setViewportPosition(self.rows.high, 0)
+          self.list.scrollByY(0)
+          discard b.deferBuild(alignLatestAfterLayout, cast[int](self))
+        b.node:
+          b.debugName("chat-latest-overlay")
+          discard b.anchors(0, 0, 1, 1).finishAnchors().noHover()
+          discard b.deferBuild(buildLatestOverlay, cast[int](self))
+        var overlayShown = false
+        for message in self.messages:
+          for content in message.blocks:
+            if not overlayShown and content.kind == Interaction and content.overlay:
+              b.node("chat-interaction-overlay"):
+                discard b.anchors(0, 0, 1, 1)
+                  .maxHeight(if b.backendType == UiBackendType.Terminal: 8 else: 200)
+                  .finishAnchors()
+                  .fillBackground().styleIndex(UiStyleIndexHeader).backendPadding(0)
+                  .maskChildren()
+                discard b.deferBuild(buildInteractionOverlay, cast[int](self))
+              overlayShown = true
+      b.layoutVertical("chat-composer"):
+        self.chatInputPanel(b)
+        discard b.backendGap(4).backendPadding(8, 0)
+        if self.selectionReference.len > 0 and b.button("Add selection"):
+          self.addSelectionReference()
+        b.node:
+          discard b.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow).backendGap(4)
+            .alignItems(FlexAlignCenter).alignContent(FlexContentStart)
+          var submitted = false
+          b.node:
+            discard b.fitY().flex(1, 1, 0)
+            let fieldIndex = b.nodes.len
+            submitted = b.textField(self.draft, "Send a prompt...")
+            self.promptNodeId = b.nodes[fieldIndex].id
+            b.withParent(fieldIndex):
+              discard b.fitX(false).fillX().maskChildren()
+          const sendSvg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">" &
+            "<path fill=\"none\" stroke=\"white\" stroke-width=\"2\" " &
+            "stroke-linecap=\"round\" stroke-linejoin=\"round\" d=\"M12 20 V4 M5 11 L12 4 L19 11\"/></svg>"
+          const cancelSvg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">" &
+            "<rect x=\"5\" y=\"5\" width=\"14\" height=\"14\" rx=\"2\" fill=\"white\"/></svg>"
+          if self.onPromptSubmitted != nil and
+              (b.chatComposerButton("Send", sendSvg, "↑") or submitted):
+            self.submitPrompt(b)
+          if self.cancelAvailable and self.onCancelRequested != nil and
+              b.chatComposerButton("Cancel", cancelSvg, "■"):
+            b.enqueueNextFrame(proc() = self.requestCancel())
+            self.markDirty()
+        let contextText = self.usage.contextLabel()
+        let creditText = self.usage.creditLabel()
+        if contextText.len > 0 or creditText.len > 0 or self.usage.model.len > 0:
+          b.node:
+            b.debugName("chat-usage")
+            discard b.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow).backendGap(12)
+              .alignItems(FlexAlignCenter).alignContent(FlexContentStart)
+            if contextText.len > 0:
+              b.node:
+                b.debugName("chat-usage-context")
+                discard b.fit().flex(0, 0).textStyleIndex(int(UiStyleIndexMutedText)).text(contextText)
+            if creditText.len > 0:
+              b.node:
+                b.debugName("chat-usage-credits")
+                discard b.fit().flex(0, 0).textStyleIndex(int(UiStyleIndexMutedText)).text(creditText)
+            if self.usage.model.len > 0:
+              if self.usage.models.len > 1 and self.onModelSelected != nil:
+                if b.button(self.usage.model & " ▾"):
+                  b.enqueueNextFrame(proc() =
+                    self.modelMenuOpen = not self.modelMenuOpen
+                    self.markDirty())
+              else:
+                b.node:
+                  b.debugName("chat-usage-model")
+                  discard b.fit().flex(0, 0).textStyleIndex(int(UiStyleIndexMutedText))
+                    .text(self.usage.model)
+          if self.modelMenuOpen and self.usage.models.len > 1 and self.onModelSelected != nil:
+            b.layoutVertical("chat-model-menu"):
+              discard b.fillX().fitY().flex(0, 0).backendGap(2)
+              for index, option in self.usage.models:
+                b.pushId(index.uint64)
+                let label = (if option.id == self.usage.modelId: "● " else: "  ") &
+                  (if option.name.len > 0: option.name else: option.id)
+                if b.button(label):
+                  let callback = self.onModelSelected
+                  let modelId = option.id
+                  b.enqueueNextFrame(proc() =
+                    self.modelMenuOpen = false
+                    self.markDirty()
+                    callback(self, modelId))
+                b.popId()
+
+  proc chatSessionAction(b: var UiBuilder, label: string): bool =
+    b.node:
+      b.debugName("chat-session-action")
+      discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText))
+        .cornerRadius(4).noChildHover()
+        .focusable({FocusTabStop, FocusActivatable})
+        .semanticRole(SemanticButton).semanticLabel(label)
+      if b.wasHovered() or b.isFocused():
+        discard b.fillBackground().styleIndex(UiStyleIndexMenuItemHover)
+      discard b.backendPadding(8, 0)
+        .paddingY(if b.backendType == UiBackendType.Terminal: 0 else: 2).text(label)
+      result = b.wasClicked() or b.wasFocusActivated()
+      if result:
+        b.requestFocus()
+      discard b.focusHighlight()
+
+  proc buildSessionEntries(self: ChatHistoryView, b: var UiBuilder) =
+    b.chatText("Sessions", UiStyleIndexHeadingText, bold = true)
+    if self.sessionCreationNotice.len > 0:
+      b.chatText(self.sessionCreationNotice, UiStyleIndexMutedText)
+    if self.onSessionCreateRequested != nil:
+      if self.sessionProviders.len > 0:
+        b.layoutVertical:
+          b.debugName("chat-session-creation")
+          self.chatInputPanel(b)
+          discard b.backendPadding(8, 0).backendGap(4, 0)
+            .paddingY(if b.backendType == UiBackendType.Terminal: 0 else: 4)
+          if self.newSessionProvider.len == 0:
+            b.chatText("Start a conversation", UiStyleIndexDefaultText, bold = true)
+            for index, provider in self.sessionProviders:
+              b.pushId(index.uint64)
+              if b.chatSessionAction("New session / " & provider.label):
+                self.newSessionProvider = provider.id
+                self.newSessionError = ""
+                self.markDirty()
+              b.popId()
+          else:
+            var providerLabel = self.newSessionProvider
+            for provider in self.sessionProviders:
+              if provider.id == self.newSessionProvider:
+                providerLabel = provider.label
+            b.chatText("New session / " & providerLabel, UiStyleIndexDefaultText, bold = true)
+            b.chatText("Working directory (absolute path)", UiStyleIndexMutedText)
+            b.node:
+              discard b.fillX().fitY()
+              let fieldIndex = b.nodes.len
+              discard b.textField(self.newSessionLocation, "Absolute working directory")
+              b.withParent(fieldIndex):
+                discard b.fitX(false).fillX().maskChildren()
+            if self.newSessionError.len > 0:
+              b.chatText(self.newSessionError, UiStyleIndexErrorText)
+            if not self.creatingSession and b.chatSessionAction("Create session"):
+              let callback = self.onSessionCreateRequested
+              let providerId = self.newSessionProvider
+              let location = self.newSessionLocation
+              b.enqueueNextFrame(proc() = callback(self, providerId, location))
+            if self.creatingSession:
+              b.chatText("Creating session...", UiStyleIndexMutedText)
+            if b.chatSessionAction(if self.creatingSession: "Stop waiting" else: "Cancel new session"):
+              self.cancelSessionCreation()
+    if self.onSessionsRequested != nil:
+      if b.chatSessionAction("Refresh sessions"):
+        self.sessionCreationNotice = ""
+        let callback = self.onSessionsRequested
+        b.enqueueNextFrame(proc() = callback(self, false))
+    if self.sessionsLoading:
+      b.chatText("Loading sessions...", UiStyleIndexMutedText)
+    for sourceError in self.sessionErrors:
+      b.chatText(sourceError.source & ": " & sourceError.message,
+        UiStyleIndexErrorText)
+    var groups = initOrderedTable[string, seq[ChatSessionEntry]]()
+    for session in self.sessions:
+      groups.mgetOrPut(session.source, @[]).add session
+    for source, sessions in groups:
+      b.pushId(source)
+      b.layoutVertical:
+        b.debugName("chat-session-group")
+        discard b.fillX().fitY().backendGap(2, 0)
+        if source.len > 0:
+          b.chatText(source, UiStyleIndexMutedText, bold = true)
+        for session in sessions:
+          b.pushId(session.id)
+          b.node:
+            b.debugName("chat-session-entry")
+            discard b.fillX().fitY().cornerRadius(4).noChildHover()
+              .flexLayout().flexDirection(FlexDirectionRow).alignItems(FlexAlignCenter)
+            if self.onSessionSelected != nil:
+              discard b.focusable({FocusTabStop, FocusActivatable})
+                .semanticRole(SemanticButton).semanticLabel(session.title)
+              if b.wasHovered() or b.isFocused():
+                discard b.fillBackground().styleIndex(UiStyleIndexMenuItemHover)
+            discard b.backendPadding(8, 0).backendGap(8, 1)
+              .paddingY(if b.backendType == UiBackendType.Terminal: 0 else: 2)
+            b.node:
+              b.debugName("chat-session-title")
+              discard b.fitY().flex(1, 1, 0).minWidth(0).maskChildren()
+                .textStyleIndex(int(UiStyleIndexDefaultText))
+                .text(session.title.splitWhitespace().join(" "))
+            if session.updatedAt > 0:
+              b.node:
+                b.debugName("chat-session-time")
+                var color = b.themeTextStyle(UiStyleIndexMutedText).textColor
+                color.a *= 0.7'f32
+                discard b.fit().flex(0, 0).textStyleIndex(int(UiStyleIndexMutedText))
+                  .textColor(color)
+                  .text(fromUnix(session.updatedAt.int64).local.format("yyyy-MM-dd HH:mm"))
+            if self.onSessionSelected != nil:
+              if b.wasClicked() or b.wasFocusActivated():
+                b.requestFocus()
+                let sessionId = session.id
+                let callback = self.onSessionSelected
+                b.enqueueNextFrame(proc() =
+                  self.cancelSessionCreation()
+                  self.showSessions = false
+                  self.markDirty()
+                  callback(self, sessionId))
+              discard b.focusHighlight()
+          b.popId()
+      b.popId()
+    if not self.sessionsLoading and self.sessions.len == 0 and
+        self.sessionErrors.len == 0:
+      b.chatText("No sessions are available.", UiStyleIndexMutedText)
+    if self.sessionsHaveMore and self.onSessionsRequested != nil:
+      if b.chatSessionAction(if self.sessionsLoading: "Loading more..." else: "Load more"):
+        if not self.sessionsLoading:
+          let callback = self.onSessionsRequested
+          b.enqueueNextFrame(proc() = callback(self, true))
+
+  proc buildSessionList(self: ChatHistoryView, b: var UiBuilder) =
+    b.node("chat-session-list"):
+      discard b.fill()
+      b.scrollBox:
+        discard b.fillX().fitY()
+        b.layoutVertical:
+          let scrollbarWidth = if b.backendType == UiBackendType.Terminal: 1.0'f32 else: 10.0'f32
+          discard b.anchorsX(0, 1).offsetsX(0, -scrollbarWidth).finishAnchors()
+            .fitY().backendGap(4, 0)
+          self.buildSessionEntries(b)
+
+  proc buildChatHeader(self: ChatHistoryView, b: var UiBuilder) =
+    discard b.flexLayout().flexDirection(FlexDirectionRow).alignItems(FlexAlignCenter)
+    const backSvg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">" &
+      "<path fill=\"none\" stroke=\"white\" stroke-width=\"2\" " &
+      "stroke-linecap=\"round\" stroke-linejoin=\"round\" d=\"M20 12 H4 M11 5 L4 12 L11 19\"/></svg>"
+    if b.chatComposerButton("Sessions", backSvg, "←"):
+      if self.showSessions:
+        self.cancelSessionCreation()
+      self.showSessions = not self.showSessions
+      self.markDirty()
+      if self.showSessions and self.onSessionsRequested != nil:
+        let callback = self.onSessionsRequested
+        b.enqueueNextFrame(proc() = callback(self, false))
+    self.buildChatStatus(b)
+
+  proc renderChatHistory(self: ChatHistoryView, b: var UiBuilder) =
+    self.resetDirty()
+    let layout = getServiceChecked(LayoutService)
+    b.viewPanel("chat-history", self.active, true,
+        getServiceChecked(ConfigService).runtime,
+        ViewPanelOptions().withViewActions(layout, self)):
+      self.buildChatHeader(b)
+    do:
+      if self.showSessions:
+        self.buildSessionList(b)
+      else:
+        self.buildChatContent(b)
+      if b.wasClicked(includeChildren = true):
+        layout.tryActivateView(self)
+
+  proc chatHistorySaveState(self: ChatHistoryView): JsonNode =
+    result = %*{"kind": "chat-history", "id": self.id.toJson}
+    if self.managedByAgentChat:
+      result["agentChat"] = %*{
+        "providerId": self.sessionIdentity.providerId,
+        "sessionId": self.sessionIdentity.sessionId,
+        "location": self.sessionIdentity.location,
+        "context": self.sessionIdentity.context}
+      result["agentChat"]["providerName"] = %self.sessionIdentity.providerName
+      result["agentChat"]["sessionName"] = %self.sessionIdentity.sessionName
+
+  proc restoreChatHistory(config: JsonNode): ChatHistoryView {.raises: [ValueError].} =
+    result = ChatHistoryView.new()
+    if config.hasKey("id"):
+      result.mId = config["id"].jsonTo(Id)
+    if config.hasKey("agentChat"):
+      let saved = config["agentChat"]
+      if saved.kind != JObject:
+        raise newException(ValueError, "Invalid agent chat session state")
+      for key in ["providerId", "sessionId", "location", "context"]:
+        if not saved.hasKey(key) or saved[key].kind != JString:
+          raise newException(ValueError, "Invalid agent chat session identity")
+      result.managedByAgentChat = true
+      result.sessionIdentity = ChatSessionIdentity(
+        providerId: saved["providerId"].getStr,
+        sessionId: saved["sessionId"].getStr,
+        location: saved["location"].getStr,
+        context: saved["context"].getStr,
+        providerName: saved{"providerName"}.getStr,
+        sessionName: saved{"sessionName"}.getStr)
+      if (result.sessionIdentity.providerId.len == 0) !=
+          (result.sessionIdentity.sessionId.len == 0):
+        raise newException(ValueError, "Incomplete agent chat session identity")
+
+  proc chatHistoryNew(): ChatHistoryView =
+    result = ChatHistoryView()
+    result.initView()
+    result.getEventHandlersImpl = proc(self: View,
+        inject: Table[string, EventHandler]): seq[EventHandler] =
+      let history = self.ChatHistoryView
+      let platform = getServiceChecked(PlatformService).platform
+      if history.showSessions or history.promptNodeId == noneNodeId() or
+          platform.nui.focusedNode != history.promptNodeId:
+        return @[]
+      if history.inputHandler == nil:
+        let settings = ConfigStore.new("chat-history-input", "", settings = %%*{
+          "input.chat-history.consume-all-input": true})
+        let config = EventHandlerConfig(context: "chat-history", settings: settings)
+        assignEventHandler(history.inputHandler, config):
+          discard
+      @[history.inputHandler]
+    result.renderNuiImpl = proc(self: View, b: var UiBuilder) =
+      self.ChatHistoryView.renderChatHistory(b)
+    result.checkDirtyImpl = proc(self: View) =
+      let history = self.ChatHistoryView
+      history.updateTimer(epochTime())
+      let layout = getService(LayoutService)
+      if layout.isSome:
+        self.ChatHistoryView.updateSelectionReference(layout.get)
+    result.kindImpl = proc(self: View): string = "chat-history"
+    result.descImpl = proc(self: View): string = self.display()
+    result.displayImpl = proc(self: View): string = "Chat " & $self.id2
+    result.copyImpl = proc(self: View): View = self.ChatHistoryView.copyChat()
+    result.saveLayoutImpl = proc(self: View, discarded: HashSet[Id]): JsonNode =
+      %*{"id": self.id.toJson}
+    result.saveStateImpl = proc(self: View): JsonNode =
+      self.ChatHistoryView.chatHistorySaveState()
+
+  proc chatHistoryToggle() =
+    let layout = getServiceChecked(LayoutService)
+    let view = getChatHistoryView()
+    if layout.isViewVisible(view):
+      layout.closeView(view, keepHidden = false, restoreHidden = false)
+    else:
+      let root = layout.rootLayout()
+      let slot = if root of Layout and "small-right" in root.Layout.slots:
+        "#small-right" else: ""
+      layout.addView(view, slot = slot, focus = true)
+
+  proc chatHistoryNewView() =
+    let layout = getServiceChecked(LayoutService)
+    let current = getChatHistoryView()
+    if layout.isViewVisible(current):
+      layout.addView(ChatHistoryView.new(), focus = true)
+    else:
+      layout.addView(ChatHistoryView.new(), focus = true)
+
+  proc chatHistorySessions() =
+    let view = getChatHistoryView()
+    view.showSessions = true
+    if view.onSessionsRequested != nil:
+      view.onSessionsRequested(view, false)
+    view.markDirty()
+    getServiceChecked(LayoutService).showView(view, focus = true)
+
+  include generated/chat_history_commands
+
+  proc init_module_chat_history*() {.cdecl, exportc, dynlib.} =
+    let services = getServices()
+    let view = ChatHistoryView.new()
+    {.cast(gcsafe).}:
+      gChatHistoryView = view
+    services.getServiceChecked(LayoutService).addViewFactory "chat-history",
+      proc(config: JsonNode): View {.raises: [ValueError].} =
+        restoreChatHistory(config)
+    registerCommands(services.getServiceChecked(CommandService))

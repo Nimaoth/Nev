@@ -28,62 +28,70 @@ when not defined(useDynlib):
   import "../modules/layout/layout.nim"
   import "../modules/profiler.nim"
   import "../modules/sdl_platform/sdl_platform.nim"
-  import "../modules/terminal_platform/terminal_platform.nim"
-  import "../modules/command_server.nim"
-  import "../modules/stats.nim"
-  import "../modules/plugin_service.nim"
-  import "../modules/command_component.nim"
-  import "../modules/file_previewer.nim"
-  import "../modules/language_component.nim"
-  import "../modules/data_previewer.nim"
-  import "../modules/decoration_component.nim"
   import "../modules/language_server_list.nim"
   import "../modules/language_server_component.nim"
+  import "../modules/language_component.nim"
+  import "../modules/language_server_document_completion.nim"
+  import "../modules/command_component.nim"
+  import "../modules/undo_tree.nim"
+  import "../modules/hover_component.nim"
+  import "../modules/file_previewer.nim"
+  import "../modules/data_previewer.nim"
+  import "../modules/decoration_component.nim"
   import "../modules/language_server_command_line.nim"
   import "../modules/register.nim"
   import "../modules/command_line.nim"
   import "../modules/search_component.nim"
   import "../modules/selector_popup/selector_popup.nim"
-  import "../modules/terminal/terminal.nim"
-  import "../modules/completion.nim"
-  import "../modules/completion_provider_snippet.nim"
-  import "../modules/hover_component.nim"
   import "../modules/treesitter_component.nim"
-  import "../modules/contextline_component.nim"
-  import "../modules/workspace_edit.nim"
-  import "../modules/snippet_component.nim"
-  import "../modules/formatting_component.nim"
-  import "../modules/completion_provider_document.nim"
-  import "../modules/completion_provider_lsp.nim"
   import "../modules/inlay_hint_component.nim"
-  import "../modules/toast.nim"
-  import "../modules/text/text.nim"
-  import "../modules/render_view.nim"
-  import "../modules/plugin_system_wasm/plugin_system_wasm.nim"
-  import "../modules/language_server_document_completion.nim"
-  import "../modules/undo_tree.nim"
-  import "../modules/language_server_paths.nim"
-  import "../modules/angelscript_formatter.nim"
-  import "../modules/file_explorer.nim"
   import "../modules/debugger/debugger.nim"
   import "../modules/language_server_ctags.nim"
   import "../modules/language_server_regex.nim"
+  import "../modules/workspace_edit.nim"
+  import "../modules/toast.nim"
   import "../modules/language_server_lsp/language_server_lsp.nim"
   import "../modules/language_server_nimony.nim"
+  import "../modules/stats.nim"
   import "../modules/dashboard.nim"
-  import "../modules/vcs_git.nim"
   import "../modules/vcs_perforce.nim"
+  import "../modules/image_cache.nim"
+  import "../modules/markdown_renderer.nim"
+  import "../modules/chat_history.nim"
+  import "../modules/agent_chat.nim"
+  import "../modules/agent_chat_acp.nim"
   import "../modules/language_server_ue_cpp.nim"
+  import "../modules/terminal/terminal.nim"
   import "../modules/language_server_ue_as.nim"
   import "../modules/lsp_server.nim"
-  import "../modules/vim.nim"
+  import "../modules/opencode_selection.nim"
   import "../modules/log_terminal.nim"
+  import "../modules/snippet_component.nim"
   import "../modules/markdown_component.nim"
-  import "../modules/vcs_commands.nim"
+  import "../modules/plugin_service.nim"
   import "../modules/unsaved_saver.nim"
   import "../modules/toolbar.nim"
   import "../modules/app/app.nim"
   import "../modules/image.nim"
+  import "../modules/terminal_platform/terminal_platform.nim"
+  import "../modules/command_server.nim"
+  import "../modules/completion.nim"
+  import "../modules/completion_provider_snippet.nim"
+  import "../modules/contextline_component.nim"
+  import "../modules/formatting_component.nim"
+  import "../modules/completion_provider_document.nim"
+  import "../modules/completion_provider_lsp.nim"
+  import "../modules/text/text.nim"
+  import "../modules/render_view.nim"
+  import "../modules/plugin_system_wasm/plugin_system_wasm.nim"
+  import "../modules/opencode_provider.nim"
+  import "../modules/language_server_paths.nim"
+  import "../modules/angelscript_formatter.nim"
+  import "../modules/file_explorer.nim"
+  import "../modules/vcs_git.nim"
+  import "../modules/vim.nim"
+  import "../modules/chat_demo_provider.nim"
+  import "../modules/vcs_commands.nim"
   import "../modules/builds.nim"
   import "../modules/git_ui.nim"
 
@@ -113,124 +121,140 @@ proc initModules*() =
   when declared(init_module_layout): init_module_layout()
   when declared(init_module_profiler): init_module_profiler()
   when declared(init_module_sdl_platform): init_module_sdl_platform()
-  when declared(init_module_terminal_platform): init_module_terminal_platform()
-  when declared(init_module_command_server): init_module_command_server()
-  when declared(init_module_stats): init_module_stats()
-  when declared(init_module_plugin_service): init_module_plugin_service()
-  when declared(init_module_command_component): init_module_command_component()
-  when declared(init_module_file_previewer): init_module_file_previewer()
-  when declared(init_module_language_component): init_module_language_component()
-  when declared(init_module_data_previewer): init_module_data_previewer()
-  when declared(init_module_decoration_component): init_module_decoration_component()
   when declared(init_module_language_server_list): init_module_language_server_list()
   when declared(init_module_language_server_component): init_module_language_server_component()
+  when declared(init_module_language_component): init_module_language_component()
+  when declared(init_module_language_server_document_completion): init_module_language_server_document_completion()
+  when declared(init_module_command_component): init_module_command_component()
+  when declared(init_module_undo_tree): init_module_undo_tree()
+  when declared(init_module_hover_component): init_module_hover_component()
+  when declared(init_module_file_previewer): init_module_file_previewer()
+  when declared(init_module_data_previewer): init_module_data_previewer()
+  when declared(init_module_decoration_component): init_module_decoration_component()
   when declared(init_module_language_server_command_line): init_module_language_server_command_line()
   when declared(init_module_register): init_module_register()
   when declared(init_module_command_line): init_module_command_line()
   when declared(init_module_search_component): init_module_search_component()
   when declared(init_module_selector_popup): init_module_selector_popup()
-  when declared(init_module_terminal): init_module_terminal()
-  when declared(init_module_completion): init_module_completion()
-  when declared(init_module_completion_provider_snippet): init_module_completion_provider_snippet()
-  when declared(init_module_hover_component): init_module_hover_component()
   when declared(init_module_treesitter_component): init_module_treesitter_component()
-  when declared(init_module_contextline_component): init_module_contextline_component()
-  when declared(init_module_workspace_edit): init_module_workspace_edit()
-  when declared(init_module_snippet_component): init_module_snippet_component()
-  when declared(init_module_formatting_component): init_module_formatting_component()
-  when declared(init_module_completion_provider_document): init_module_completion_provider_document()
-  when declared(init_module_completion_provider_lsp): init_module_completion_provider_lsp()
   when declared(init_module_inlay_hint_component): init_module_inlay_hint_component()
-  when declared(init_module_toast): init_module_toast()
-  when declared(init_module_text): init_module_text()
-  when declared(init_module_render_view): init_module_render_view()
-  when declared(init_module_plugin_system_wasm): init_module_plugin_system_wasm()
-  when declared(init_module_language_server_document_completion): init_module_language_server_document_completion()
-  when declared(init_module_undo_tree): init_module_undo_tree()
-  when declared(init_module_language_server_paths): init_module_language_server_paths()
-  when declared(init_module_angelscript_formatter): init_module_angelscript_formatter()
-  when declared(init_module_file_explorer): init_module_file_explorer()
   when declared(init_module_debugger): init_module_debugger()
   when declared(init_module_language_server_ctags): init_module_language_server_ctags()
   when declared(init_module_language_server_regex): init_module_language_server_regex()
+  when declared(init_module_workspace_edit): init_module_workspace_edit()
+  when declared(init_module_toast): init_module_toast()
   when declared(init_module_language_server_lsp): init_module_language_server_lsp()
   when declared(init_module_language_server_nimony): init_module_language_server_nimony()
+  when declared(init_module_stats): init_module_stats()
   when declared(init_module_dashboard): init_module_dashboard()
-  when declared(init_module_vcs_git): init_module_vcs_git()
   when declared(init_module_vcs_perforce): init_module_vcs_perforce()
+  when declared(init_module_image_cache): init_module_image_cache()
+  when declared(init_module_markdown_renderer): init_module_markdown_renderer()
+  when declared(init_module_chat_history): init_module_chat_history()
+  when declared(init_module_agent_chat): init_module_agent_chat()
+  when declared(init_module_agent_chat_acp): init_module_agent_chat_acp()
   when declared(init_module_language_server_ue_cpp): init_module_language_server_ue_cpp()
+  when declared(init_module_terminal): init_module_terminal()
   when declared(init_module_language_server_ue_as): init_module_language_server_ue_as()
   when declared(init_module_lsp_server): init_module_lsp_server()
-  when declared(init_module_vim): init_module_vim()
+  when declared(init_module_opencode_selection): init_module_opencode_selection()
   when declared(init_module_log_terminal): init_module_log_terminal()
+  when declared(init_module_snippet_component): init_module_snippet_component()
   when declared(init_module_markdown_component): init_module_markdown_component()
-  when declared(init_module_vcs_commands): init_module_vcs_commands()
+  when declared(init_module_plugin_service): init_module_plugin_service()
   when declared(init_module_unsaved_saver): init_module_unsaved_saver()
   when declared(init_module_toolbar): init_module_toolbar()
   when declared(init_module_app): init_module_app()
   when declared(init_module_image): init_module_image()
+  when declared(init_module_terminal_platform): init_module_terminal_platform()
+  when declared(init_module_command_server): init_module_command_server()
+  when declared(init_module_completion): init_module_completion()
+  when declared(init_module_completion_provider_snippet): init_module_completion_provider_snippet()
+  when declared(init_module_contextline_component): init_module_contextline_component()
+  when declared(init_module_formatting_component): init_module_formatting_component()
+  when declared(init_module_completion_provider_document): init_module_completion_provider_document()
+  when declared(init_module_completion_provider_lsp): init_module_completion_provider_lsp()
+  when declared(init_module_text): init_module_text()
+  when declared(init_module_render_view): init_module_render_view()
+  when declared(init_module_plugin_system_wasm): init_module_plugin_system_wasm()
+  when declared(init_module_opencode_provider): init_module_opencode_provider()
+  when declared(init_module_language_server_paths): init_module_language_server_paths()
+  when declared(init_module_angelscript_formatter): init_module_angelscript_formatter()
+  when declared(init_module_file_explorer): init_module_file_explorer()
+  when declared(init_module_vcs_git): init_module_vcs_git()
+  when declared(init_module_vim): init_module_vim()
+  when declared(init_module_chat_demo_provider): init_module_chat_demo_provider()
+  when declared(init_module_vcs_commands): init_module_vcs_commands()
   when declared(init_module_builds): init_module_builds()
   when declared(init_module_git_ui): init_module_git_ui()
 
 proc shutdownModules*() =
   when declared(shutdown_module_git_ui): shutdown_module_git_ui()
   when declared(shutdown_module_builds): shutdown_module_builds()
+  when declared(shutdown_module_vcs_commands): shutdown_module_vcs_commands()
+  when declared(shutdown_module_chat_demo_provider): shutdown_module_chat_demo_provider()
+  when declared(shutdown_module_vim): shutdown_module_vim()
+  when declared(shutdown_module_vcs_git): shutdown_module_vcs_git()
+  when declared(shutdown_module_file_explorer): shutdown_module_file_explorer()
+  when declared(shutdown_module_angelscript_formatter): shutdown_module_angelscript_formatter()
+  when declared(shutdown_module_language_server_paths): shutdown_module_language_server_paths()
+  when declared(shutdown_module_opencode_provider): shutdown_module_opencode_provider()
+  when declared(shutdown_module_plugin_system_wasm): shutdown_module_plugin_system_wasm()
+  when declared(shutdown_module_render_view): shutdown_module_render_view()
+  when declared(shutdown_module_text): shutdown_module_text()
+  when declared(shutdown_module_completion_provider_lsp): shutdown_module_completion_provider_lsp()
+  when declared(shutdown_module_completion_provider_document): shutdown_module_completion_provider_document()
+  when declared(shutdown_module_formatting_component): shutdown_module_formatting_component()
+  when declared(shutdown_module_contextline_component): shutdown_module_contextline_component()
+  when declared(shutdown_module_completion_provider_snippet): shutdown_module_completion_provider_snippet()
+  when declared(shutdown_module_completion): shutdown_module_completion()
+  when declared(shutdown_module_command_server): shutdown_module_command_server()
+  when declared(shutdown_module_terminal_platform): shutdown_module_terminal_platform()
   when declared(shutdown_module_image): shutdown_module_image()
   when declared(shutdown_module_app): shutdown_module_app()
   when declared(shutdown_module_toolbar): shutdown_module_toolbar()
   when declared(shutdown_module_unsaved_saver): shutdown_module_unsaved_saver()
-  when declared(shutdown_module_vcs_commands): shutdown_module_vcs_commands()
+  when declared(shutdown_module_plugin_service): shutdown_module_plugin_service()
   when declared(shutdown_module_markdown_component): shutdown_module_markdown_component()
+  when declared(shutdown_module_snippet_component): shutdown_module_snippet_component()
   when declared(shutdown_module_log_terminal): shutdown_module_log_terminal()
-  when declared(shutdown_module_vim): shutdown_module_vim()
+  when declared(shutdown_module_opencode_selection): shutdown_module_opencode_selection()
   when declared(shutdown_module_lsp_server): shutdown_module_lsp_server()
   when declared(shutdown_module_language_server_ue_as): shutdown_module_language_server_ue_as()
+  when declared(shutdown_module_terminal): shutdown_module_terminal()
   when declared(shutdown_module_language_server_ue_cpp): shutdown_module_language_server_ue_cpp()
+  when declared(shutdown_module_agent_chat_acp): shutdown_module_agent_chat_acp()
+  when declared(shutdown_module_agent_chat): shutdown_module_agent_chat()
+  when declared(shutdown_module_chat_history): shutdown_module_chat_history()
+  when declared(shutdown_module_markdown_renderer): shutdown_module_markdown_renderer()
+  when declared(shutdown_module_image_cache): shutdown_module_image_cache()
   when declared(shutdown_module_vcs_perforce): shutdown_module_vcs_perforce()
-  when declared(shutdown_module_vcs_git): shutdown_module_vcs_git()
   when declared(shutdown_module_dashboard): shutdown_module_dashboard()
+  when declared(shutdown_module_stats): shutdown_module_stats()
   when declared(shutdown_module_language_server_nimony): shutdown_module_language_server_nimony()
   when declared(shutdown_module_language_server_lsp): shutdown_module_language_server_lsp()
+  when declared(shutdown_module_toast): shutdown_module_toast()
+  when declared(shutdown_module_workspace_edit): shutdown_module_workspace_edit()
   when declared(shutdown_module_language_server_regex): shutdown_module_language_server_regex()
   when declared(shutdown_module_language_server_ctags): shutdown_module_language_server_ctags()
   when declared(shutdown_module_debugger): shutdown_module_debugger()
-  when declared(shutdown_module_file_explorer): shutdown_module_file_explorer()
-  when declared(shutdown_module_angelscript_formatter): shutdown_module_angelscript_formatter()
-  when declared(shutdown_module_language_server_paths): shutdown_module_language_server_paths()
-  when declared(shutdown_module_undo_tree): shutdown_module_undo_tree()
-  when declared(shutdown_module_language_server_document_completion): shutdown_module_language_server_document_completion()
-  when declared(shutdown_module_plugin_system_wasm): shutdown_module_plugin_system_wasm()
-  when declared(shutdown_module_render_view): shutdown_module_render_view()
-  when declared(shutdown_module_text): shutdown_module_text()
-  when declared(shutdown_module_toast): shutdown_module_toast()
   when declared(shutdown_module_inlay_hint_component): shutdown_module_inlay_hint_component()
-  when declared(shutdown_module_completion_provider_lsp): shutdown_module_completion_provider_lsp()
-  when declared(shutdown_module_completion_provider_document): shutdown_module_completion_provider_document()
-  when declared(shutdown_module_formatting_component): shutdown_module_formatting_component()
-  when declared(shutdown_module_snippet_component): shutdown_module_snippet_component()
-  when declared(shutdown_module_workspace_edit): shutdown_module_workspace_edit()
-  when declared(shutdown_module_contextline_component): shutdown_module_contextline_component()
   when declared(shutdown_module_treesitter_component): shutdown_module_treesitter_component()
-  when declared(shutdown_module_hover_component): shutdown_module_hover_component()
-  when declared(shutdown_module_completion_provider_snippet): shutdown_module_completion_provider_snippet()
-  when declared(shutdown_module_completion): shutdown_module_completion()
-  when declared(shutdown_module_terminal): shutdown_module_terminal()
   when declared(shutdown_module_selector_popup): shutdown_module_selector_popup()
   when declared(shutdown_module_search_component): shutdown_module_search_component()
   when declared(shutdown_module_command_line): shutdown_module_command_line()
   when declared(shutdown_module_register): shutdown_module_register()
   when declared(shutdown_module_language_server_command_line): shutdown_module_language_server_command_line()
-  when declared(shutdown_module_language_server_component): shutdown_module_language_server_component()
-  when declared(shutdown_module_language_server_list): shutdown_module_language_server_list()
   when declared(shutdown_module_decoration_component): shutdown_module_decoration_component()
   when declared(shutdown_module_data_previewer): shutdown_module_data_previewer()
-  when declared(shutdown_module_language_component): shutdown_module_language_component()
   when declared(shutdown_module_file_previewer): shutdown_module_file_previewer()
+  when declared(shutdown_module_hover_component): shutdown_module_hover_component()
+  when declared(shutdown_module_undo_tree): shutdown_module_undo_tree()
   when declared(shutdown_module_command_component): shutdown_module_command_component()
-  when declared(shutdown_module_plugin_service): shutdown_module_plugin_service()
-  when declared(shutdown_module_stats): shutdown_module_stats()
-  when declared(shutdown_module_command_server): shutdown_module_command_server()
-  when declared(shutdown_module_terminal_platform): shutdown_module_terminal_platform()
+  when declared(shutdown_module_language_server_document_completion): shutdown_module_language_server_document_completion()
+  when declared(shutdown_module_language_component): shutdown_module_language_component()
+  when declared(shutdown_module_language_server_component): shutdown_module_language_server_component()
+  when declared(shutdown_module_language_server_list): shutdown_module_language_server_list()
   when declared(shutdown_module_sdl_platform): shutdown_module_sdl_platform()
   when declared(shutdown_module_profiler): shutdown_module_profiler()
   when declared(shutdown_module_layout): shutdown_module_layout()
@@ -283,62 +307,70 @@ proc loadModulesDynamically*(loadModule: proc(name: string) {.raises: [].}) =
   loadModule("layout")
   loadModule("profiler")
   loadModule("sdl_platform")
-  loadModule("terminal_platform")
-  loadModule("command_server")
-  loadModule("stats")
-  loadModule("plugin_service")
-  loadModule("command_component")
-  loadModule("file_previewer")
-  loadModule("language_component")
-  loadModule("data_previewer")
-  loadModule("decoration_component")
   loadModule("language_server_list")
   loadModule("language_server_component")
+  loadModule("language_component")
+  loadModule("language_server_document_completion")
+  loadModule("command_component")
+  loadModule("undo_tree")
+  loadModule("hover_component")
+  loadModule("file_previewer")
+  loadModule("data_previewer")
+  loadModule("decoration_component")
   loadModule("language_server_command_line")
   loadModule("register")
   loadModule("command_line")
   loadModule("search_component")
   loadModule("selector_popup")
-  loadModule("terminal")
-  loadModule("completion")
-  loadModule("completion_provider_snippet")
-  loadModule("hover_component")
   loadModule("treesitter_component")
-  loadModule("contextline_component")
-  loadModule("workspace_edit")
-  loadModule("snippet_component")
-  loadModule("formatting_component")
-  loadModule("completion_provider_document")
-  loadModule("completion_provider_lsp")
   loadModule("inlay_hint_component")
-  loadModule("toast")
-  loadModule("text")
-  loadModule("render_view")
-  loadModule("plugin_system_wasm")
-  loadModule("language_server_document_completion")
-  loadModule("undo_tree")
-  loadModule("language_server_paths")
-  loadModule("angelscript_formatter")
-  loadModule("file_explorer")
   loadModule("debugger")
   loadModule("language_server_ctags")
   loadModule("language_server_regex")
+  loadModule("workspace_edit")
+  loadModule("toast")
   loadModule("language_server_lsp")
   loadModule("language_server_nimony")
+  loadModule("stats")
   loadModule("dashboard")
-  loadModule("vcs_git")
   loadModule("vcs_perforce")
+  loadModule("image_cache")
+  loadModule("markdown_renderer")
+  loadModule("chat_history")
+  loadModule("agent_chat")
+  loadModule("agent_chat_acp")
   loadModule("language_server_ue_cpp")
+  loadModule("terminal")
   loadModule("language_server_ue_as")
   loadModule("lsp_server")
-  loadModule("vim")
+  loadModule("opencode_selection")
   loadModule("log_terminal")
+  loadModule("snippet_component")
   loadModule("markdown_component")
-  loadModule("vcs_commands")
+  loadModule("plugin_service")
   loadModule("unsaved_saver")
   loadModule("toolbar")
   loadModule("app")
   loadModule("image")
+  loadModule("terminal_platform")
+  loadModule("command_server")
+  loadModule("completion")
+  loadModule("completion_provider_snippet")
+  loadModule("contextline_component")
+  loadModule("formatting_component")
+  loadModule("completion_provider_document")
+  loadModule("completion_provider_lsp")
+  loadModule("text")
+  loadModule("render_view")
+  loadModule("plugin_system_wasm")
+  loadModule("opencode_provider")
+  loadModule("language_server_paths")
+  loadModule("angelscript_formatter")
+  loadModule("file_explorer")
+  loadModule("vcs_git")
+  loadModule("vim")
+  loadModule("chat_demo_provider")
+  loadModule("vcs_commands")
   loadModule("builds")
   loadModule("git_ui")
 
