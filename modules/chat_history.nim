@@ -4,7 +4,8 @@ import service, view
 import input_handler/input_handler
 from nuigi import UiBuilder, UiImageId, UiNodeId
 from nuigi/widgets/anchored_virtuallist import UiAnchoredVirtualListStorage, UiListViewportPosition
-from nuigi/widgets/textfield import TextBoxFillX, TextBoxFitY, TextBoxWrap
+from nuigi/widgets/textfield import TextBoxEnterBehavior, TextBoxResult,
+  TextBoxFillX, TextBoxFitY, TextBoxWrap
 
 const currentSourcePath2 = currentSourcePath()
 include module_base
@@ -1396,6 +1397,7 @@ when implModule:
   proc buildChatContent(self: ChatHistoryView, b: var UiBuilder) =
     b.node("chat-history-body"):
       discard b.fill().flexLayout().flexDirection(FlexDirectionColumn).backendGap(4)
+      var interactionOverlay = -1
       b.node("chat-history-list"):
         discard b.fillX().flex(1, 1, 0).maskChildren()
         let previous = self.list
@@ -1417,18 +1419,16 @@ when implModule:
           b.debugName("chat-latest-overlay")
           discard b.anchors(0, 0, 1, 1).finishAnchors().noHover()
           discard b.deferBuild(buildLatestOverlay, cast[int](self))
-        var overlayShown = false
         for message in self.messages:
           for content in message.blocks:
-            if not overlayShown and content.kind == Interaction and content.overlay:
+            if interactionOverlay < 0 and content.kind == Interaction and content.overlay:
               b.node("chat-interaction-overlay"):
+                interactionOverlay = b.currentNodeIndex
                 discard b.anchors(0, 0, 1, 1)
                   .maxHeight(if b.backendType == UiBackendType.Terminal: 8 else: 200)
                   .finishAnchors()
                   .fillBackground().styleIndex(UiStyleIndexHeader).backendPadding(0)
                   .maskChildren()
-                discard b.deferBuild(buildInteractionOverlay, cast[int](self))
-              overlayShown = true
       b.layoutVertical("chat-composer"):
         self.chatInputPanel(b)
         discard b.backendGap(4).backendPadding(8, 0)
@@ -1437,11 +1437,13 @@ when implModule:
         b.node:
           discard b.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow).backendGap(4)
             .alignItems(FlexAlignCenter).alignContent(FlexContentStart)
+          var submitted = false
           b.node:
             discard b.fitY().flex(1, 1, 0)
             let fieldIndex = b.nodes.len
-            discard b.textBox(self.draft, "Send a prompt...",
-              flags = {TextBoxWrap, TextBoxFillX, TextBoxFitY})
+            submitted = b.textBox(self.draft, "Send a prompt...",
+              flags = {TextBoxWrap, TextBoxFillX, TextBoxFitY},
+              enterBehavior = TextBoxEnterBehavior.Submit) == TextBoxResult.Submitted
             self.promptNodeId = b.nodes[fieldIndex].id
             b.withParent(fieldIndex):
               discard b.fitX(false).fillX().maskChildren()
@@ -1450,7 +1452,8 @@ when implModule:
             "stroke-linecap=\"round\" stroke-linejoin=\"round\" d=\"M12 20 V4 M5 11 L12 4 L19 11\"/></svg>"
           const cancelSvg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">" &
             "<rect x=\"5\" y=\"5\" width=\"14\" height=\"14\" rx=\"2\" fill=\"white\"/></svg>"
-          if self.onPromptSubmitted != nil and b.chatComposerButton("Send", sendSvg, "↑"):
+          if self.onPromptSubmitted != nil and
+              (b.chatComposerButton("Send", sendSvg, "↑") or submitted):
             self.submitPrompt(b)
           if self.cancelAvailable and self.onCancelRequested != nil and
               b.chatComposerButton("Cancel", cancelSvg, "■"):
@@ -1497,6 +1500,10 @@ when implModule:
                     self.markDirty()
                     callback(self, modelId))
                 b.popId()
+      # The wrapped prompt reflows the list during its deferred build.
+      if interactionOverlay >= 0:
+        b.withParent(interactionOverlay):
+          discard b.deferBuild(buildInteractionOverlay, cast[int](self))
 
   proc chatSessionAction(b: var UiBuilder, label: string): bool =
     b.node:

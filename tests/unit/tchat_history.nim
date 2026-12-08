@@ -90,7 +90,7 @@ suite "Chat history":
     check history.getEventHandlers(initTable[string, EventHandler]()).len == 0
     var focused = false
     for node in b.frame.nodes:
-      if node.debugName == "textfield":
+      if node.debugName == "textbox":
         focused = b.requestFocus(node.id)
     require focused
     let chatHandlers = history.getEventHandlers(initTable[string, EventHandler]())
@@ -327,7 +327,7 @@ suite "Chat history":
           var fieldFound = false
           var sendFound = false
           for index, node in b.frame.nodes:
-            if node.debugName == "textfield":
+            if node.debugName == "textbox":
               fieldFound = true
               let x = b.absoluteNodePos(index).x
               check x >= 0
@@ -1329,21 +1329,24 @@ suite "Chat history":
         ChatMessage(id: "pending", role: System,
           blocks: @[ChatBlock(id: "request", kind: Interaction, overlay: true,
             title: "Permission", text: "Run tool?", allowReject: true)])])
-      b.historyFrame(history)
-      check history.rows.len == 1
-      check b.textPresent("Permission")
-      check b.textPresent("Reject")
-      var overlayBottom = -1.0'f32
-      var composerTop = -1.0'f32
-      for index, node in b.frame.nodes:
-        if node.debugName == "chat-interaction-overlay":
-          overlayBottom = b.absoluteNodePos(index).y + node.size.y
-          check node.size.y > 0
-        if node.debugName == "chat-composer":
-          composerTop = b.absoluteNodePos(index).y
-      check overlayBottom >= 0
-      check overlayBottom <= composerTop
-      check composerTop - overlayBottom <= 8
+      for draft in ["", repeat("Long wrapped prompt ", 8), "Short"]:
+        history.draft = draft
+        for frame in 0..1:
+          b.historyFrame(history)
+          check history.rows.len == 1
+          check b.textPresent("Permission")
+          check b.textPresent("Reject")
+          var overlayBottom = -1.0'f32
+          var composerTop = -1.0'f32
+          for index, node in b.frame.nodes:
+            if node.debugName == "chat-interaction-overlay":
+              overlayBottom = b.absoluteNodePos(index).y + node.size.y
+              check node.size.y > 0
+            if node.debugName == "chat-composer":
+              composerTop = b.absoluteNodePos(index).y
+          check overlayBottom >= 0
+          check overlayBottom <= composerTop
+          check composerTop - overlayBottom <= 8
       check history.removeMessage("pending")
       b.historyFrame(history)
       check not b.textPresent("Permission")
@@ -1495,17 +1498,21 @@ suite "Chat history":
     b.historyFrame(history)
     var focused = false
     for node in b.frame.nodes:
-      if node.debugName == "textfield":
+      if node.debugName == "textbox":
         focused = b.requestFocus(node.id)
     require focused
     b.historyFrame(history, input = UiInputSnapshot(textInput: "Test local input"))
     check history.draft == "Test local input"
-    b.historyFrame(history, input = UiInputSnapshot(keysPressed: {KeyEnter}))
-    check history.draft.len == 0
+    b.historyFrame(history, input = UiInputSnapshot(keysPressed: {KeyEnter}, modsDown: {ModShift}))
+    b.historyFrame(history, input = UiInputSnapshot(textInput: "second line"))
+    check history.draft == "Test local input\nsecond line"
     check history.messages.len == 0
     check submittedPrompt == ""
+    b.historyFrame(history, input = UiInputSnapshot(keysPressed: {KeyEnter}, textInput: "\n"))
+    check history.draft.len == 0
+    check submittedPrompt == ""
     b.historyFrame(history)
-    check submittedPrompt == "Test local input"
+    check submittedPrompt == "Test local input\nsecond line"
     b.historyFrame(history)
     check not b.textPresent("Message added locally. No AI agent is connected.")
 
@@ -1536,7 +1543,11 @@ suite "Chat history":
         history.draft = "Next question"
         b.historyFrame(history, height = 800)
         require history.rows.len == 6
-        if action != "enter":
+        if action == "enter":
+          require b.requestFocus(history.promptNodeId)
+          b.historyFrame(history, height = 800,
+            input = UiInputSnapshot(keysPressed: {KeyEnter}))
+        else:
           var button = -1
           for index in 0 ..< b.frame.nodes.len:
             if b.frame.nodes[index].debugName == "chat-" & action:
@@ -1548,14 +1559,6 @@ suite "Chat history":
             mousePressed: {MouseLeft}, mouseDown: {MouseLeft}))
           b.historyFrame(history, height = 800, input = UiInputSnapshot(mouse: mouse,
             mouseReleased: {MouseLeft}))
-        else:
-          var focused = false
-          for node in b.frame.nodes:
-            if node.debugName == "textfield":
-              focused = b.requestFocus(node.id)
-          require focused
-          b.historyFrame(history, height = 800,
-            input = UiInputSnapshot(keysPressed: {KeyEnter}))
         check history.draft == (if action == "cancel": "Next question" else: "")
         check history.messages.len == 3
         b.historyFrame(history, height = 800)
