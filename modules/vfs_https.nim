@@ -10,7 +10,7 @@ include module_base
 proc newVFSHttps*(): VFS
 {.pop.}
 
-when implModule:
+when implModule and defined(emscripten):
   {.push gcsafe, raises: [].}
   logCategory "vfs-https"
 
@@ -160,4 +160,8 @@ when implModule:
     result.getMutUnsafe.getDirectoryListingImpl = httpsGetDirectoryListing
 
   proc init_module_vfs_https*() {.cdecl, exportc, dynlib.} =
+    discard
+
+else:
+  proc newVFSHttps*(): VFS =
     discard
