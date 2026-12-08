@@ -4,6 +4,7 @@ import service, view
 import input_handler/input_handler
 from nuigi import UiBuilder, UiImageId, UiNodeId
 from nuigi/widgets/anchored_virtuallist import UiAnchoredVirtualListStorage, UiListViewportPosition
+from nuigi/widgets/textfield import TextBoxFillX, TextBoxFitY, TextBoxWrap
 
 const currentSourcePath2 = currentSourcePath()
 include module_base
@@ -1436,11 +1437,11 @@ when implModule:
         b.node:
           discard b.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow).backendGap(4)
             .alignItems(FlexAlignCenter).alignContent(FlexContentStart)
-          var submitted = false
           b.node:
             discard b.fitY().flex(1, 1, 0)
             let fieldIndex = b.nodes.len
-            submitted = b.textField(self.draft, "Send a prompt...")
+            discard b.textBox(self.draft, "Send a prompt...",
+              flags = {TextBoxWrap, TextBoxFillX, TextBoxFitY})
             self.promptNodeId = b.nodes[fieldIndex].id
             b.withParent(fieldIndex):
               discard b.fitX(false).fillX().maskChildren()
@@ -1449,8 +1450,7 @@ when implModule:
             "stroke-linecap=\"round\" stroke-linejoin=\"round\" d=\"M12 20 V4 M5 11 L12 4 L19 11\"/></svg>"
           const cancelSvg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">" &
             "<rect x=\"5\" y=\"5\" width=\"14\" height=\"14\" rx=\"2\" fill=\"white\"/></svg>"
-          if self.onPromptSubmitted != nil and
-              (b.chatComposerButton("Send", sendSvg, "↑") or submitted):
+          if self.onPromptSubmitted != nil and b.chatComposerButton("Send", sendSvg, "↑"):
             self.submitPrompt(b)
           if self.cancelAvailable and self.onCancelRequested != nil and
               b.chatComposerButton("Cancel", cancelSvg, "■"):
