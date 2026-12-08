@@ -1,0 +1,644 @@
+discard """
+  action: "run"
+  cmd: "nim $target --cc:clang --passC:-Wno-incompatible-function-pointer-types --undef:useDynlib $options $file"
+"""
+
+include ../../modules/markdown_renderer
+import std/[base64, math, unittest]
+import nuigi/core/vecmath as nuiMath
+import nuigi/core/array_view
+import treesitter_component
+from scripting_api import Backend
+
+proc tableFixture(text: string, files: VFS = VFS(), rendererLoading = false): Entry =
+  const injections = staticRead("../../languages/markdown/queries/injections.scm")
+  let vfs = if files.isNil: newVFSInMemory() else: files
+  let language = waitFor(getTreesitterLanguage(vfs, "markdown")).get
+  let inlineLanguage = waitFor(getTreesitterLanguage(vfs, "markdown_inline")).get
+  let injectionQuery = waitFor(language.query("injections", injections)).get
+  let blockQuery = waitFor(language.query("renderer-blocks", BlockQuerySource)).get
+  let inlineQuery = waitFor(inlineLanguage.query("renderer-inline", InlineQuerySource))
+  let component = newTreesitterComponent(vfs)
+  let syntaxMap = component.syntaxMap
+  result = Entry(text: text, syntaxMap: syntaxMap)
+  if rendererLoading:
+    let renderer = MarkdownRenderer(vfs: vfs)
+    let entry = result
+    syntaxMap.loadInjectionLanguage = proc(languageName: string) {.gcsafe, raises: [].} =
+      asyncSpawn renderer.loadInjectionLanguage(entry, languageName)
+  syntaxMap.setLanguage(language, nil, injectionQuery, Rope.new(text))
+  syntaxMap.reparse()
+  for i in 0 ..< 2000:
+    if not syntaxMap.isParsingAsync:
+      break
+    waitFor sleepAsync(1.milliseconds)
+  doAssert not syntaxMap.isParsingAsync
+  result.collectStyles(syntaxMap.snapshot, inlineQuery, blockQuery)
+
+proc blocks(e: Entry): seq[MdBlock] =
+  splitBlocks(e.text, e.styles, e.lines, e.tables, e.codeBlocks, e.quoteDepths, images = e.images)
+
+proc plain(words: seq[Word]): string =
+  for word in words:
+    for run in word:
+      result.add run.text
+  result = result.strip()
+
+proc measureTableText(text: openArray[char], fontId: UiFontId,
+    fontSize, maxWidth: float32, textFlags: UiTextFlags): UiTextArrangement
+    {.gcsafe, raises: [].} =
+  result.size = nuiMath.vec2(text.len.float32 * fontSize * 0.5'f32, fontSize)
+
+proc tableFrame(b: var UiBuilder, e: Entry, width: float32, external: bool,
+    syntaxTheme: Theme = nil, input = UiInputSnapshot()) =
+  let previous = gRenderer
+  defer: gRenderer = previous
+  gRenderer = MarkdownRenderer()
+  if syntaxTheme != nil:
+    gRenderer.services = Services()
+    gRenderer.services.addService(ThemeService(theme: syntaxTheme))
+  gRenderer.entries[e.text] = e
+  gRenderer.externalEntries[cast[int](e.syntaxMap)] = e
+  discard b.beginUiFrame(width, 1200, input)
+  b.node:
+    discard b.width(width).fitY()
+    if external:
+      b.renderMarkdownWithSyntaxMap(e.text, e.syntaxMap)
+    else:
+      b.renderMarkdown(e.text)
+  b.endUiFrame()
+
+suite "Markdown renderer tables":
+  test "table blocks preserve surrounding prose, alignment and inline styles":
+    let e = tableFixture("Before\n\n" &
+      "| Left | Center | Right |\n| :--- | :---: | ---: |\n" &
+      "| **bold** | *italic* | `mono` |\n\nAfter")
+    let content = e.blocks()
+    require content.len == 3
+    check content[0].words.plain == "Before"
+    check content[2].words.plain == "After"
+    let table = content[1]
+    check table.info.kind == TableBlock
+    check table.alignments == @[FlexJustifyStart, FlexJustifyCenter, FlexJustifyEnd]
+    require table.rows.len == 2
+    check table.rows[0][0].plain == "Left"
+    check table.rows[1][0].plain == "bold"
+    check table.rows[1][1].plain == "italic"
+    check table.rows[1][2].plain == "mono"
+    check (table.rows[1][0][0][0].flags and FlagBold) != 0
+    check (table.rows[1][1][0][0].flags and FlagItalic) != 0
+    check (table.rows[1][2][0][0].flags and FlagCode) != 0
+
+  test "empty, missing, excess and escaped-pipe cells retain their columns":
+    let e = tableFixture("A | B | C\n--- | --- | ---\n" &
+      "one | | three\nshort\nx | y | z | ignored\nleft\\|right | end |\n")
+    let content = e.blocks()
+    require content.len == 1
+    let table = content[0]
+    require table.rows.len == 5
+    for row in table.rows:
+      check row.len == 3
+    check table.rows[1][0].plain == "one"
+    check table.rows[1][1].plain == ""
+    check table.rows[1][2].plain == "three"
+    check table.rows[2][0].plain == "short"
+    check table.rows[2][1].plain == ""
+    check table.rows[3][2].plain == "z"
+    check table.rows[4][0].plain == "left|right"
+    check table.rows[4][1].plain == "end"
+    check table.rows[4][2].plain == ""
+
+  test "unparsed text and fenced table source remain plain text":
+    const text = "| A | B |\n| --- | --- |\n| x | y |"
+    let unparsed = splitBlocks(text, @[], initTable[int, LineInfo](),
+      initTable[int, MarkdownTable]())
+    require unparsed.len == 1
+    check unparsed[0].info.kind == Paragraph
+    check "|" in unparsed[0].words.plain
+    let fenced = tableFixture("```\n" & text & "\n```")
+    check fenced.tables.len == 0
+
+  test "header-only tables and CRLF tables stop before following blocks":
+    let header = tableFixture("| | Name |\n| --- | --- |\n")
+    let headerBlocks = header.blocks()
+    require headerBlocks.len == 1
+    require headerBlocks[0].rows.len == 1
+    check headerBlocks[0].rows[0][0].plain == ""
+    check headerBlocks[0].rows[0][1].plain == "Name"
+    let e = tableFixture("| A | B |\r\n| --- | --- |\r\n| | value |\r\n\r\n# After")
+    let content = e.blocks()
+    require content.len == 2
+    check content[0].rows[1][0].plain == ""
+    check content[0].rows[1][1].plain == "value"
+    check content[1].info.kind == Heading
+    check content[1].words.plain == "After"
+
+  test "both APIs share columns and wrap cells without overlapping rows":
+    let e = tableFixture("| A | B |\n| --- | ---: |\n" &
+      "| one two three four five six seven eight | end |\n| last | next |")
+    for external in [false, true]:
+      var b = newBuilder(measureTableText)
+      b.tableFrame(e, 280, external)
+      var cells: seq[int]
+      for i, node in b.frame.nodes:
+        if node.debugName == "markdown-table-cell":
+          cells.add i
+      require cells.len == 6
+      let first = b.frame.nodes[cells[0]]
+      let second = b.frame.nodes[cells[1]]
+      check abs(first.size.x - second.size.x) < 1
+      check first.size.x > 0
+      for row in 0 ..< 3:
+        let left = b.frame.nodes[cells[row * 2]]
+        let right = b.frame.nodes[cells[row * 2 + 1]]
+        check abs(left.pos.x - first.pos.x) < 1
+        check abs(right.pos.x - second.pos.x) < 1
+        check abs(left.pos.y - right.pos.y) < 1
+        check abs(left.size.y - right.size.y) < 1
+      let wrapped = b.frame.nodes[cells[2]]
+      let last = b.frame.nodes[cells[4]]
+      check wrapped.size.y > first.size.y
+      check last.pos.y >= wrapped.pos.y + wrapped.size.y - 0.01
+      var foundRightAligned = false
+      var foundBoldHeader = false
+      for i, node in b.frame.nodes:
+        let text = b.nodeText(i)
+        if text.text == "end ".uiString:
+          foundRightAligned = true
+          let cellX = b.absoluteNodePos(cells[3]).x
+          check b.absoluteNodePos(i).x > cellX + second.size.x * 0.5
+          check b.absoluteNodePos(i).x + node.size.x <= cellX + second.size.x
+        elif text.text == "A ".uiString:
+          foundBoldHeader = UiTextFlag.Bold in text.textFlags
+      check foundRightAligned
+      check foundBoldHeader
+      b.tableFrame(e, 560, external)
+      check b.frame.nodes[cells[0]].size.x > first.size.x
+
+proc codeText(e: Entry, code: MarkdownCode): string =
+  let lines = codeLines(e.text, code)
+  for i, line in lines:
+    if i > 0:
+      result.add '\n'
+    result.add e.text[line.first ..< line.last]
+
+suite "Markdown renderer code blocks":
+  test "fences preserve whitespace and literal Markdown without swallowing following blocks":
+    let e = tableFixture("Before\n\n~~~unknown\n  **literal**\n\n\tindented  \n~~~\n\nAfter")
+    let content = e.blocks()
+    require content.len == 3
+    check content[0].words.plain == "Before"
+    check content[1].info.kind == CodeBlock
+    check e.codeText(content[1].code) == "  **literal**\n\n\tindented  "
+    check content[2].words.plain == "After"
+    for external in [false, true]:
+      var b = newBuilder(measureTableText)
+      b.tableFrame(e, 400, external)
+      var lines = 0
+      var literal = ""
+      for i, node in b.frame.nodes:
+        if node.debugName == "markdown-code-line":
+          inc lines
+        let text = b.nodeText(i)
+        if node.parent >= 0 and b.frame.nodes[node.parent].debugName == "markdown-code-line":
+          literal.add $text.text
+      check lines == 3
+      check literal == "  **literal**    indented  "
+
+  test "empty, unclosed, CRLF and indented code blocks":
+    for (source, expected) in [
+        ("```\n```\n", ""),
+        ("```text\nstill open", "still open"),
+        ("````\n```\n", "```"),
+        ("```\n    ```", "    ```"),
+        ("```\r\n  a\r\n\r\nb\r\n```\r\n", "  a\n\nb"),
+        ("  ```\n  one\n    two\n  ```\n", "one\n  two"),
+        ("\tone\n\t  two\n", "one\n  two"),
+        ("    one\n      two\n\nAfter", "one\n  two")]:
+      let e = tableFixture(source)
+      let content = e.blocks()
+      require content.len > 0
+      check content[0].info.kind == CodeBlock
+      check e.codeText(content[0].code) == expected
+
+  test "long lines span rope leaves and separate code blocks retain their own lines":
+    let longLine = "abcdefgh ".repeat(100)
+    let e = tableFixture("```\n" & longLine & "\n```\n\nBetween\n\n```\nnext\n```")
+    let content = e.blocks()
+    require content.len == 3
+    check content[0].info.kind == CodeBlock
+    check content[1].words.plain == "Between"
+    check content[2].info.kind == CodeBlock
+    for external in [false, true]:
+      var b = newBuilder(measureTableText)
+      b.tableFrame(e, 280, external)
+      var rendered = ""
+      var lineCount = 0
+      for i, node in b.frame.nodes:
+        if node.debugName == "markdown-code-line":
+          inc lineCount
+        if node.parent >= 0 and b.frame.nodes[node.parent].debugName == "markdown-code-line":
+          rendered.add $b.nodeText(i).text
+      check lineCount == 2
+      check rendered == longLine & "next"
+
+  test "highlighted blocks render nested injected languages through both APIs":
+    unloadTreesitterLanguage("javascript")
+    unloadTreesitterLanguage("json")
+    defer:
+      unloadTreesitterLanguage("javascript")
+      unloadTreesitterLanguage("json")
+    let files = newVFSInMemory()
+    waitFor files.write("app://languages/javascript/queries/highlights.scm",
+      "(identifier) @variable\n(string_fragment) @string")
+    waitFor files.write("app://languages/javascript/queries/injections.scm",
+      "((string_fragment) @injection.content (#set! injection.language \"json\"))")
+    waitFor files.write("app://languages/json/queries/highlights.scm",
+      "(number) @number")
+    waitFor files.write("app://languages/json/queries/injections.scm", "")
+    let e = tableFixture("```javascript\nconst data = json`{\"n\": 42}`;\n```\n",
+      files, rendererLoading = true)
+    check "javascript" in e.requestedLanguages
+    check "json" in e.requestedLanguages
+    var javascript, nestedJson: bool
+    for layer in e.syntaxMap.snapshot.layers:
+      if layer.language == "javascript":
+        javascript = layer.depth == 1
+      elif layer.language == "json":
+        nestedJson = layer.depth == 2
+    check javascript
+    check nestedJson
+    let syntaxTheme = Theme()
+    syntaxTheme.tokenColors["variable"] = Style(foreground: chroma.color(0, 1, 0).some)
+    syntaxTheme.tokenColors["string"] = Style(foreground: chroma.color(0, 0, 1).some)
+    syntaxTheme.tokenColors["number"] = Style(foreground: chroma.color(1, 0, 0).some,
+      fontStyle: {theme.Bold})
+    for external in [false, true]:
+      var b = newBuilder(measureTableText)
+      b.tableFrame(e, 400, external, syntaxTheme)
+      var foundNumber, foundIdentifier: bool
+      var rendered = ""
+      for i, node in b.frame.nodes:
+        if node.parent < 0 or b.frame.nodes[node.parent].debugName != "markdown-code-line":
+          continue
+        let text = b.nodeText(i)
+        rendered.add $text.text
+        check text.fontId == b.themeTextStyle(UiStyleIndexDefaultMono).fontId
+        if text.text == "42".uiString:
+          foundNumber = true
+          check text.textColor == rgba(1, 0, 0, 1)
+          check UiTextFlag.Bold in text.textFlags
+        elif text.text == "data".uiString:
+          foundIdentifier = true
+          check text.textColor == rgba(0, 1, 0, 1)
+      check foundNumber
+      check foundIdentifier
+      check rendered == "const data = json`{\"n\": 42}`;"
+
+suite "Markdown renderer links":
+  test "inline links and autolinks render labels and preserve nested formatting":
+    let e = tableFixture("See [**bold** and `code`](https://example.com \"Title\") " &
+      "<https://example.org> and <hello@example.org>.")
+    let content = e.blocks()
+    require content.len == 1
+    check content[0].words.plain ==
+      "See bold and code https://example.org and hello@example.org."
+    var bold, code, uri, email: bool
+    for word in content[0].words:
+      for run in word:
+        if run.text.strip() == "bold":
+          bold = (run.flags and (FlagBold or FlagLink)) == (FlagBold or FlagLink)
+        elif run.text.strip() == "code":
+          code = (run.flags and (FlagCode or FlagLink)) == (FlagCode or FlagLink)
+        elif run.text.strip() == "https://example.org":
+          uri = (run.flags and FlagLink) != 0
+        elif run.text.strip() == "hello@example.org":
+          email = (run.flags and FlagLink) != 0
+    check bold
+    check code
+    check uri
+    check email
+
+  test "reference links resolve labels while unresolved brackets and unloaded images stay literal":
+    let e = tableFixture("[full][ID], [ID][], [id] and [missing]. ![alt](image.png)\n\n" &
+      "[id]: https://example.com \"Title\"\n")
+    let content = e.blocks()
+    require content.len == 1
+    check content[0].words.plain == "full, ID, id and [missing]. ![alt](image.png)"
+    var linked = ""
+    for word in content[0].words:
+      for run in word:
+        if (run.flags and FlagLink) != 0:
+          linked.add run.text.strip()
+    check linked == "fullIDid"
+
+  test "empty labels disappear and code links remain literal":
+    let e = tableFixture("[](https://example.com) `[](/code)`\n\n" &
+      "```\n[label](https://example.com)\n```")
+    let content = e.blocks()
+    require content.len == 2
+    check content[0].words.plain == "[](/code)"
+    check e.codeText(content[1].code) == "[label](https://example.com)"
+    var b = newBuilder(measureTableText)
+    b.tableFrame(e, 400, false)
+    for node in b.frame.nodes:
+      check node.debugName != "markdown-link"
+
+  test "both APIs expose hover and click feedback without changing content":
+    let e = tableFixture("Before [link](https://example.com) after")
+    for external in [false, true]:
+      var b = newBuilder(measureTableText)
+      b.tableFrame(e, 400, external)
+      var link = -1
+      for i, node in b.frame.nodes:
+        if node.debugName == "markdown-link":
+          link = i
+      require link >= 0
+      let id = b.frame.nodes[link].id
+      let size = b.frame.nodes[link].size
+      let pos = b.absoluteNodePos(link)
+      let inside = nuiMath.vec2(pos.x + size.x * 0.5'f32, pos.y + size.y * 0.5'f32)
+      b.tableFrame(e, 400, external, input = UiInputSnapshot(mouse: inside))
+      b.tableFrame(e, 400, external, input = UiInputSnapshot(mouse: inside))
+      check b.previousOutput.hoveredId == id
+      check FillBackground in b.frame.nodes[link].flags
+      check b.frame.nodes[link].size == size
+      check UiTextFlag.Underline in b.nodeText(link).textFlags
+      check b.nodeText(link).textColor == b.themeStyle(UiStyleIndexAccent)[].fillColor
+      b.tableFrame(e, 400, external, input = UiInputSnapshot(mouse: inside,
+        mousePressed: {MouseLeft}, mouseDown: {MouseLeft}))
+      b.tableFrame(e, 400, external, input = UiInputSnapshot(mouse: inside,
+        mouseReleased: {MouseLeft}))
+      check b.previousOutput.clickedId == id
+      b.tableFrame(e, 400, external, input = UiInputSnapshot(mouse: inside))
+      check e.blocks()[0].words.plain == "Before link after"
+      b.tableFrame(e, 400, external, input = UiInputSnapshot(mouse: nuiMath.vec2(390, 1190)))
+      b.tableFrame(e, 400, external, input = UiInputSnapshot(mouse: nuiMath.vec2(390, 1190)))
+      check FillBackground notin b.frame.nodes[link].flags
+
+suite "Markdown renderer images":
+  test "external previews retry when the syntax map is configured after the first frame":
+    let files = newVFSInMemory()
+    let language = waitFor(getTreesitterLanguage(files, "markdown")).get
+    let services = Services()
+    let platformService = PlatformService()
+    services.addService(platformService)
+    platformService.setPlatform(Platform())
+    services.waitForServices()
+    let renderer = MarkdownRenderer(services: services, vfs: files)
+    let syntaxMap = newSyntaxMap()
+    const text = "# Heading\n\n**bold**"
+    let entry = renderer.getExternalEntry(text, syntaxMap)
+    check entry.styles.len == 0
+    syntaxMap.setLanguage(language, nil, nil, Rope.new(text))
+    for i in 0 ..< 2000:
+      discard renderer.getExternalEntry(text, syntaxMap)
+      if entry.styles.len > 0:
+        break
+      waitFor sleepAsync(1.milliseconds)
+    require entry.styles.len == text.len
+    require entry.blocks().len == 2
+    check entry.blocks()[0].info.kind == Heading
+
+  test "read decode and upload failures do not disable formatting or other images":
+    let previousServices = gServices
+    let previousRenderer = gRenderer
+    defer:
+      clearMarkdownCache()
+      gRenderer = previousRenderer
+      gServices = previousServices
+    let files = newVFSInMemory()
+    const injections = staticRead("../../languages/markdown/queries/injections.scm")
+    waitFor files.write("app://languages/markdown/queries/injections.scm", injections)
+    waitFor files.write("invalid.png", "not an image")
+    let gif = decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==")
+    waitFor files.write("upload.gif", gif)
+    waitFor files.write("good.gif", gif)
+    let platform = Platform(backend: Backend.Gui)
+    let uploadAttempted = new(bool)
+    platform.uploadImagePixelsImpl = proc(self: Platform, image: UiImageId, width, height: int,
+        pixels: openArray[ColorRGBX]): UiImageId {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        uploadAttempted[] = true
+        return UiImageId(0)
+    gServices = Services()
+    let platformService = PlatformService()
+    gServices.addService(platformService)
+    platformService.setPlatform(platform)
+    gServices.addService(VFSService(vfs: files))
+    gServices.waitForServices()
+    let failedUpload = acquireImage(files, "upload.gif")
+    defer: failedUpload.releaseImage()
+    for i in 0 ..< 2000:
+      if uploadAttempted[]:
+        break
+      waitFor sleepAsync(1.milliseconds)
+    require uploadAttempted[]
+    check not failedUpload.loaded
+    platform.uploadImagePixelsImpl = proc(self: Platform, image: UiImageId, width, height: int,
+        pixels: openArray[ColorRGBX]): UiImageId {.gcsafe, raises: [].} =
+      UiImageId(42)
+    const text = "# Before\n\n**bold** ![missing](missing.png)\n\n" &
+      "![invalid](invalid.png)\n\n![upload](upload.gif)\n\n![good](good.gif)\n\n" &
+      "## After\n\n*italic*"
+    let parsed = tableFixture(text, files)
+    for external in [false, true]:
+      init_module_markdown_renderer()
+      var b = newBuilder(measureTableText)
+      var ready = false
+      for i in 0 ..< 2000:
+        discard b.beginUiFrame(400, 1200, UiInputSnapshot())
+        b.node:
+          discard b.width(400).fitY()
+          if external:
+            b.renderMarkdownWithSyntaxMap(text, parsed.syntaxMap)
+          else:
+            b.renderMarkdown(text)
+        b.endUiFrame()
+        for node in b.frame.nodes:
+          if node.debugName == "markdown-image":
+            ready = true
+        if ready:
+          break
+        waitFor sleepAsync(1.milliseconds)
+      require ready
+      var bold, italic, beforeHeading, afterHeading: bool
+      var fallback = ""
+      for i, node in b.frame.nodes:
+        let value = b.nodeText(i)
+        if value.text == "bold ".uiString:
+          bold = UiTextFlag.Bold in value.textFlags
+        elif value.text == "italic ".uiString:
+          italic = UiTextFlag.Italic in value.textFlags
+        elif value.text == "Before ".uiString:
+          beforeHeading = value.fontSize > b.themeTextStyle(UiStyleIndexDefaultText).fontSize
+        elif value.text == "After ".uiString:
+          afterHeading = value.fontSize > b.themeTextStyle(UiStyleIndexDefaultText).fontSize
+        fallback.add $value.text
+      check bold and italic and beforeHeading and afterHeading
+      check "![missing](missing.png)" in fallback
+      check "![invalid](invalid.png)" in fallback
+      check "![upload](upload.gif)" in fallback
+      clearMarkdownCache()
+
+  test "Markdown documentation retains block and inline formatting":
+    const markdown = staticRead("../../docs/markdown.md")
+    let e = tableFixture(markdown)
+    check e.styles.len == markdown.len
+    check e.images.len > 0
+    var headings, tables, codes: int
+    for blk in e.blocks():
+      case blk.info.kind
+      of Heading: inc headings
+      of TableBlock: inc tables
+      of CodeBlock: inc codes
+      else: discard
+    check headings > 10
+    check tables >= 2
+    check codes >= 2
+
+  test "inline and reference images keep destinations and code remains literal":
+    let e = tableFixture("Before ![**alt**](<dir/my image.png> \"Title\") after\n\n" &
+      "![full][ID] ![ID][] ![id] ![missing]\n\n[id]: image.gif\n\n" &
+      "`![code](code.png)`\n\n```\n![fenced](fenced.png)\n```")
+    check e.images.len == 4
+    var paths: seq[string]
+    for link in e.images.values:
+      paths.add link.path
+    paths.sort()
+    check paths == @["dir/my image.png", "image.gif", "image.gif", "image.gif"]
+    let content = e.blocks()
+    check content[0].words.plain == "Before ![**alt**](<dir/my image.png> \"Title\") after"
+    check content[2].words.plain == "![code](code.png)"
+
+  test "both APIs draw shared textures in prose tables and quotes with aspect ratio":
+    let e = tableFixture("Before ![alt](image.png) after\n\n" &
+      "| Image |\n| --- |\n| ![cell](image.png) |\n\n> ![quote](image.png)")
+    for link in e.images.mvalues:
+      link.image = CachedImage(loaded: true, image: UiImageId(42), width: 800, height: 400)
+    for external in [false, true]:
+      var b = newBuilder(measureTableText)
+      for i in 0 ..< 4:
+        b.tableFrame(e, 400, external)
+      var count = 0
+      for node in b.frame.nodes:
+        if node.debugName == "markdown-image":
+          inc count
+          check node.size.x > 1
+          check node.size.x <= 400
+          check abs(node.size.y * 2 - node.size.x) < 0.1
+          let command = b.frame.customCommands[node.commandsIndex - 1][0]
+          check command.kind == CmdImage
+          check command.imageId.uint64 == 42
+          check command.size == node.size
+          check command.premultipliedAlpha
+      check count == 3
+
+suite "Markdown renderer rules quotes and strikethrough":
+  test "thematic breaks are standalone blocks and preserve surrounding content":
+    for marker in ["---", "***", "___", "* * *"]:
+      let e = tableFixture("Before\n\n" & marker & "\n\nAfter")
+      let content = e.blocks()
+      require content.len == 3
+      check content[0].words.plain == "Before"
+      check content[1].info.kind == RuleBlock
+      check content[2].words.plain == "After"
+      for external in [false, true]:
+        var b = newBuilder(measureTableText)
+        b.tableFrame(e, 400, external)
+        var found = false
+        for node in b.frame.nodes:
+          if node.debugName == "markdown-rule":
+            found = true
+            check node.size.x == 400
+            check node.size.y > 0
+        check found
+
+  test "strikethrough composes with bold italic links and inline code":
+    let e = tableFixture("~~**bold** and *italic* and [link](/url) and `code`~~")
+    let content = e.blocks()
+    require content.len == 1
+    check content[0].words.plain == "bold and italic and link and code"
+    for word in content[0].words:
+      for run in word:
+        check (run.flags and FlagStrike) != 0
+    for external in [false, true]:
+      var b = newBuilder(measureTableText)
+      b.tableFrame(e, 400, external)
+      var count = 0
+      for i, node in b.frame.nodes:
+        let text = b.nodeText(i)
+        if DrawText in node.flags and text.text.len > 0:
+          inc count
+          check UiTextFlag.Strikethrough in text.textFlags
+      check count > 0
+
+  test "quotes preserve paragraphs lazy continuation and nested blocks":
+    let e = tableFixture("Before\n\n> **First**\nlazy continuation\n>\n" &
+      "> Second\n>\n> > Nested\n>\n> ---\n>\n> - item\n\nAfter")
+    let content = e.blocks()
+    require content.len == 3
+    check content[0].words.plain == "Before"
+    check content[2].words.plain == "After"
+    let quote = content[1]
+    require quote.info.kind == QuoteBlock
+    require quote.children.len == 5
+    check quote.children[0].words.plain == "First lazy continuation"
+    check quote.children[1].words.plain == "Second"
+    check quote.children[2].info.kind == QuoteBlock
+    check quote.children[2].children[0].words.plain == "Nested"
+    check quote.children[3].info.kind == RuleBlock
+    check quote.children[4].info.kind == ListItem
+    check quote.children[4].words.plain == "item"
+    for external in [false, true]:
+      var b = newBuilder(measureTableText)
+      b.tableFrame(e, 400, external)
+      var quotes: seq[int]
+      for i, node in b.frame.nodes:
+        if node.debugName == "markdown-quote":
+          quotes.add i
+        check ">" notin $b.nodeText(i).text
+      require quotes.len == 2
+      check b.absoluteNodePos(quotes[1]).x > b.absoluteNodePos(quotes[0]).x
+      check b.frame.nodes[quotes[1]].size.x < b.frame.nodes[quotes[0]].size.x
+
+  test "quoted tables and code retain contents without container markers":
+    let e = tableFixture("> | A | B |\n> | --- | --- |\n> | x | y |\n>\n" &
+      "> ```\n>   code\n> \n> next\n> ```\n\nOutside")
+    let content = e.blocks()
+    require content.len == 2
+    require content[0].info.kind == QuoteBlock
+    require content[0].children.len == 2
+    check content[0].children[0].info.kind == TableBlock
+    check content[0].children[0].rows[1][0].plain == "x"
+    check content[0].children[1].info.kind == CodeBlock
+    let code = content[0].children[1].code
+    var codeValue = ""
+    for i, line in codeLines(e.text, code, e.styles):
+      if i > 0:
+        codeValue.add '\n'
+      codeValue.add e.text[line.first ..< line.last]
+    check codeValue == "  code\n\nnext"
+    check content[1].words.plain == "Outside"
+    for external in [false, true]:
+      var b = newBuilder(measureTableText)
+      b.tableFrame(e, 400, external)
+      var rendered = ""
+      for i, node in b.frame.nodes:
+        if node.parent >= 0 and b.frame.nodes[node.parent].debugName == "markdown-code-line":
+          rendered.add $b.nodeText(i).text
+      check rendered == "  codenext"
+
+  test "code stays literal and nested quote markers on one line are removed":
+    let e = tableFixture(">> ~~nested~~\n\n`~~literal~~`\n\n```\n> quote\n---\n~~strike~~\n```")
+    let content = e.blocks()
+    require content.len == 3
+    require content[0].info.kind == QuoteBlock
+    require content[0].children[0].info.kind == QuoteBlock
+    check content[0].children[0].children[0].words.plain == "nested"
+    check content[1].words.plain == "~~literal~~"
+    for word in content[1].words:
+      for run in word:
+        check (run.flags and FlagStrike) == 0
+    check content[2].info.kind == CodeBlock
+    check e.codeText(content[2].code) == "> quote\n---\n~~strike~~"

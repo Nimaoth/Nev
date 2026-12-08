@@ -1,0 +1,992 @@
+#use treesitter treesitter_component vfs_service theme image_cache
+import std/[options]
+import service
+import text/syntax_map
+from nuigi import UiBuilder
+
+const currentSourcePath2 = currentSourcePath()
+include module_base
+
+# DLL API
+{.push modrtl, gcsafe, raises: [].}
+proc renderMarkdown*(b: var UiBuilder, text: string, basePath = "")
+  ## Immediate mode markdown rendering. Call every frame inside the node that should contain the
+  ## text (the content is laid out with fillX/fitY, so the parent needs a width).
+  ## Parsing is cached per content and happens asynchronously; until the syntax tree is available
+  ## the text is rendered as plain text.
+
+proc renderMarkdownWithSyntaxMap*(b: var UiBuilder, text: string, syntaxMap: SyntaxMap, basePath = "")
+  ## Like `renderMarkdown`, but uses a syntax map owned by the caller (e.g. of a text document)
+  ## instead of parsing internally. `text` must be the content the map was created for; styles are
+  ## only applied while the map's parsed content matches `text`, plain text is rendered otherwise.
+  ## The renderer never sets the language or content of the map.
+
+proc clearMarkdownCache*()
+{.pop.}
+
+# Implementation
+when implModule:
+  import std/[tables, strutils, algorithm, sets]
+  import nimsumtree/[rope]
+  import misc/[util, custom_logger, custom_async, arena, array_view, event]
+  import treesitter/[treesitter, treesitter_types]
+  import text/syntax_map
+  import vfs, vfs_service, platform
+  import theme, chroma
+  import image_cache
+  import nuigi
+  import nuigi/core/vecmath as nuiMath
+  from nuigi/core/arena import allocArray
+  from nuigi/core/array_view import `[]`, `[]=`
+  import nuigi/widgets
+  import nuigi/layout/flex
+  import nuigi/layout/grid
+
+  logCategory "markdown-renderer"
+
+  const
+    FlagBold = 1'u8
+    FlagItalic = 2'u8
+    FlagCode = 8'u8
+    FlagHidden = 16'u8
+    FlagLink = 32'u8
+    FlagStrike = 64'u8
+    StyleMask = FlagBold or FlagItalic or FlagCode or FlagLink or FlagStrike
+    MaxCachedEntries = 64
+    InlineQuerySource = """[
+      (emphasis) (strong_emphasis) (code_span) (strikethrough)
+      (inline_link) (full_reference_link) (collapsed_reference_link) (shortcut_link)
+      (uri_autolink) (email_autolink) (image)
+    ] @inline"""
+    BlockQuerySource = """[
+      (atx_h1_marker) (atx_h2_marker) (atx_h3_marker) (atx_h4_marker) (atx_h5_marker) (atx_h6_marker)
+      (list_marker_minus) (list_marker_plus) (list_marker_star)
+      (list_marker_dot) (list_marker_parenthesis)
+      (task_list_marker_checked) (task_list_marker_unchecked)
+      (pipe_table)
+      (fenced_code_block) (indented_code_block)
+      (link_reference_definition)
+      (thematic_break) (block_quote) (block_quote_marker) (block_continuation)
+    ] @marker"""
+    HeadingScales = [2.0'f32, 1.6, 1.3, 1.15, 1.05, 1.0]
+    ListIndentWidth = 8.0'f32 ## Pixels per leading space of a list marker.
+
+  type
+    BlockKind = enum
+      Paragraph, Heading, ListItem, TableBlock, CodeBlock, RuleBlock, QuoteBlock
+
+    CellRange = object
+      first, last: int
+
+    MarkdownCode = object
+      endByte: int
+      content: CellRange
+      indent: int
+      indented: bool
+
+    MarkdownTable = object
+      endByte: int
+      alignments: seq[UiFlexJustify]
+      rows: seq[seq[CellRange]]
+
+    LineInfo = object
+      kind: BlockKind
+      level: int ## Heading level
+      indent: int ## Columns before the list marker
+      ordered: bool ## Numbered list item, the marker stays visible as text
+      checkbox: uint8 ## 0 none, 1 unchecked, 2 checked
+
+    ImageLink = object
+      last: int
+      path: string
+      image: CachedImage
+
+    Entry = ref object
+      text: string
+      syntaxMap: SyntaxMap
+      styles: seq[uint8] ## One flag byte per byte of `text`. Empty until the text has been parsed.
+      lines: Table[int, LineInfo] ## Block info keyed by the byte offset of the line start.
+      tables: Table[int, MarkdownTable]
+      codeBlocks: Table[int, MarkdownCode]
+      quoteDepths: Table[int, int]
+      requestedLanguages: HashSet[string]
+      images: Table[int, ImageLink]
+      loadedImages: Table[string, CachedImage]
+      updatingStyles: bool
+      lastUsed: int
+
+    Run = object
+      text: string
+      flags: uint8
+      imagePath: string
+      image: CachedImage
+
+    Word = seq[Run]
+
+    MdBlock = object
+      info: LineInfo
+      words: seq[Word]
+      alignments: seq[UiFlexJustify]
+      rows: seq[seq[seq[Word]]]
+      code: MarkdownCode
+      children: seq[MdBlock]
+
+    MarkdownRenderer = ref object
+      services: Services
+      vfs: VFS
+      entries: Table[string, Entry]
+      externalEntries: Table[int, Entry] ## Keyed by the address of the caller's syntax map.
+      tick: int
+      languageLoading: bool
+      languageReady: bool
+      language: TSLanguage
+      highlightQuery: TSQuery
+      injectionQuery: TSQuery
+      inlineQuery: Option[TSQuery]
+      blockQuery: Option[TSQuery]
+
+  var gRenderer: MarkdownRenderer
+
+  proc loadInjectionLanguage(self: MarkdownRenderer, e: Entry, languageName: string) {.async.} =
+    if languageName in e.requestedLanguages:
+      return
+    e.requestedLanguages.incl languageName
+    let language = await getTreesitterLanguage(self.vfs, languageName)
+    if language.isNone:
+      log lvlWarn, &"Failed to load language '{languageName}'"
+      return
+    let lang = language.get
+    discard await lang.queryFile(self.vfs, "highlights", &"app://languages/{languageName}/queries/highlights.scm", cacheOnFail = false)
+    discard await lang.queryFile(self.vfs, "injections", &"app://languages/{languageName}/queries/injections.scm", cacheOnFail = false)
+    e.syntaxMap.reparse()
+
+  proc getInlineQuery(self: MarkdownRenderer, language: TSLanguage): Future[Option[TSQuery]] {.async.} =
+    if self.inlineQuery.isNone:
+      self.inlineQuery = await language.query("markdown_inline_styles", InlineQuerySource)
+    return self.inlineQuery
+
+  proc getBlockQuery(self: MarkdownRenderer, language: TSLanguage): Future[Option[TSQuery]] {.async.} =
+    if self.blockQuery.isNone:
+      self.blockQuery = await language.query("markdown_block_markers", BlockQuerySource)
+    return self.blockQuery
+
+  proc requestRender(self: MarkdownRenderer) =
+    self.services.getServiceChecked(PlatformService).platform.requestRender()
+
+  proc lineStartOf(text: string, index: int): int =
+    var i = min(index, text.len)
+    while i > 0 and text[i - 1] != '\n':
+      dec i
+    return i
+
+  proc collectTable(node: TSNode, text: string): MarkdownTable =
+    result.endByte = node.endByte
+    for i in 0 ..< node.namedChildCount:
+      let row = node.namedChild(i)
+      if row.nodeType == "pipe_table_delimiter_row":
+        for j in 0 ..< row.namedChildCount:
+          let cell = row.namedChild(j)
+          if cell.nodeType != "pipe_table_delimiter_cell":
+            continue
+          let marker = text[cell.startByte ..< cell.endByte].strip()
+          result.alignments.add(
+            if marker.startsWith(":") and marker.endsWith(":"): FlexJustifyCenter
+            elif marker.endsWith(":"): FlexJustifyEnd
+            else: FlexJustifyStart)
+      elif row.nodeType in ["pipe_table_header", "pipe_table_row"]:
+        var cells: seq[CellRange]
+        var column = 0
+        var leading = true
+        row.withTreeCursor(c):
+          if c.gotoFirstChild():
+            while true:
+              let child = c.currentNode
+              if child.nodeType == "|":
+                if not leading:
+                  inc column
+                leading = false
+              elif child.nodeType == "pipe_table_cell":
+                leading = false
+                while cells.len <= column:
+                  cells.add CellRange()
+                cells[column] = CellRange(first: child.startByte, last: child.endByte)
+              if not c.gotoNextSibling():
+                break
+        result.rows.add cells
+    # GFM pads missing cells and discards body cells beyond the header width.
+    for row in result.rows.mitems:
+      row.setLen(result.alignments.len)
+
+  proc collectCode(node: TSNode, text: string): MarkdownCode =
+    result.endByte = node.endByte
+    result.content = CellRange(first: node.startByte, last: node.endByte)
+    if node.nodeType == "indented_code_block":
+      result.indent = 4
+      result.indented = true
+    else:
+      result.content = CellRange(first: node.endByte, last: node.endByte)
+      var opening = ""
+      var delimiterCount = 0
+      for i in 0 ..< node.namedChildCount:
+        let child = node.namedChild(i)
+        if child.nodeType == "code_fence_content":
+          result.content = CellRange(first: child.startByte, last: child.endByte)
+        elif child.nodeType == "fenced_code_block_delimiter":
+          inc delimiterCount
+          if delimiterCount == 1:
+            opening = text[child.startByte ..< child.endByte].strip()
+            result.indent = child.startPoint.column
+            var first = child.startByte
+            while first < child.endByte and text[first] == ' ':
+              inc result.indent
+              inc first
+          elif result.content.last > result.content.first:
+            result.content.last = min(result.content.last, lineStartOf(text, child.startByte))
+      # Some grammar versions include an EOF closing fence in code_fence_content.
+      if delimiterCount == 1 and opening.len > 0 and result.content.last > result.content.first:
+        var last = result.content.last
+        if text[last - 1] == '\n':
+          dec last
+        let first = lineStartOf(text, last)
+        var markerStart = first
+        while markerStart < last and text[markerStart] == ' ':
+          inc markerStart
+        let closing = text[markerStart ..< last].strip(leading = false)
+        if markerStart - first <= 3 and closing.len >= opening.len and
+            closing.allCharsInSet({opening[0]}) and
+            first >= result.content.first:
+          result.content.last = first
+
+  proc referenceLabel(text: string): string =
+    var label = text.strip()
+    if label.len >= 2 and label[0] == '[' and label[^1] == ']':
+      label = label[1 ..< label.high]
+    label.splitWhitespace().join(" ").toLowerAscii()
+
+  proc styleLink(node: TSNode, text: string, references: HashSet[string],
+      styles: var seq[uint8]) =
+    var parent = node.parent
+    while not parent.isNull:
+      if parent.nodeType in ["image", "code_span"]:
+        return
+      parent = parent.parent
+    let nodeType = node.nodeType
+    var label = CellRange(first: node.startByte + 1, last: node.startByte + 1)
+    if nodeType in ["uri_autolink", "email_autolink", "shortcut_link"]:
+      label.last = node.endByte - 1
+    var reference = ""
+    if nodeType notin ["uri_autolink", "email_autolink"]:
+      for i in 0 ..< node.namedChildCount:
+        let child = node.namedChild(i)
+        if child.nodeType == "link_text":
+          label = CellRange(first: child.startByte, last: child.endByte)
+        elif child.nodeType == "link_label":
+          reference = referenceLabel(text[child.startByte ..< child.endByte])
+      if nodeType != "inline_link":
+        if reference.len == 0:
+          reference = referenceLabel(text[label.first ..< label.last])
+        if reference notin references:
+          return
+    for i in node.startByte ..< node.endByte:
+      if i >= label.first and i < label.last:
+        styles[i] = styles[i] or FlagLink
+      else:
+        styles[i] = styles[i] or FlagHidden
+
+  proc collectStyles(e: Entry, snapshot: SyntaxMapSnapshot,
+      inlineQuery: Option[TSQuery], blockQuery: TSQuery) =
+    var hasMarkdown = false
+    for layer in snapshot.layers:
+      if layer.language == "markdown" and layer.depth == 0 and not layer.tree.isNil:
+        hasMarkdown = true
+        break
+    if not hasMarkdown:
+      return
+    if snapshot.rope.len != e.text.len or $snapshot.rope != e.text:
+      return
+    var styles = newSeq[uint8](e.text.len)
+    var lines = initTable[int, LineInfo]()
+    var tables = initTable[int, MarkdownTable]()
+    var codeBlocks = initTable[int, MarkdownCode]()
+    var quoteDepths = initTable[int, int]()
+    let fullRange = TSRange(
+      first: TSPoint(row: 0, column: 0),
+      last: TSPoint(row: int.high, column: int.high))
+    var arena = initArena(128 * 1024)
+
+    template hide(node: TSNode) =
+      for i in max(node.startByte, 0) ..< min(node.endByte, styles.len):
+        styles[i] = styles[i] or FlagHidden
+
+    var references = initHashSet[string]()
+    var destinations = initTable[string, string]()
+    var images = initTable[int, ImageLink]()
+    for layer in snapshot.layers:
+      if layer.language != "markdown" or layer.depth != 0 or layer.tree.isNil:
+        continue
+      for match in blockQuery.matches(layer.tree.root, fullRange, arena):
+        for capture in match.captures:
+          let node = capture.node
+          if node.nodeType == "link_reference_definition":
+            var label, destination: string
+            for i in 0 ..< node.namedChildCount:
+              let child = node.namedChild(i)
+              if child.nodeType == "link_label":
+                references.incl referenceLabel(e.text[child.startByte ..< child.endByte])
+                label = referenceLabel(e.text[child.startByte ..< child.endByte])
+              elif child.nodeType == "link_destination":
+                destination = e.text[child.startByte ..< child.endByte]
+            destinations[label] = destination
+            node.hide()
+      arena.restoreCheckpoint(0)
+
+    for layer in snapshot.layers:
+      if layer.tree.isNil:
+        continue
+      if layer.language == "markdown_inline" and inlineQuery.isSome:
+        arena.restoreCheckpoint(0)
+        for match in inlineQuery.get.matches(layer.tree.root, fullRange, arena):
+          for capture in match.captures:
+            let node = capture.node
+            if node.nodeType == "image":
+              var destination, label, description: string
+              for i in 0 ..< node.namedChildCount:
+                let child = node.namedChild(i)
+                let value = e.text[child.startByte ..< child.endByte]
+                case child.nodeType
+                of "link_destination": destination = value
+                of "link_label": label = referenceLabel(value)
+                of "image_description": description = value
+                else: discard
+              if destination.len == 0:
+                destination = destinations.getOrDefault(
+                  if label.len > 0: label else: referenceLabel(description))
+              if destination.len >= 2 and destination[0] == '<' and destination[^1] == '>':
+                destination = destination[1 ..< destination.high]
+              if destination.len > 0:
+                images[node.startByte] = ImageLink(last: node.endByte, path: destination)
+              continue
+            if node.nodeType notin ["emphasis", "strong_emphasis", "code_span", "strikethrough"]:
+              styleLink(node, e.text, references, styles)
+              continue
+            let flag = case node.nodeType
+              of "strong_emphasis": FlagBold
+              of "code_span": FlagCode
+              of "strikethrough": FlagStrike
+              else: FlagItalic
+            for i in max(node.startByte, 0) ..< min(node.endByte, styles.len):
+              styles[i] = styles[i] or flag
+            node.withTreeCursor(c):
+              if not c.gotoFirstChild():
+                continue
+              while true:
+                let child = c.currentNode
+                if child.nodeType.contains("delimiter"):
+                  child.hide()
+                if not c.gotoNextSibling():
+                  break
+
+      elif layer.language == "markdown" and layer.depth == 0:
+        arena.restoreCheckpoint(0)
+        for match in blockQuery.matches(layer.tree.root, fullRange, arena):
+          for capture in match.captures:
+            let node = capture.node
+            let nodeType = node.nodeType
+            if nodeType == "link_reference_definition":
+              continue
+            let lineStart = lineStartOf(e.text, node.startByte)
+            if nodeType == "block_quote":
+              var first = lineStart
+              while first < node.endByte:
+                quoteDepths[first] = quoteDepths.getOrDefault(first) + 1
+                let last = e.text.find('\n', first)
+                if last < 0:
+                  break
+                first = last + 1
+              continue
+            if nodeType == "block_quote_marker":
+              node.hide()
+              continue
+            if nodeType == "block_continuation":
+              var first = node.startByte
+              for i in node.startByte ..< node.endByte:
+                if e.text[i] == '>':
+                  let last = if i + 1 < node.endByte and e.text[i + 1] == ' ': i + 2 else: i + 1
+                  for j in first ..< last:
+                    styles[j] = styles[j] or FlagHidden
+                  first = last
+              continue
+            if nodeType == "thematic_break":
+              lines[lineStart] = LineInfo(kind: RuleBlock)
+              node.hide()
+              continue
+            if nodeType == "pipe_table":
+              tables[lineStart] = collectTable(node, e.text)
+              continue
+            if nodeType in ["fenced_code_block", "indented_code_block"]:
+              codeBlocks[lineStart] = collectCode(node, e.text)
+              continue
+            var info = lines.getOrDefault(lineStart)
+            if nodeType.startsWith("atx_h"):
+              info.kind = Heading
+              info.level = ord(nodeType[5]) - ord('0')
+              node.hide()
+            elif nodeType == "list_marker_dot" or nodeType == "list_marker_parenthesis":
+              info.kind = ListItem
+              info.ordered = true
+              info.indent = node.startByte - lineStart
+            elif nodeType.startsWith("list_marker"):
+              info.kind = ListItem
+              info.indent = node.startByte - lineStart
+              node.hide()
+            elif nodeType == "task_list_marker_checked":
+              info.checkbox = 2
+              node.hide()
+            elif nodeType == "task_list_marker_unchecked":
+              info.checkbox = 1
+              node.hide()
+            lines[lineStart] = info
+
+    e.styles = styles
+    e.lines = lines
+    e.tables = tables
+    e.codeBlocks = codeBlocks
+    e.quoteDepths = quoteDepths
+    e.images = images
+
+  proc updateStyles(self: MarkdownRenderer, e: Entry) {.async.} =
+    if e.updatingStyles:
+      return
+    e.updatingStyles = true
+    defer: e.updatingStyles = false
+    let language = getLoadedLanguage("markdown")
+    if language.isNil:
+      return
+    let blockQuery = await self.getBlockQuery(language)
+    if blockQuery.isNone:
+      return
+    var inlineQuery = TSQuery.none
+    let inlineLanguage = getLoadedLanguage("markdown_inline")
+    if not inlineLanguage.isNil:
+      inlineQuery = await self.getInlineQuery(inlineLanguage)
+    e.collectStyles(e.syntaxMap.snapshot, inlineQuery, blockQuery.get)
+    if e.styles.len > 0:
+      self.requestRender()
+
+  proc attach(self: MarkdownRenderer, e: Entry) =
+    e.syntaxMap.loadInjectionLanguage = proc(languageName: string) {.gcsafe, raises: [].} =
+      asyncSpawn self.loadInjectionLanguage(e, languageName)
+    discard e.syntaxMap.onParsed.subscribe(proc() =
+      asyncSpawn self.updateStyles(e))
+    e.syntaxMap.setLanguage(self.language, self.highlightQuery, self.injectionQuery, Rope.new(e.text))
+    e.syntaxMap.reparse()
+
+  proc loadLanguage(self: MarkdownRenderer) {.async.} =
+    if self.languageLoading or self.languageReady:
+      return
+    self.languageLoading = true
+    defer:
+      self.languageLoading = false
+
+    let language = await getTreesitterLanguage(self.vfs, "markdown")
+    if language.isNone:
+      log lvlError, "Failed to load markdown treesitter language"
+      return
+    let highlights = await language.get.queryFile(self.vfs, "highlights", "app://languages/markdown/queries/highlights.scm")
+    let injections = await language.get.queryFile(self.vfs, "injections", "app://languages/markdown/queries/injections.scm", cacheOnFail = false)
+    self.language = language.get
+    self.highlightQuery = highlights.get(nil)
+    self.injectionQuery = injections.get(nil)
+    self.languageReady = true
+    for e in self.entries.values:
+      self.attach(e)
+
+  proc evictOldEntries(self: MarkdownRenderer) =
+    if self.entries.len > MaxCachedEntries:
+      var toRemove: seq[string]
+      for key, e in self.entries:
+        if e.lastUsed < self.tick - MaxCachedEntries:
+          toRemove.add key
+      for key in toRemove:
+        for image in self.entries[key].loadedImages.values:
+          image.releaseImage()
+        self.entries.del key
+
+    if self.externalEntries.len > MaxCachedEntries:
+      var toRemove: seq[int]
+      for key, e in self.externalEntries:
+        if e.lastUsed < self.tick - MaxCachedEntries:
+          toRemove.add key
+      for key in toRemove:
+        for image in self.externalEntries[key].loadedImages.values:
+          image.releaseImage()
+        self.externalEntries.del key
+
+  proc getExternalEntry(self: MarkdownRenderer, text: string, syntaxMap: SyntaxMap): Entry =
+    inc self.tick
+    let key = cast[int](syntaxMap)
+    var e = self.externalEntries.getOrDefault(key)
+    if e == nil:
+      self.evictOldEntries()
+      e = Entry(syntaxMap: syntaxMap, text: text)
+      self.externalEntries[key] = e
+      discard syntaxMap.onParsed.subscribe(proc() =
+        asyncSpawn self.updateStyles(e))
+    elif e.text != text:
+      # Offsets of the old styles don't apply to the new text.
+      e.text = text
+      e.styles = @[]
+      e.lines.clear()
+      e.tables.clear()
+      e.codeBlocks.clear()
+      e.quoteDepths.clear()
+      e.images.clear()
+      for image in e.loadedImages.values:
+        image.releaseImage()
+      e.loadedImages.clear()
+    if e.styles.len == 0:
+      asyncSpawn self.updateStyles(e)
+    e.lastUsed = self.tick
+    return e
+
+  proc getEntry(self: MarkdownRenderer, text: string): Entry =
+    inc self.tick
+    self.entries.withValue(text, existing):
+      existing[].lastUsed = self.tick
+      return existing[]
+
+    self.evictOldEntries()
+    let e = Entry(text: text, syntaxMap: newSyntaxMap(), lastUsed: self.tick)
+    self.entries[text] = e
+    if self.languageReady:
+      self.attach(e)
+    else:
+      asyncSpawn self.loadLanguage()
+    return e
+
+  proc wordsInRange(text: string, styles: seq[uint8], first, last: int,
+      unescapePipes = false, images = initTable[int, ImageLink]()): seq[Word] =
+    var word: Word
+    var runText = ""
+    var runFlags = 0'u8
+
+    template endRun() =
+      if runText.len > 0:
+        word.add Run(text: runText, flags: runFlags)
+        runText = ""
+
+    template endWord() =
+      endRun()
+      if word.len > 0:
+        result.add word
+        word = @[]
+
+    template space() =
+      if runText.len > 0:
+        runText.add ' '
+        endWord()
+      elif word.len > 0:
+        word[^1].text.add ' '
+        endWord()
+      elif result.len > 0 and result[^1].len > 0 and result[^1][^1].imagePath.len > 0:
+        result[^1][^1].text.add ' '
+
+    var imageEnd = first
+    for i in first ..< last:
+      if i < imageEnd:
+        continue
+      if i in images and images[i].last <= last:
+        endWord()
+        let link = images[i]
+        result.add @[Run(text: text[i ..< link.last], imagePath: link.path, image: link.image)]
+        imageEnd = link.last
+        continue
+      let c = text[i]
+      let flags = if i < styles.len: styles[i] else: 0'u8
+      if (flags and FlagHidden) != 0:
+        continue
+      if unescapePipes and c == '\\' and i + 1 < last and text[i + 1] == '|':
+        continue
+      if c in {' ', '\t', '\r'}:
+        space()
+        continue
+      let style = flags and StyleMask
+      if style != runFlags:
+        endRun()
+        runFlags = style
+      runText.add c
+    space()
+
+  proc splitBlocks(text: string, styles: seq[uint8], lines: Table[int, LineInfo],
+      tables: Table[int, MarkdownTable],
+      codeBlocks = initTable[int, MarkdownCode](), quoteDepths = initTable[int, int](),
+      firstByte = 0, lastByte = -1, quoteDepth = 0,
+      images = initTable[int, ImageLink]()): seq[MdBlock] =
+    var current: seq[Word]
+    var currentInfo = LineInfo()
+
+    template endParagraph() =
+      if current.len > 0:
+        result.add MdBlock(info: currentInfo, words: current)
+        current = @[]
+      currentInfo = LineInfo()
+
+    let limit = if lastByte < 0: text.len else: lastByte
+    var lineStart = firstByte
+    while lineStart < limit or (lineStart == limit and limit == text.len):
+      if quoteDepths.getOrDefault(lineStart) > quoteDepth:
+        endParagraph()
+        var quoteEnd = lineStart
+        while quoteEnd < limit and quoteDepths.getOrDefault(quoteEnd) > quoteDepth:
+          let last = text.find('\n', quoteEnd)
+          quoteEnd = if last < 0: limit else: min(last + 1, limit)
+        result.add MdBlock(info: LineInfo(kind: QuoteBlock),
+          children: splitBlocks(text, styles, lines, tables, codeBlocks, quoteDepths,
+            lineStart, quoteEnd, quoteDepth + 1, images))
+        lineStart = quoteEnd
+        continue
+      if lineStart in codeBlocks:
+        endParagraph()
+        let code = codeBlocks[lineStart]
+        result.add MdBlock(info: LineInfo(kind: CodeBlock), code: code)
+        lineStart = code.endByte
+        while lineStart < text.len and lineStart > 0 and text[lineStart - 1] != '\n':
+          inc lineStart
+        continue
+      if lineStart in tables:
+        endParagraph()
+        let table = tables[lineStart]
+        var blk = MdBlock(info: LineInfo(kind: TableBlock), alignments: table.alignments)
+        for row in table.rows:
+          var cells: seq[seq[Word]]
+          for cell in row:
+            cells.add wordsInRange(text, styles, cell.first, cell.last, unescapePipes = true, images = images)
+          blk.rows.add cells
+        result.add blk
+        lineStart = table.endByte
+        while lineStart < text.len and lineStart > 0 and text[lineStart - 1] != '\n':
+          inc lineStart
+        continue
+
+      var lineEnd = text.find('\n', lineStart)
+      if lineEnd < 0 or lineEnd > limit:
+        lineEnd = limit
+
+      if lines.getOrDefault(lineStart).kind == RuleBlock:
+        endParagraph()
+        result.add MdBlock(info: LineInfo(kind: RuleBlock))
+        lineStart = lineEnd + 1
+        continue
+
+      var blank = true
+      for i in lineStart ..< lineEnd:
+        if text[i] notin {' ', '\t', '\r'} and
+            (i >= styles.len or (styles[i] and FlagHidden) == 0):
+          blank = false
+          break
+
+      if blank:
+        endParagraph()
+      else:
+        if lineStart in lines:
+          endParagraph()
+          currentInfo = lines[lineStart]
+        current.add wordsInRange(text, styles, lineStart, lineEnd, images = images)
+        if currentInfo.kind == Heading:
+          endParagraph()
+
+      lineStart = lineEnd + 1
+    endParagraph()
+
+  proc toTextFlags(flags: uint8): UiTextFlags =
+    if (flags and FlagBold) != 0:
+      result.incl UiTextFlag.Bold
+    if (flags and FlagItalic) != 0:
+      result.incl UiTextFlag.Italic
+    if (flags and FlagStrike) != 0:
+      result.incl UiTextFlag.Strikethrough
+
+  proc layoutImage(b: var UiBuilder, nodeIdx: int, userData: int) =
+    let node = b.frame.nodes[nodeIdx].addr
+    let intrinsic = node.maxSize
+    let parent = b.frame.nodes[node.parent].addr
+    let padding = b.nodeStyle(parent).paddingX * 2
+    let width = if parent.size.x > padding:
+      min(intrinsic.x, max(1.0'f32, parent.size.x - padding))
+    else:
+      intrinsic.x
+    let size = nuiMath.vec2(width, width * intrinsic.y / intrinsic.x)
+    if node.size != size:
+      node.size = size
+      parent.flags.incl PostProcessChildren
+    b.frame.customCommands[node.commandsIndex - 1][0].size = size
+
+  proc renderRun(b: var UiBuilder, run: Run, scale = 1.0'f32, bold = false) =
+    if run.image != nil and run.image.loaded and b.backendType != UiBackendType.Terminal:
+      let image = run.image
+      image.markVisible()
+      b.node:
+        b.debugName("markdown-image")
+        discard b.size(image.width.float32, image.height.float32)
+          .maxSize(image.width.float32, image.height.float32).customLayout(layoutImage)
+        var commands = b.frame.arena[].allocArray(1, UiRenderCommand)
+        commands[0] = UiRenderCommand(kind: CmdImage, imageId: image.image,
+          size: nuiMath.vec2(image.width.float32, image.height.float32), uv1: nuiMath.vec2(1, 1),
+          color: rgba(1, 1, 1, 1), samplerMode: TextureSamplerMode.Linear,
+          premultipliedAlpha: true)
+        discard b.customRenderCommands(commands)
+      return
+    b.node:
+      discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText))
+      let flags = if bold: run.flags or FlagBold else: run.flags
+      if flags != 0:
+        discard b.textFlags(flags.toTextFlags)
+      if (flags and FlagCode) != 0:
+        let mono = b.themeTextStyle(UiStyleIndexDefaultMono)
+        discard b.fontId(mono.fontId).fontSize(mono.fontSize * scale)
+        discard b.textColor(b.themeStyle(UiStyleIndexAccent)[].fillColor)
+      elif scale != 1.0:
+        discard b.fontSize(b.themeTextStyle(UiStyleIndexDefaultText).fontSize * scale)
+      if (flags and FlagLink) != 0:
+        b.debugName("markdown-link")
+        discard b.focusable({FocusTabStop, FocusActivatable})
+          .semanticRole(SemanticButton).semanticLabel(run.text)
+        let semanticActivations = b.semanticActivateCount(b.currentNode.id)
+        let activated = b.wasClicked() or b.wasFocusActivated() or semanticActivations > 0
+        let hovered = b.wasHovered()
+        var linkFlags = flags.toTextFlags
+        linkFlags.incl UiTextFlag.Underline
+        discard b.textFlags(linkFlags)
+          .textColor(b.themeStyle(UiStyleIndexAccent)[].fillColor)
+        if hovered or activated or b.wasPressed():
+          discard b.fillBackground()
+            .backgroundColor(b.themeStyle(UiStyleIndexButtonHover)[].fillColor)
+      discard b.text(run.text)
+
+  proc renderWords(b: var UiBuilder, words: seq[Word], scale = 1.0'f32, bold = false) =
+    for word in words:
+      if word.len == 1:
+        b.renderRun(word[0], scale, bold)
+      else:
+        # Keep the runs of one word together so wrapping only happens between words.
+        # Mixed fonts in one line: flex has no baseline alignment, so center instead.
+        b.node:
+          discard b.fit().flexLayout().flexDirection(FlexDirectionRow).alignItems(FlexAlignCenter)
+          for run in word:
+            b.renderRun(run, scale, bold)
+
+  proc renderTable(b: var UiBuilder, blk: MdBlock) =
+    var columns = newSeq[UiGridTrack](blk.alignments.len)
+    for column in columns.mitems:
+      column = gridFr(1)
+    b.node:
+      b.debugName("markdown-table")
+      discard b.fillX().fitY().gridLayout().gridTemplateColumns(columns).gridGaps(0, 0)
+      for rowIndex, row in blk.rows:
+        for columnIndex, words in row:
+          b.node:
+            b.debugName("markdown-table-cell")
+            discard b.fitY().fillBackground()
+              .styleIndex(if rowIndex == 0: UiStyleIndexHeader else: UiStyleIndexPanel)
+              .cornerRadius(0)
+              .paddingRelative(4.0'f32 / 18.0'f32)
+              .borderWidth(if b.backendType == UiBackendType.Terminal: 0.0'f32 else: 1.0'f32)
+              .borderColor(b.themeStyle(UiStyleIndexPanel)[].borderColor)
+            discard b.minHeight(b.themeTextStyle(UiStyleIndexDefaultText).fontSize)
+            b.node:
+              discard b.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow)
+                .flexWrap(FlexWrap).alignItems(FlexAlignCenter)
+                .justifyContent(blk.alignments[columnIndex]).backendGap(0, 2)
+              b.renderWords(words, bold = rowIndex == 0)
+
+  proc codeLines(text: string, code: MarkdownCode, styles: seq[uint8] = @[]): seq[CellRange] =
+    var first = code.content.first
+    while first < code.content.last:
+      var last = text.find('\n', first)
+      if last < 0 or last > code.content.last:
+        last = code.content.last
+      var start = first
+      while start < last and start < styles.len and (styles[start] and FlagHidden) != 0:
+        inc start
+      # The parser already excludes indentation before the content node itself.
+      if first != code.content.first or first == lineStartOf(text, first):
+        var columns = 0
+        while start < last and columns < code.indent:
+          if text[start] == ' ':
+            inc columns
+          elif text[start] == '\t':
+            columns += 4 - columns mod 4
+          else:
+            break
+          inc start
+      var finish = last
+      if finish > start and text[finish - 1] == '\r':
+        dec finish
+      result.add CellRange(first: start, last: finish)
+      first = last + 1
+    if code.indented:
+      while result.len > 0 and text[result[^1].first ..< result[^1].last].strip().len == 0:
+        result.setLen(result.len - 1)
+    if result.len == 0:
+      result.add CellRange(first: first, last: first)
+
+  proc renderCode(b: var UiBuilder, text: string, code: MarkdownCode,
+      syntaxMap: SyntaxMap, syntaxTheme: Theme, styles: seq[uint8]) =
+    var arena = initArena(128 * 1024)
+    var highlighter = Highlighter.none
+    if syntaxMap != nil and syntaxTheme != nil:
+      highlighter = Highlighter.init(syntaxMap).some
+    let content = syntaxMap.snapshot.rope
+    var iter = StyledChunkIterator.init(content, arena.addr, highlighter, syntaxTheme)
+    let mono = b.themeTextStyle(UiStyleIndexDefaultMono)[]
+    let foreground = mono.textColor
+    let defaultColor = chroma.color(foreground.r, foreground.g, foreground.b, foreground.a)
+    iter.setThemeColors(defaultColor, defaultColor, defaultColor, defaultColor, defaultColor, @[])
+    iter.seek(content.offsetToPoint(code.content.first))
+    var chunk = iter.next()
+    b.layoutVertical:
+      b.debugName("markdown-code")
+      discard b.fillX().fitY().styleIndex(UiStyleIndexPanel).fillBackground()
+        .paddingRelative(6.0'f32 / 18.0'f32).gap(0).maskChildren()
+      for line in codeLines(text, code, styles):
+        let start = content.offsetToPoint(line.first)
+        let finish = content.offsetToPoint(line.last)
+        b.layoutHorizontal:
+          b.debugName("markdown-code-line")
+          discard b.fit().gap(0).minHeight(mono.fontSize)
+          var column = 0
+          while chunk.isSome:
+            let styled = chunk.get
+            if styled.point.row > start.row or styled.point >= finish:
+              break
+            if styled.endPoint > start:
+              let a = max(start.column.int - styled.point.column.int, 0)
+              let z = min(finish.column.int - styled.point.column.int, styled.len)
+              if z > a:
+                var value = ""
+                for ch in styled.toOpenArray.toOpenArray(a, z - 1):
+                  if ch == '\t':
+                    let spaces = 4 - column mod 4
+                    value.add ' '.repeat(spaces)
+                    column += spaces
+                  else:
+                    value.add ch
+                    if (ch.uint8 and 0xC0'u8) != 0x80'u8:
+                      inc column
+                var flags: UiTextFlags
+                if theme.Bold in styled.fontStyle:
+                  flags.incl UiTextFlag.Bold
+                if theme.Italic in styled.fontStyle:
+                  flags.incl UiTextFlag.Italic
+                if theme.Underline in styled.fontStyle:
+                  flags.incl UiTextFlag.Underline
+                let c = styled.color
+                b.node:
+                  discard b.fit().textStyleIndex(int(UiStyleIndexDefaultMono))
+                    .textFlags(flags).textColor(rgba(c.r, c.g, c.b, c.a)).text(value)
+            chunk = iter.next()
+
+  proc renderBlocks(b: var UiBuilder, blocks: seq[MdBlock], text: string,
+      syntaxMap: SyntaxMap, syntaxTheme: Theme, styles: seq[uint8]) =
+    b.layoutVertical("markdown"):
+      discard b.fillX().fitY().gap(8)
+      for blk in blocks:
+        let info = blk.info
+        case info.kind
+        of RuleBlock:
+          b.node:
+            b.debugName("markdown-rule")
+            discard b.fillX().height(if b.backendType == UiBackendType.Terminal: 1.0'f32
+              else: max(1.0'f32, b.themeStyle(UiStyleIndexPanel)[].borderWidth))
+              .fillBackground().backgroundColor(b.themeStyle(UiStyleIndexPanel)[].borderColor)
+        of QuoteBlock:
+          b.node:
+            b.debugName("markdown-quote")
+            discard b.fillX().fitY().styleIndex(UiStyleIndexPanel).fillBackground()
+              .paddingRelative(6.0'f32 / 18.0'f32)
+              .borderWidths(if b.backendType == UiBackendType.Terminal: 1.0'f32 else: 3.0'f32,
+                0, 0, 0).borderColor(b.themeStyle(UiStyleIndexAccent)[].fillColor)
+            b.renderBlocks(blk.children, text, syntaxMap, syntaxTheme, styles)
+        of CodeBlock:
+          b.renderCode(text, blk.code, syntaxMap, syntaxTheme, styles)
+        of TableBlock:
+          b.renderTable(blk)
+        of Paragraph, Heading:
+          b.node:
+            discard b.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow)
+              .flexWrap(FlexWrap).alignItems(FlexAlignCenter).backendGap(0, 2)
+            if info.kind == Heading:
+              b.renderWords(blk.words, HeadingScales[clamp(info.level, 1, 6) - 1], bold = true)
+            else:
+              b.renderWords(blk.words)
+        of ListItem:
+          b.node:
+            discard b.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow)
+            if info.indent > 0:
+              b.node:
+                discard b.size(info.indent.float32 * ListIndentWidth, 1)
+            if info.checkbox != 0:
+              b.renderRun(Run(text: if info.checkbox == 2: "[x] " else: "[ ] ", flags: FlagCode))
+            elif not info.ordered:
+              b.renderRun(Run(text: "• ", flags: 0))
+            b.node:
+              discard b.fitY().flex(1, 1, 0).flexLayout().flexDirection(FlexDirectionRow)
+                .flexWrap(FlexWrap).alignItems(FlexAlignCenter).backendGap(0, 2)
+              b.renderWords(blk.words)
+
+  proc renderEntry(self: MarkdownRenderer, b: var UiBuilder, entry: Entry, basePath: string) =
+    var syntaxTheme: Theme
+    if self.services != nil:
+      if self.services.getService(ThemeService).getSome(themes):
+        syntaxTheme = themes.theme
+    if self.services != nil and not self.vfs.isNil and b.backendType != UiBackendType.Terminal:
+      for link in entry.images.mvalues:
+        let path = self.vfs.resolveCachedImagePath(link.path, basePath)
+        if path notin entry.loadedImages:
+          entry.loadedImages[path] = acquireImage(self.vfs, path)
+        link.image = entry.loadedImages[path]
+    b.renderBlocks(splitBlocks(entry.text, entry.styles, entry.lines, entry.tables,
+      entry.codeBlocks, entry.quoteDepths, images = entry.images), entry.text, entry.syntaxMap, syntaxTheme, entry.styles)
+
+  proc renderMarkdown*(b: var UiBuilder, text: string, basePath = "") =
+    var renderer: MarkdownRenderer
+    {.cast(gcsafe).}:
+      renderer = gRenderer
+    if text.len == 0:
+      return
+    if renderer == nil:
+      b.node:
+        discard b.fillX().fitY().textStyleIndex(int(UiStyleIndexDefaultText))
+          .wrapText().text(text)
+      return
+    let entry = renderer.getEntry(text)
+    renderer.renderEntry(b, entry, basePath)
+
+  proc renderMarkdownWithSyntaxMap*(b: var UiBuilder, text: string, syntaxMap: SyntaxMap, basePath = "") =
+    var renderer: MarkdownRenderer
+    {.cast(gcsafe).}:
+      renderer = gRenderer
+    if renderer == nil or syntaxMap.isNil:
+      b.renderMarkdown(text, basePath)
+      return
+    if text.len == 0:
+      return
+    let entry = renderer.getExternalEntry(text, syntaxMap)
+    renderer.renderEntry(b, entry, basePath)
+
+  proc clearMarkdownCache*() =
+    {.cast(gcsafe).}:
+      if gRenderer != nil:
+        for entry in gRenderer.entries.values:
+          for image in entry.loadedImages.values:
+            image.releaseImage()
+        for entry in gRenderer.externalEntries.values:
+          for image in entry.loadedImages.values:
+            image.releaseImage()
+        gRenderer.entries.clear()
+        gRenderer.externalEntries.clear()
+
+  proc init_module_markdown_renderer*() {.cdecl, exportc, dynlib.} =
+    let services = getServices()
+    {.cast(gcsafe).}:
+      gRenderer = MarkdownRenderer(services: services, vfs: services.getServiceChecked(VFSService).vfs)

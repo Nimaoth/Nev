@@ -192,6 +192,10 @@ type TextDocumentEditor* = ref object of DocumentEditor
 
   customHeader*: string
 
+  markdownPreview*: bool
+  markdownText*: string
+  markdownTextRevision*: int = -1
+
   onModeChanged*: Event[tuple[removed: seq[string], added: seq[string]]]
   onSelectionsChanged*: Event[tuple[editor: TextDocumentEditor]]
 

@@ -207,6 +207,7 @@ type
     currentContentFailedToParse*: bool
     isParsingAsync*: bool
     reparseRequested: bool
+    parseGeneration: uint64
     changes*: seq[tuple[edit: TSInputEdit, rope: Rope]]
     changesAsync*: seq[tuple[edit: TSInputEdit, rope: Rope]]
     onParsed*: Event[void]
@@ -389,6 +390,7 @@ proc treesOverlapping*(self: SyntaxMapSnapshot, range: Range[int]): seq[TsTree] 
     result.add self.layers[layer].tree
 
 proc clear*(self: SyntaxMap) =
+  inc self.parseGeneration
   self.clearHighlightCache(clearRegexes = true)
   self.language = nil
   self.highlightQuery = nil
@@ -400,6 +402,7 @@ proc clear*(self: SyntaxMap) =
 
 proc resetTree*(self: SyntaxMap, rope: sink Rope) =
   ## Reset the parse state but keep the language and query (for when buffer content changes).
+  inc self.parseGeneration
   self.clearHighlightCache()
   self.currentContentFailedToParse = false
   self.changes.setLen(0)
@@ -459,6 +462,7 @@ proc tsTree*(self: SyntaxMap): TsTree =
 
 proc setLanguage*(self: SyntaxMap, language: TSLanguage, highlightQuery: TSQuery,
                   injectionQuery: TSQuery, rope: sink Rope) =
+  inc self.parseGeneration
   self.clearHighlightCache(clearRegexes = true)
   self.language = language
   self.highlightQuery = highlightQuery
@@ -792,11 +796,12 @@ proc reparseAsync(self: SyntaxMap) {.async.} =
   self.changesAsync.setLen(0)
 
   while true:
-    if self.currentContentFailedToParse:
+    if self.language.isNil or self.currentContentFailedToParse:
       return
 
     self.reparseRequested = false
     let oldLanguage = self.language
+    let generation = self.parseGeneration
     let rope = self.currentSnapshot.rope
 
     # Parse root layer
@@ -830,11 +835,11 @@ proc reparseAsync(self: SyntaxMap) {.async.} =
       for language in requestedLanguages:
         self.loadInjectionLanguage(language)
 
-    if self.language != oldLanguage:
-      # echo &"reparseAsync: language changed during parse, restarting"
-      # rootTree.delete()
-      self.changes.setLen(0)
+    if self.parseGeneration != generation or self.language != oldLanguage:
+      # The buffer or queries may have been reset even with the same language.
+      self.changes.add(self.changesAsync)
       self.changesAsync.setLen(0)
+      self.applyEdits()
       continue
 
     if not ok:

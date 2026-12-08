@@ -7,6 +7,7 @@ import std/[base64, unittest, threadpool, options]
 import nimsumtree/rope
 import misc/[gif, image_decoder, rope_regex, custom_async]
 import image, vfs_service
+import markdown_renderer
 import nuigi
 include ../../modules/markdown_component
 import text/display_map
@@ -19,9 +20,9 @@ type MarkdownImageFixture = object
   document: Document
   display: DisplayMap
 
-proc newMarkdownImageFixture(): MarkdownImageFixture =
+proc newMarkdownImageFixture(filename = "images.md"): MarkdownImageFixture =
   result.document = newDocument()
-  result.document.filename = "images.md"
+  result.document.filename = filename
   result.document.vfs = newVFSInMemory()
   result.text = newTextComponent()
   result.text.buffer = initBuffer(content = "![one](a.png)\nblank\n![two](b.png)")
@@ -42,8 +43,16 @@ proc newMarkdownImageFixture(): MarkdownImageFixture =
   editor.addComponent(result.markdown)
   for i, path in ["a.png", "b.png"]:
     let resolved = result.document.resolveImagePath(path, @[])
-    result.markdown.images[resolved] = MarkdownImage(path: resolved, active: true,
-      loaded: true, image: UiImageId(i + 1), width: 10, height: 10)
+    let platform = gServices.getServiceChecked(PlatformService).platform
+    let upload = platform.uploadImagePixelsImpl
+    platform.uploadImagePixelsImpl = nil
+    let image = acquireImage(result.document.vfs, resolved)
+    platform.uploadImagePixelsImpl = upload
+    image.loaded = true
+    image.image = UiImageId(i + 1)
+    image.width = 10
+    image.height = 10
+    result.markdown.images[resolved] = image
 
 proc imageRendererIds(fixture: MarkdownImageFixture): HashSet[int64] =
   for chunk in fixture.display.overlay.snapshot.map.items(()):
@@ -199,7 +208,7 @@ proc checkImageDeletionRefresh() =
     fixture.waitForImageOverlays(expectedCount)
     check not flickered[]
     check fixture.markdown.images[path] == survivingImage
-    check survivingImage.active and survivingImage.loaded
+    check survivingImage.loaded
     check survivingImage.image.uint64 == 2
 
 proc checkSupersededImageRefresh() =
@@ -256,6 +265,86 @@ suite "Markdown image refresh":
   test "superseded replacements retain in-flight renderers and retire them after installation":
     checkSupersededImageRefresh()
 
+  test "renderer borrows component images without reloading or destroying their textures":
+    let fixture = newMarkdownImageFixture("docs/images.md")
+    defer: componentDeinitialize(fixture.markdown)
+    const markdownInjections = staticRead("../../languages/markdown/queries/injections.scm")
+    waitFor fixture.document.vfs.write("app://languages/markdown/queries/injections.scm", markdownInjections)
+    gServices.addService(VFSService(vfs: fixture.document.vfs))
+    gServices.waitForServices()
+    init_module_markdown_renderer()
+    defer: clearMarkdownCache()
+    let destroyed = new(seq[uint64])
+    let platform = gServices.getServiceChecked(PlatformService).platform
+    platform.destroyImageImpl = proc(self: Platform, image: UiImageId) {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        destroyed[].add image.uint64
+    proc measure(text: openArray[char], fontId: UiFontId, fontSize, maxWidth: float32,
+        flags: UiTextFlags): UiTextArrangement {.gcsafe, raises: [].} =
+      result.size = nuiMath.vec2(text.len.float32 * 8, 20)
+    var builder = newBuilder(measure)
+    var found = false
+    for i in 0 ..< 1000:
+      discard builder.beginUiFrame(400, 400, UiInputSnapshot())
+      builder.node:
+        discard builder.width(400).fitY()
+        builder.renderMarkdown("![one](a.png)", basePath = "docs")
+      builder.endUiFrame()
+      for node in builder.frame.nodes:
+        if node.debugName == "markdown-image":
+          found = true
+      if found:
+        break
+      waitFor sleepAsync(1.milliseconds)
+    require found
+    fixture.markdown.discardImages()
+    check 1'u64 notin destroyed[]
+    check 2'u64 in destroyed[]
+    clearMarkdownCache()
+    check 1'u64 in destroyed[]
+
+  test "concurrent image requests share loading and cache clearing preserves borrowers":
+    let files = newVFSInMemory()
+    waitFor files.write("shared.gif", decode(
+      "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAICRAEAOw=="))
+    let uploaded = new(int)
+    let destroyed = new(seq[uint64])
+    let platform = gServices.getServiceChecked(PlatformService).platform
+    platform.uploadImagePixelsImpl = proc(self: Platform, image: UiImageId, width, height: int,
+        pixels: openArray[ColorRGBX]): UiImageId {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        inc uploaded[]
+        return UiImageId(100 + uploaded[])
+    platform.destroyImageImpl = proc(self: Platform, image: UiImageId) {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        destroyed[].add image.uint64
+    let first = acquireImage(files, "shared.gif")
+    let second = acquireImage(files, "shared.gif")
+    check first == second
+    for i in 0 ..< 1000:
+      if first.loaded:
+        break
+      waitFor sleepAsync(1.milliseconds)
+    require first.loaded
+    check uploaded[] == 1
+    image_cache.clearImageCache()
+    for i in 0 ..< 1000:
+      if first.loaded:
+        break
+      waitFor sleepAsync(1.milliseconds)
+    require first.loaded
+    check uploaded[] == 2
+    check second.image.uint64 == 102
+    first.releaseImage()
+    check destroyed[] == @[101'u64]
+    second.releaseImage()
+    check destroyed[] == @[101'u64, 102'u64]
+    let cancelled = acquireImage(files, "shared.gif")
+    cancelled.releaseImage()
+    let beforeCancelWait = uploaded[]
+    waitFor sleepAsync(50.milliseconds)
+    check uploaded[] == beforeCancelWait
+
   test "Markdown GIF playback updates the existing texture and stops when discarded":
     let fixture = newMarkdownImageFixture()
     defer: componentDeinitialize(fixture.markdown)
@@ -271,9 +360,8 @@ suite "Markdown image refresh":
       {.cast(gcsafe).}:
         uploads[].add(pixels[0])
         return if image.uint64 == 0: UiImageId(99) else: image
-    let image = MarkdownImage(path: path, active: true)
+    let image = acquireImage(fixture.document.vfs, path)
     fixture.markdown.images[path] = image
-    let task = fixture.markdown.loadMarkdownImage(fixture.document, image)
     for i in 0 ..< 100:
       if image.loaded:
         break
@@ -281,7 +369,7 @@ suite "Markdown image refresh":
     require image.loaded
     check image.image.uint64 == 99
     check uploads[][0].r == 255
-    image.player.markVisible()
+    image.markVisible()
     for i in 0 ..< 100:
       if uploads[].len >= 2:
         break
@@ -289,7 +377,6 @@ suite "Markdown image refresh":
     require uploads[].len >= 2
     check uploads[][1].b == 255
     fixture.markdown.discardImages()
-    waitFor task
     let count = uploads[].len
     waitFor sleepAsync(100.milliseconds)
     check uploads[].len == count
@@ -392,8 +479,8 @@ proc checkImageEditorGifPlayback() =
 
   let superseded = editors.createDocument("image", "gif-test://animation.gif", load = false).ImageDocument
   let supersededEditor = editors.createEditorForDocument(superseded).get()
-  let before = uploads.colors.len
   superseded.load()
+  let before = uploads.colors.len
   superseded.load("gif-test://static.png")
   superseded.waitForLoad()
   waitFor sleepAsync(150.milliseconds)

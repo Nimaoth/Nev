@@ -12,6 +12,8 @@ import view, treesitter/treesitter
 import treesitter_component, decoration_component, hover_component, contextline_component
 import text_editor_component
 import app/theme_styles
+import markdown_renderer
+from vfs import parentDirectory
 
 import nuigi
 import nuigi/debug/profiler
@@ -2416,13 +2418,14 @@ proc createUINui*(self: TextDocumentEditor, nui: var UiBuilder) {.gcsafe, raises
     let pendingScroll = tec != nil and (
       tec.nuiPendingScrollDeltaY != 0 or tec.nuiPendingScrollToY.isSome or
       tec.nuiPendingScrollTo.isSome or tec.nuiPendingScrollToX.isSome)
+    let isMarkdown = self.document != nil and self.document.languageId == "markdown"
+    let showPreview = isMarkdown and self.markdownPreview
     var panelOptions = ViewPanelOptions(fitContentY: fitContentY,
-      cacheSubtree: true, cacheDirty: dirty or pendingScroll)
+      cacheSubtree: true, cacheDirty: dirty or pendingScroll or showPreview)
     if self.renderHeader and self.services != nil:
       let layout = self.services.getServiceChecked(LayoutService)
       panelOptions = panelOptions.withViewActions(layout, layout.getViewForEditor(self).get(nil))
-    nui.viewPanel("text-root", self.active, self.renderHeader,
-        self.config, panelOptions):
+    template panelHeader() =
       # Header – replicates `createHeader` logic from widget_library (mode, dirty, file, dir + right side)
       let modeText = if self.mode.len == 0: "-" else: self.mode
       let isDirty = if self.document != nil: self.document.lastSavedRevision != self.document.revision else: false
@@ -2453,6 +2456,44 @@ proc createUINui*(self: TextDocumentEditor, nui: var UiBuilder) {.gcsafe, raises
         let rightText = self.customHeader & " | " & readOnlyText & stagedText & diffText & "'" & currentRuneText & "' (U+" & currentRuneHexText & ") " & cursorString(self.selection.first) & "-" & cursorString(self.selection.last)
         nui.node:
           discard nui.fit().textStyleIndex(int(UiStyleIndexDefaultText)).text(rightText)
+
+    template panelButtons() =
+      if isMarkdown:
+        if nui.button(if self.markdownPreview: "Edit" else: "Preview"):
+          nui.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} =
+            self.markdownPreview = not self.markdownPreview
+            self.markDirty())
+
+    if showPreview:
+      if self.markdownTextRevision != self.document.revision:
+        self.markdownText = self.document.contentString
+        self.markdownTextRevision = self.document.revision
+      nui.viewPanel("text-root", self.active, self.renderHeader,
+          self.config, panelOptions):
+        panelHeader()
+      do:
+        panelButtons()
+      do:
+        discard nui.fillBackground().styleIndex(
+          if self.active: UiStyleIndexPanelActive else: UiStyleIndexPanel)
+        nui.node("text-body"):
+          discard nui.fillX()
+          if fitContentY:
+            discard nui.fitY()
+          else:
+            discard nui.fillY()
+          nui.scrollBox:
+            discard nui.fillX().fitY()
+            nui.renderMarkdownWithSyntaxMap(self.markdownText,
+              self.document.treesitterComponent.syntaxMap,
+              basePath = self.document.filename.parentDirectory)
+      return
+
+    nui.viewPanel("text-root", self.active, self.renderHeader,
+        self.config, panelOptions):
+      panelHeader()
+    do:
+      panelButtons()
     do:
       if nui.themeStyleIndices.hasKey("panel2"):
         nui.ensureNodeStyle(nui.currentParent).fillColor =

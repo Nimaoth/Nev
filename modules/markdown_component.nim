@@ -1,4 +1,4 @@
-#use command_component snippet_component text_editor_component treesitter_component decoration_component event_service input_handler move_component theme session
+#use command_component snippet_component text_editor_component treesitter_component decoration_component event_service input_handler move_component theme session image_cache
 const currentSourcePath2 = currentSourcePath()
 include module_base
 
@@ -10,7 +10,8 @@ when implModule:
   import vmath as nevMath
   import nimsumtree/[buffer, sumtree, rope]
   import misc/[util, custom_logger, rope_utils, delayed_task, custom_async, arena, array_view, id, jsonex]
-  import misc/[event, gif_player, rope_regex]
+  import misc/[event, rope_regex]
+  import image_cache
   import text/[syntax_map, snippet]
   import text/overlay_map except OverlayDef, OverlayRenderLocation
   import treesitter/[treesitter, treesitter_types, treesitter_type_conv]
@@ -33,13 +34,6 @@ when implModule:
   let MarkdownComponentId = componentGenerateTypeId()
 
   type
-    MarkdownImage = ref object
-      path: string
-      player: GifPlayer
-      image: UiImageId
-      width, height: int
-      active, loaded: bool
-
     MarkdownComponent* = ref object of Component
       updateTask: DelayedTask
       updateDelimitersTask: DelayedTask
@@ -59,7 +53,8 @@ when implModule:
       imageOverlayId: Option[int]
       imageRenderers: seq[CustomRendererId]
       pendingImageRenderers: HashSet[int64]
-      images: Table[string, MarkdownImage]
+      images: Table[string, CachedImage]
+      imageChangedHandle: Id
       imageUpdateTask: DelayedTask
       imageScanGeneration: int
       loadedHandle, savedHandle: Id
@@ -81,17 +76,12 @@ when implModule:
       return false
     return config.get("markdown.enabled", true)
 
-  proc markdownImageExtension(path: string): string =
-    let suffix = if path.startsWith("https://"): path.find({'?', '#'}) else: -1
-    let extensionPath = if suffix >= 0: path[0 ..< suffix] else: path
-    extensionPath.splitFile.ext.toLowerAscii
-
   proc markdownImagePath*(link: string): Option[string] =
     let start = link.find('(')
     if start < 0 or not link.endsWith(")"):
       return string.none
     let path = link[start + 1 ..< link.high]
-    if path.markdownImageExtension in [".png", ".jpg", ".jpeg", ".gif", ".bmp", ".qoi", ".ppm"]:
+    if path.imageExtension in [".png", ".jpg", ".jpeg", ".gif", ".bmp", ".qoi", ".ppm"]:
       return path.some
     string.none
 
@@ -140,84 +130,19 @@ when implModule:
     decorations.addOverlays(self.imageOverlayId.get, replace = true, overlays)
 
   proc discardImages(self: MarkdownComponent) =
-    let platform = getServiceChecked(PlatformService).platform
     for image in self.images.values:
-      image.active = false
-      image.player.stop()
-      platform.destroyImage(image.image)
-      image.image = UiImageId(0)
+      image.onChanged.unsubscribe(self.imageChangedHandle.Id)
+      image.releaseImage()
     self.images.clear()
 
-  proc loadMarkdownImage(self: MarkdownComponent, document: Document,
-      image: MarkdownImage): Future[void] {.async.} =
-    try:
-      let data = await document.vfs.read(image.path, {Binary})
-      if not image.active:
-        return
-      let animated = image.path.markdownImageExtension == ".gif"
-      let player = newGifPlayer(data, animated)
-      image.player = player
-      await player.decodeFrame()
-      if not image.active:
-        return
-      if player.decoder.error.len > 0 or player.decoder.frame == nil:
-        log lvlError, &"Failed to decode markdown image '{image.path}': {player.decoder.error}"
-        image.active = false
-        return
-      let platform = getServiceChecked(PlatformService).platform
-      let frame = player.decoder.frame
-      image.width = frame.width
-      image.height = frame.height
-      image.image = platform.uploadImagePixels(UiImageId(0), frame.width, frame.height, frame.data)
-      if image.image.uint64 == 0:
-        log lvlError, &"Failed to upload markdown image '{image.path}'"
-        image.active = false
-        return
-      image.loaded = true
-      if not animated:
-        image.player = nil
-      self.scheduleImageUpdate()
-      if not animated:
-        return
-
-      await player.play(
-        proc(): bool {.gcsafe, raises: [].} =
-          let frame = player.decoder.frame
-          if frame.width != image.width or frame.height != image.height or
-              platform.uploadImagePixels(image.image, frame.width, frame.height, frame.data).uint64 == 0:
-            log lvlError, &"Failed to update markdown GIF '{image.path}'"
-            return false
-          true,
-        proc() {.gcsafe, raises: [].} =
-          self.owner.DocumentEditor.markDirty(),
-        proc(message: string) {.gcsafe, raises: [].} =
-          log lvlError, &"Failed to decode markdown GIF '{image.path}': {message}"
-      )
-    except CatchableError as e:
-      if image.active:
-        log lvlError, &"Failed to load markdown image '{image.path}': {e.msg}"
-        image.active = false
-
   proc resolveImagePath(document: Document, path: string, remaps: seq[seq[string]]): string =
-    result = path
-    for remap in remaps:
-      if remap.len != 2:
-        log lvlError, &"Invalid markdown image path remap: {remap}"
-      elif result.startsWith(remap[0]):
-        result = remap[1] & result[remap[0].len .. ^1]
-        break
-    if result.startsWith("https://"):
-      return
-    if not result.isAbsolute and not result.startsWith("/") and
-        not result.startsWith("\\") and not result.contains("://"):
-      result = document.filename.parentDirectory // result
-    result = document.vfs.normalize(result)
+    document.vfs.resolveCachedImagePath(path, document.filename.parentDirectory, remaps)
 
-  proc createImageRenderer(image: MarkdownImage, linkLength: int): CustomOverlayRenderer =
+  proc createImageRenderer(image: CachedImage, linkLength: int): CustomOverlayRenderer =
     return proc(id: int64, size: nevMath.Vec2, localOffset: int, builder: var UiBuilder): nevMath.Vec2 =
-      if localOffset != 0 or not image.active or image.image.uint64 == 0:
+      if localOffset != 0 or not image.loaded or image.image.uint64 == 0:
         return nevMath.vec2(0, size.y)
-      image.player.markVisible()
+      image.markVisible()
       let width = max(size.x.float * imageScale, 1.0) * linkLength.float
       let height = width * image.height.float / image.width.float
       builder.node:
@@ -265,11 +190,17 @@ when implModule:
       let path = document.resolveImagePath(imagePath.get, remaps)
       usedPaths.incl(path)
       if path notin self.images:
-        let image = MarkdownImage(path: path, active: true)
+        let image = acquireImage(document.vfs, path)
         self.images[path] = image
-        asyncSpawn self.loadMarkdownImage(document, image)
+        var wasLoaded = image.loaded
+        image.onChanged.subscribe(self.imageChangedHandle.Id, proc() =
+          if not self.closed and self.owner != nil:
+            self.owner.DocumentEditor.markDirty()
+            if wasLoaded != image.loaded:
+              wasLoaded = image.loaded
+              self.scheduleImageUpdate())
       let image = self.images[path]
-      if not image.loaded or not image.active:
+      if not image.loaded:
         continue
       let renderer = decorations.addCustomRenderer(createImageRenderer(image, r.b.column.int - r.a.column.int))
       self.imageRenderers.add(renderer)
@@ -282,9 +213,8 @@ when implModule:
         unusedPaths.add(path)
     for path in unusedPaths:
       let image = self.images[path]
-      image.active = false
-      image.player.stop()
-      platform.destroyImage(image.image)
+      image.onChanged.unsubscribe(self.imageChangedHandle.Id)
+      image.releaseImage()
       self.images.del(path)
 
   proc setImageScale(value: float) {.raises: [ValueError].} =
@@ -301,13 +231,13 @@ when implModule:
       setImageScale(imageScale * value)
 
   proc clearImageCache() =
+    image_cache.clearImageCache()
     {.cast(gcsafe).}:
       for component in markdownComponents:
         if component.closed or component.owner == nil:
           continue
         if component.owner.DocumentEditor.getDecorationComponent().getSome(decorations):
           component.clearImageRenderers(decorations)
-        component.discardImages()
         component.scheduleImageUpdate()
 
   proc query(self: MarkdownComponent, language: string, name: string, text: string): Future[Option[TSQuery]] {.async.} =
@@ -949,6 +879,7 @@ when implModule:
   proc newMarkdownComponent*(editor: DocumentEditor): MarkdownComponent =
     var res = MarkdownComponent(
       typeId: MarkdownComponentId,
+      imageChangedHandle: newId(),
     )
 
     res.deinitializeImpl = proc(self: Component) =
