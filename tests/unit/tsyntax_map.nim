@@ -63,6 +63,54 @@ proc render(syntaxMap: SyntaxMap, cached: bool, start = Point()): seq[RenderedHi
       result.add (chunk.point...chunk.endPoint, chunk.color,
         chunk.fontStyle, chunk.fontScale)
 
+suite "Syntax map async parsing":
+  test "file content loaded during parsing replaces the initial snapshot":
+    let language = TSLanguage(languageId: "json", impl: treeSitterJson())
+    let syntaxMap = newSyntaxMap()
+    syntaxMap.setLanguage(language, nil, nil,
+      Rope.new("[\n" & "1,\n".repeat(20000) & "1\n]"))
+    syntaxMap.reparse()
+    require syntaxMap.isParsingAsync
+    syntaxMap.resetTree(Rope.new("[2]"))
+    for i in 0..<2000:
+      if not syntaxMap.isParsingAsync:
+        break
+      waitFor sleepAsync(1.milliseconds)
+    require not syntaxMap.isParsingAsync
+    check $syntaxMap.snapshot.rope == "[2]"
+    require syntaxMap.snapshot.layers.len == 1
+    check syntaxMap.tsTree.root.getRange.endByte == 3
+
+  for reset in ["content", "language", "clear and language"]:
+    test "discard in-flight results after resetting " & reset:
+      let language = TSLanguage(languageId: "json", impl: treeSitterJson())
+      let syntaxMap = newSyntaxMap()
+      let initial = "[\n" & "1,\n".repeat(20000) & "1\n]"
+      syntaxMap.setLanguage(language, nil, nil, Rope.new(initial))
+      syntaxMap.reparse()
+      require syntaxMap.isParsingAsync
+
+      if reset == "content":
+        syntaxMap.resetTree(Rope.new("[2]"))
+      else:
+        if reset == "clear and language":
+          syntaxMap.clear()
+        syntaxMap.setLanguage(language, nil, nil, Rope.new("[2]"))
+
+      syntaxMap.addEdit(TSInputEdit(
+        startIndex: 2, oldEndIndex: 2, newEndIndex: 3,
+        startPosition: tsPoint(0, 2), oldEndPosition: tsPoint(0, 2),
+        newEndPosition: tsPoint(0, 3)), Rope.new("[23]"))
+
+      for i in 0..<2000:
+        if not syntaxMap.isParsingAsync:
+          break
+        waitFor sleepAsync(1.milliseconds)
+      require not syntaxMap.isParsingAsync
+      check $syntaxMap.snapshot.rope == "[23]"
+      require syntaxMap.snapshot.layers.len == 1
+      check syntaxMap.tsTree.root.getRange.endByte == 4
+
 suite "Syntax highlight cache":
   test "multiline highlights are clipped to each line before converting offsets":
     let (syntaxMap, query) = newFixture("[\n1\n]")
