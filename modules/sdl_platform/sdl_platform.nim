@@ -1,4 +1,4 @@
-#use theme command_service
+#use theme command_service session
 import platform
 import compilation_config
 
@@ -8,7 +8,8 @@ include module_base
 proc newSdlPlatform*(): Platform {.rtl, raises: [].}
 
 when implModule:
-  import std/[options, strformat, strutils, unicode, tables, hashes, os, math]
+  import std/[options, strformat, strutils, unicode, tables, hashes, os, math, json]
+  import session
   import vmath as nevMath except Vec2, vec2, IVec2, ivec2, Vec3, Vec4, Mat4
   import chroma
   from pixie import decodeImage, Image
@@ -2505,6 +2506,38 @@ when implModule:
     let platform = getServiceChecked(PlatformService).platform
     if platform != nil and platform of SdlPlatform:
       registerCommands(getServiceChecked(CommandService))
+      let self = platform.SdlPlatform
+
+      proc save(): JsonNode {.gcsafe, raises: [].} =
+        if self.window == nil:
+          return nil
+        var x, y, w, h: cint
+        discard sdl3.getWindowPosition(self.window, x, y)
+        discard sdl3.getWindowSize(self.window, w, h)
+        let maximized = (sdl3.getWindowFlags(self.window) and sdl3.WINDOW_MAXIMIZED) != 0
+        result = newJObject()
+        result["x"] = newJInt(x)
+        result["y"] = newJInt(y)
+        result["w"] = newJInt(w)
+        result["h"] = newJInt(h)
+        result["maximized"] = newJBool(maximized)
+
+      proc load(data: JsonNode) {.gcsafe, raises: [].} =
+        if self.window == nil or data.kind != JObject:
+          return
+        try:
+          let w = data{"w"}.getInt().cint
+          let h = data{"h"}.getInt().cint
+          if w > 0 and h > 0:
+            discard sdl3.setWindowSize(self.window, w, h)
+            if data.hasKey("x") and data.hasKey("y"):
+              discard sdl3.setWindowPosition(self.window, data["x"].getInt().cint, data["y"].getInt().cint)
+          if data{"maximized"}.getBool():
+            discard sdl3.maximizeWindow(self.window)
+        except CatchableError:
+          discard
+
+      getServiceChecked(SessionService).addSaveHandler("window", save, load)
 
 elif implModule:
   proc init_module_sdl_platform*() {.cdecl, exportc, dynlib.} =
