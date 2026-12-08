@@ -70,6 +70,162 @@ proc interactiveProvider(): tuple[provider: AgentChatProvider,
   (provider, cancelled, answers)
 
 suite "Agent chat capability routing":
+  test "session view starts automatic providers and manually starts only the selected provider":
+    let automatic = newAgentChatProvider("auto", "Automatic")
+    let manual = newAgentChatProvider("manual", "Manual")
+    let other = newAgentChatProvider("other", "Other")
+    let calls = new(seq[string])
+    for provider in [automatic, manual, other]:
+      provider.requiresStart = true
+      provider.capabilities = {ListSessions, CreateSession}
+      provider.listSessionsImpl = proc(p: AgentChatProvider, cursor: string,
+          limit: int): AgentChatFuture[AgentChatSessionPage] =
+        {.cast(gcsafe).}:
+          calls[].add p.instanceId
+        toFuture(Result[AgentChatSessionPage, AgentChatError].ok(AgentChatSessionPage()))
+      provider.createSessionImpl = proc(p: AgentChatProvider,
+          location: string): AgentChatFuture[AgentChatSession] =
+        toFuture(Result[AgentChatSession, AgentChatError].ok(AgentChatSession(id: "new")))
+    automatic.autoStart = true
+    let service = AgentChatService(providers: @[automatic, manual, other])
+    let history = ChatHistoryView.new()
+    service.setupChatView(history)
+    check calls[].len == 0
+    history.onSessionsRequested(history, false)
+    check calls[] == @["auto"]
+    check automatic.started
+    check not manual.started
+    check not other.started
+    history.onSessionProviderStartRequested(history, "manual")
+    check manual.started
+    check not other.started
+    check calls[] == @["auto", "auto", "manual"]
+    history.onSessionsRequested(history, false)
+    check calls[] == @["auto", "auto", "manual", "auto", "manual"]
+    history.close()
+
+  test "failed startup remains manually retryable":
+    let provider = newAgentChatProvider("manual", "Manual")
+    provider.requiresStart = true
+    provider.isStartedImpl = proc(p: AgentChatProvider): bool = false
+    provider.listSessionsImpl = proc(p: AgentChatProvider, cursor: string,
+        limit: int): AgentChatFuture[AgentChatSessionPage] =
+      toFuture(Result[AgentChatSessionPage, AgentChatError].err(
+        AgentChatError(code: "failed", message: "Failed to start")))
+    let service = AgentChatService(providers: @[provider])
+    let history = ChatHistoryView.new()
+    service.setupChatView(history)
+    history.onSessionsRequested(history, false)
+    history.onSessionProviderStartRequested(history, "manual")
+    check not provider.started
+    check service.sessionLists[history.id2].errors["manual"].message == "Failed to start"
+    history.close()
+
+  test "enabling auto start waits for a shown list and refreshes an existing list":
+    let provider = newAgentChatProvider("manual", "Manual")
+    let calls = new(int)
+    provider.requiresStart = true
+    provider.listSessionsImpl = proc(p: AgentChatProvider, cursor: string,
+        limit: int): AgentChatFuture[AgentChatSessionPage] =
+      {.cast(gcsafe).}:
+        inc calls[]
+      toFuture(Result[AgentChatSessionPage, AgentChatError].ok(AgentChatSessionPage()))
+    let service = AgentChatService(providers: @[provider])
+    let previous = gAgentChatService
+    gAgentChatService = service
+    defer: gAgentChatService = previous
+    provider.autoStart = true
+    provider.providerChanged()
+    check calls[] == 0
+    provider.autoStart = false
+    let history = ChatHistoryView.new()
+    service.setupChatView(history)
+    history.onSessionsRequested(history, false)
+    check calls[] == 0
+    provider.autoStart = true
+    provider.providerChanged()
+    check calls[] == 1
+    provider.autoStart = false
+    provider.providerChanged()
+    check provider.started
+    history.close()
+
+  test "restoring a session starts only its automatic provider":
+    let fixture = recordingProvider()
+    let other = recordingProvider()
+    other.provider.instanceId = "other"
+    other.provider.requiresStart = true
+    other.provider.autoStart = true
+    fixture.provider.requiresStart = true
+    fixture.provider.autoStart = true
+    let service = AgentChatService(providers: @[fixture.provider, other.provider])
+    let history = ChatHistoryView.new()
+    history.sessionIdentity = ChatSessionIdentity(providerId: "fixture", sessionId: "saved")
+    service.setupChatView(history)
+    require fixture.loaded[].len == 1
+    check fixture.loaded[][0].sessionId == "saved"
+    check fixture.provider.started
+    check not other.provider.started
+    check other.loaded[].len == 0
+    check not service.pendingRestores.hasKey(history.id2)
+    history.close()
+
+  test "manual restored sessions wait for the provider to be started":
+    let fixture = recordingProvider()
+    fixture.provider.requiresStart = true
+    let service = AgentChatService(providers: @[fixture.provider])
+    let history = ChatHistoryView.new()
+    history.sessionIdentity = ChatSessionIdentity(providerId: "fixture", sessionId: "saved")
+    service.setupChatView(history)
+    check fixture.loaded[].len == 0
+    check service.pendingRestores.hasKey(history.id2)
+    fixture.provider.started = true
+    history.onSessionListClosed(history)
+    require fixture.loaded[].len == 1
+    check fixture.loaded[][0].sessionId == "saved"
+    history.close()
+
+  test "a late automatic provider restores pending sessions on registration or settings change":
+    for initiallyAutomatic in [false, true]:
+      let service = AgentChatService()
+      let previous = gAgentChatService
+      gAgentChatService = service
+      let history = ChatHistoryView.new()
+      history.sessionIdentity = ChatSessionIdentity(providerId: "fixture", sessionId: "saved")
+      service.setupChatView(history)
+      let fixture = recordingProvider()
+      fixture.provider.requiresStart = true
+      fixture.provider.autoStart = initiallyAutomatic
+      check service.registerProviderImpl(fixture.provider)
+      if not initiallyAutomatic:
+        check fixture.loaded[].len == 0
+        fixture.provider.autoStart = true
+        fixture.provider.providerChanged()
+      require fixture.loaded[].len == 1
+      check fixture.provider.started
+      check fixture.loaded[][0].sessionId == "saved"
+      check not service.pendingRestores.hasKey(history.id2)
+      history.close()
+      gAgentChatService = previous
+
+  test "failed startup during restoration leaves the provider retryable":
+    let provider = newAgentChatProvider("fixture", "Fixture")
+    provider.requiresStart = true
+    provider.autoStart = true
+    provider.isStartedImpl = proc(p: AgentChatProvider): bool = false
+    provider.loadSessionImpl = proc(p: AgentChatProvider,
+        session: AgentChatSessionRef): AgentChatFuture[AgentChatSnapshot] =
+      toFuture(Result[AgentChatSnapshot, AgentChatError].err(
+        AgentChatError(code: "failed", message: "Failed to start")))
+    let service = AgentChatService(providers: @[provider])
+    let history = ChatHistoryView.new()
+    history.sessionIdentity = ChatSessionIdentity(providerId: "fixture", sessionId: "saved")
+    service.setupChatView(history)
+    check not provider.started
+    require service.bindings.len == 1
+    check not service.bindings[0].snapshotReady
+    history.close()
+
   test "session directories must match a normalized workspace root":
     let root = getCurrentDir()
     let workspace = Workspace(path: root, additionalPaths: @[root / "second"])

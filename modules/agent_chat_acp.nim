@@ -1,8 +1,9 @@
-#use agent_chat chat_history
+#use agent_chat chat_history event_service
 import std/[json, os, strutils, tables, times]
 import results
-import agent_chat, chat_history
-import misc/[async_process, connection, custom_async]
+import agent_chat, chat_history, config_provider, service, event_service
+import misc/jsonex as jsonex
+import misc/[async_process, connection, custom_async, event, id]
 
 const currentSourcePath2 = currentSourcePath()
 include module_base
@@ -36,6 +37,21 @@ type
     snapshots: Table[string, AcpReplay]
     permissions: Table[string, AcpPermission]
 
+  AcpProviderConfig = object
+    instanceId: string
+    source: string
+    command: string
+    args: seq[string]
+    autoStart: bool
+
+  AcpProviderManager = ref object
+    store: ConfigStore
+    configListener: Id
+    providers: seq[AcpProvider]
+    ready: bool
+    registerImpl: proc(provider: AcpProvider): bool {.gcsafe, raises: [].}
+    unregisterImpl: proc(instanceId: string): bool {.gcsafe, raises: [].}
+
   AcpPermission = ref object
     requestId: JsonNode
     key: string
@@ -68,8 +84,52 @@ type
     lastChunkId: string
     planIndex: int
 
+proc genericAcpMessage(message: string): string =
+  message.replace("Copilot ACP", "ACP agent").replace("Copilot", "ACP agent")
+
 proc acpError[T](code, message: string): Result[T, AgentChatError] =
-  Result[T, AgentChatError].err(AgentChatError(code: code, message: message))
+  Result[T, AgentChatError].err(AgentChatError(code: code,
+    message: genericAcpMessage(message)))
+
+proc parseAcpProviderConfigs(data: jsonex.JsonNodeEx):
+    Result[seq[AcpProviderConfig], AgentChatError] =
+  if data == nil or data.kind != jsonex.JsonexNodeKind.JObject:
+    return acpError[seq[AcpProviderConfig]]("invalid-config",
+      "agent-chat.acp.providers must be an object keyed by provider ID.")
+  var configs: seq[AcpProviderConfig]
+  for id, item in jsonex.getFields(data):
+    if id.len == 0:
+      return acpError[seq[AcpProviderConfig]]("invalid-config",
+        "ACP provider ID must not be empty.")
+    if item == nil or item.kind != jsonex.JsonexNodeKind.JObject:
+      return acpError[seq[AcpProviderConfig]]("invalid-config",
+        "ACP provider '" & id & "' must be an object.")
+    let fields = jsonex.getFields(item)
+    let nameNode = fields.getOrDefault("name")
+    let commandNode = fields.getOrDefault("command")
+    if nameNode == nil or nameNode.kind != jsonex.JsonexNodeKind.JString or jsonex.getStr(nameNode).len == 0 or
+        commandNode == nil or commandNode.kind != jsonex.JsonexNodeKind.JString or jsonex.getStr(commandNode).len == 0:
+      return acpError[seq[AcpProviderConfig]]("invalid-config",
+        "ACP provider '" & id & "' requires non-empty name and command strings.")
+    var config = AcpProviderConfig(instanceId: id, source: jsonex.getStr(nameNode),
+      command: jsonex.getStr(commandNode))
+    let argsNode = fields.getOrDefault("args")
+    if argsNode != nil:
+      if argsNode.kind != jsonex.JsonexNodeKind.JArray:
+        return acpError[seq[AcpProviderConfig]]("invalid-config",
+          "ACP provider '" & id & "' args must be an array of strings.")
+      for arg in jsonex.getElems(argsNode):
+        if arg == nil or arg.kind != jsonex.JsonexNodeKind.JString:
+          return acpError[seq[AcpProviderConfig]]("invalid-config",
+            "ACP provider '" & id & "' args must be an array of strings.")
+        config.args.add jsonex.getStr(arg)
+    let autoStartNode = fields.getOrDefault("autoStart")
+    if autoStartNode != nil and autoStartNode.kind != jsonex.JsonexNodeKind.JBool:
+      return acpError[seq[AcpProviderConfig]]("invalid-config",
+        "ACP provider '" & id & "' autoStart must be a boolean.")
+    config.autoStart = autoStartNode != nil and jsonex.getBool(autoStartNode)
+    configs.add config
+  Result[seq[AcpProviderConfig], AgentChatError].ok(configs)
 
 proc stringField(node: JsonNode, key: string): string =
   if node != nil and node.kind == JObject and node.hasKey(key) and
@@ -266,7 +326,7 @@ proc applyReplay(replay: AcpReplay, params: JsonNode): Result[void, AgentChatErr
       let role = if kind == "user_message_chunk": User else: Assistant
       let thought = kind == "agent_thought_chunk"
       replay.messages.add ChatMessage(id: id, role: role,
-        author: if role == User: "You" else: "Copilot",
+        author: if role == User: "You" else: "Agent",
         blocks: @[ChatBlock(id: id & "-content",
           kind: if thought: Output else: Text,
           title: if thought: "Thinking" else: "",
@@ -284,7 +344,7 @@ proc applyReplay(replay: AcpReplay, params: JsonNode): Result[void, AgentChatErr
       let messageId = "acp-replay-" & $replay.messages.len
       replay.toolIndices[id] = replay.messages.len
       replay.toolStates[id] = newJObject()
-      replay.messages.add ChatMessage(id: messageId, role: Tool, author: "Copilot",
+      replay.messages.add ChatMessage(id: messageId, role: Tool, author: "Agent",
         blocks: @[ChatBlock(id: messageId & "-content", kind: Output, initiallyCollapsed: true)])
     let state = replay.toolStates[id]
     for key, value in update:
@@ -320,7 +380,7 @@ proc applyReplay(replay: AcpReplay, params: JsonNode): Result[void, AgentChatErr
     if replay.planIndex < 0:
       let id = "acp-replay-" & $replay.messages.len
       replay.planIndex = replay.messages.len
-      replay.messages.add ChatMessage(id: id, role: Assistant, author: "Copilot",
+      replay.messages.add ChatMessage(id: id, role: Assistant, author: "Agent",
         blocks: @[ChatBlock(id: id & "-content", kind: Output, title: "Plan",
           initiallyCollapsed: true, isThinking: true)])
       replay.lastChunkKind = ""
@@ -332,13 +392,13 @@ proc applyReplay(replay: AcpReplay, params: JsonNode): Result[void, AgentChatErr
   of "usage_update":
     let size = update{"size"}
     let used = update{"used"}
-    if size != nil and size.kind in {JInt, JFloat}:
+    if size != nil and size.kind in {JsonNodeKind.JInt, JsonNodeKind.JFloat}:
       replay.usage.contextSize = size.getInt().int64
-    if used != nil and used.kind in {JInt, JFloat}:
+    if used != nil and used.kind in {JsonNodeKind.JInt, JsonNodeKind.JFloat}:
       replay.usage.contextUsed = used.getInt().int64
     let cost = update{"cost"}
     if cost != nil and cost.kind == JObject and cost{"amount"} != nil and
-        cost["amount"].kind in {JInt, JFloat}:
+        cost["amount"].kind in {JsonNodeKind.JInt, JsonNodeKind.JFloat}:
       replay.usage.hasCost = true
       replay.usage.cost = cost["amount"].getFloat()
       replay.usage.currency = cost.stringField("currency")
@@ -350,7 +410,7 @@ proc applyReplay(replay: AcpReplay, params: JsonNode): Result[void, AgentChatErr
     if kind.len == 0:
       return acpError[void]("invalid-response", "ACP returned a session update without a type.")
     let id = "acp-replay-" & $replay.messages.len
-    replay.messages.add ChatMessage(id: id, role: System, author: "Copilot",
+    replay.messages.add ChatMessage(id: id, role: System, author: "Agent",
       blocks: @[ChatBlock(id: id & "-content", kind: Text,
         text: "[Unsupported ACP update: " & kind & "]")])
     replay.lastChunkKind = ""
@@ -360,7 +420,8 @@ when implModule:
   import misc/custom_logger
   logCategory "agent-chat-acp"
 
-  var gAcpProvider: AcpProvider
+  var gAcpManager: AcpProviderManager
+  var gAcpStartupListener: Id
 
   proc closeProcess(self: AcpProvider) =
     if self.process != nil:
@@ -372,8 +433,33 @@ when implModule:
       self.process = nil
     self.connection = nil
 
+  proc resolveAcpCommand(command: string): Result[string, AgentChatError] =
+    when defined(windows):
+      try:
+        let resolved = findExe(command, followSymlinks = false)
+        if resolved.len > 0:
+          return Result[string, AgentChatError].ok(resolved)
+      except OSError as e:
+        return acpError[string]("command-resolution-failed",
+          "Could not resolve the ACP command: " & e.msg)
+    Result[string, AgentChatError].ok(command)
+
   proc startProcess(self: AcpProvider): Result[void, AgentChatError] =
-    self.process = startAsyncProcess(self.command, self.args, autoRestart = false,
+    let resolved = resolveAcpCommand(self.command)
+    if resolved.isErr:
+      return Result[void, AgentChatError].err(resolved.error)
+    when defined(windows):
+      let command = resolved.value.toLowerAscii().strip(leading = false, chars = {' ', '.'})
+      if command.endsWith(".cmd") or command.endsWith(".bat"):
+        const unsafe = {'&', '|', '<', '>', '^', '%', '!', '"', '\r', '\n', '\0'}
+        if resolved.value.find(unsafe) >= 0:
+          return acpError[void]("unsafe-command",
+            "The ACP batch command path contains characters that cannot be passed safely.")
+        for arg in self.args:
+          if arg.find(unsafe) >= 0:
+            return acpError[void]("unsafe-argument",
+              "An ACP batch command argument contains characters that cannot be passed safely.")
+    self.process = startAsyncProcess(resolved.value, self.args, autoRestart = false,
       autoStart = false, killOnExit = true)
     var started = false
     try:
@@ -383,7 +469,7 @@ when implModule:
     if not started:
       self.process.destroy()
       self.process = nil
-      return acpError[void]("start-failed", "Could not start the Copilot ACP CLI. Check its installation and NEV_COPILOT_CLI_PATH.")
+      return acpError[void]("start-failed", "Could not start the configured ACP command. Check its installation and settings.")
     self.connection = newAsyncProcessConnection(self.process)
     Result[void, AgentChatError].ok()
 
@@ -395,6 +481,7 @@ when implModule:
       false
 
   proc disconnect(self: AcpProvider, message = "Copilot ACP disconnected. Reopen the session to reconnect.") =
+    let message = genericAcpMessage(message)
     inc self.generation
     self.initialized = false
     self.supportsList = false
@@ -512,6 +599,7 @@ when implModule:
 
   proc emitStatus(self: AcpProvider, state: AcpReplay, status: string,
       presentationStatus = ChatReady) =
+    let status = genericAcpMessage(status)
     state.status = status
     inc state.revision
     self.publishUpdate(AgentChatUpdate(sessionId: state.sessionId,
@@ -523,7 +611,7 @@ when implModule:
     for permission in state.permissions:
       messages.add permission.message
     AgentChatSnapshot(messages: messages, revision: state.revision, title: state.title,
-      activity: state.activity, status: state.status, usage: state.usage)
+      activity: state.activity, status: genericAcpMessage(state.status), usage: state.usage)
 
   proc sendMessage(self: AcpProvider, message: JsonNode,
       allowed: proc(): bool {.gcsafe, raises: [].} = nil):
@@ -602,7 +690,7 @@ when implModule:
     let sessionId = params.stringField("sessionId")
     let tool = if params != nil: params{"toolCall"} else: nil
     let options = if params != nil: params{"options"} else: nil
-    var valid = id.kind in {JString, JInt} and sessionId.len > 0 and
+    var valid = id.kind in {JsonNodeKind.JString, JsonNodeKind.JInt} and sessionId.len > 0 and
       tool != nil and tool.kind == JObject and tool.stringField("toolCallId").len > 0 and
       options != nil and options.kind == JArray and options.len > 0
     var choices: seq[ChatInteractionChoice]
@@ -660,7 +748,7 @@ when implModule:
     inc self.nextPermissionId
     let messageId = "acp-permission-" & $self.nextPermissionId
     let permission = AcpPermission(requestId: id, key: $id, sessionId: sessionId,
-      message: ChatMessage(id: messageId, role: System, author: "Copilot",
+      message: ChatMessage(id: messageId, role: System, author: "Agent",
         blocks: @[ChatBlock(id: messageId & "-choice", kind: Interaction,
           title: "Permission requested" & (if kind.len > 0: ": " & kind else: ""),
           text: text, choices: choices, overlay: true)]))
@@ -690,7 +778,7 @@ when implModule:
           return Result[bool, AgentChatError].err(sent.error)
     elif response.stringField("method") == "$/cancel_request":
       let id = response{"params", "id"}
-      if id != nil and id.kind in {JString, JInt}:
+      if id != nil and id.kind in {JsonNodeKind.JString, JsonNodeKind.JInt}:
         let permission = self.permissions.getOrDefault($id)
         if permission != nil:
           permission.cancelled = true
@@ -819,7 +907,7 @@ when implModule:
           let code = error["code"].getInt()
           if code == -32000:
             return acpError[JsonNode]("authentication-required",
-              "Copilot ACP requires authentication. Sign in with the Copilot CLI and refresh.")
+              "The ACP agent requires authentication. Sign in with its CLI and refresh.")
           return acpError[JsonNode]("rpc-error", "Copilot ACP request failed (JSON-RPC code " & $code & ").")
         return Result[JsonNode, AgentChatError].ok(response["result"])
     except IOError:
@@ -1215,10 +1303,12 @@ when implModule:
     provider.available = false
     AcpProvider(provider).disconnect()
 
-  proc newAcpProvider(command = "copilot", args = @["--acp", "--stdio"]): AcpProvider =
-    AcpProvider(instanceId: "copilot-acp", source: "Copilot ACP",
+  proc newAcpProvider(config: AcpProviderConfig): AcpProvider =
+    AcpProvider(instanceId: config.instanceId, source: config.source,
       available: true, capabilities: {ListSessions, CreateSession, LoadSession, SendPrompt, CancelTurn, RespondToInteraction, SetModel},
-      command: command, args: args, timeoutSeconds: 30,
+      command: config.command, args: config.args, requiresStart: true, autoStart: config.autoStart,
+      isStartedImpl: proc(provider: AgentChatProvider): bool = AcpProvider(provider).initialized,
+      timeoutSeconds: 30,
       startImpl: startProcess, aliveImpl: processAlive, closeImpl: closeProcess,
       listSessionsImpl: proc(provider: AgentChatProvider, cursor: string,
           limit: int): AgentChatFuture[AgentChatSessionPage] =
@@ -1246,17 +1336,94 @@ when implModule:
       tickImpl: tickAcp,
       shutdownImpl: shutdownAcp)
 
+  proc reconcileAcpProviders(self: AcpProviderManager) =
+    let configured = self.store.get("agent-chat.acp.providers", jsonex.JsonNodeEx, nil)
+    var providerConfigs: seq[AcpProviderConfig]
+    if configured == nil:
+      providerConfigs.add AcpProviderConfig(instanceId: "copilot-acp",
+        source: "Copilot ACP", command: getEnv("NEV_COPILOT_CLI_PATH", "copilot"),
+        args: @["--acp", "--stdio"])
+    else:
+      let parsed = parseAcpProviderConfigs(configured)
+      if parsed.isErr:
+        log lvlError, "Invalid ACP provider configuration: ", parsed.error.message
+        return
+      providerConfigs = parsed.value
+    var configs = initTable[string, AcpProviderConfig]()
+    for providerConfig in providerConfigs:
+      configs[providerConfig.instanceId] = providerConfig
+
+    var index = 0
+    while index < self.providers.len:
+      let provider = self.providers[index]
+      let config = configs.getOrDefault(provider.instanceId)
+      if not configs.hasKey(provider.instanceId) or provider.source != config.source or
+          provider.command != config.command or provider.args != config.args:
+        if self.unregisterImpl(provider.instanceId):
+          self.providers.delete(index)
+        else:
+          log lvlError, "Failed to unregister ACP provider: ", provider.instanceId
+          configs.del(provider.instanceId)
+          inc index
+      else:
+        let changed = config.autoStart != provider.autoStart
+        provider.autoStart = config.autoStart
+        configs.del(provider.instanceId)
+        if changed:
+          provider.providerChanged()
+        inc index
+
+    for providerConfig in providerConfigs:
+      if not configs.hasKey(providerConfig.instanceId):
+        continue
+      let provider = newAcpProvider(providerConfig)
+      if not self.registerImpl(provider):
+        log lvlError, "Failed to register ACP provider: ", provider.source
+      else:
+        self.providers.add provider
+
+  proc newAcpProviderManager(store: ConfigStore,
+      registerImpl: proc(provider: AcpProvider): bool {.gcsafe, raises: [].},
+      unregisterImpl: proc(instanceId: string): bool {.gcsafe, raises: [].}): AcpProviderManager =
+    let self = AcpProviderManager(store: store, registerImpl: registerImpl,
+      unregisterImpl: unregisterImpl)
+    self.configListener = store.onConfigChanged.subscribe proc(key: string) =
+      if self.ready and (key.len == 0 or key == "agent-chat" or
+          key == "agent-chat.acp" or key == "agent-chat.acp.providers" or
+          key.startsWith("agent-chat.acp.providers.")):
+        self.reconcileAcpProviders()
+    self
+
+  proc start(self: AcpProviderManager) =
+    if not self.ready:
+      self.ready = true
+      self.reconcileAcpProviders()
+
+  proc shutdown(self: AcpProviderManager) =
+    self.ready = false
+    self.store.onConfigChanged.unsubscribe(self.configListener)
+    for provider in self.providers:
+      provider.available = false
+    for provider in self.providers:
+      if not self.unregisterImpl(provider.instanceId):
+        log lvlError, "Failed to unregister ACP provider: ", provider.instanceId
+    self.providers.setLen(0)
+
   proc init_module_agent_chat_acp*() {.cdecl, exportc, dynlib.} =
-    let command = getEnv("NEV_COPILOT_CLI_PATH", "copilot")
-    let provider = newAcpProvider(command)
-    if not provider.registerProvider():
-      log lvlError, "Failed to register the Copilot ACP provider"
-      return
+    let manager = newAcpProviderManager(getServiceChecked(ConfigService).runtime,
+      proc(provider: AcpProvider): bool = provider.registerProvider(),
+      proc(instanceId: string): bool = instanceId.unregisterProvider())
+    let listener = newId()
+    getServiceChecked(EventService).listen(listener, "app/initialized",
+      proc(event, data: string) =
+        manager.start())
     {.cast(gcsafe).}:
-      gAcpProvider = provider
+      gAcpManager = manager
+      gAcpStartupListener = listener
 
   proc shutdown_module_agent_chat_acp*() {.cdecl, exportc, dynlib.} =
     {.cast(gcsafe).}:
-      if gAcpProvider != nil:
-        discard gAcpProvider.instanceId.unregisterProvider()
-        gAcpProvider = nil
+      getServiceChecked(EventService).stopListen(gAcpStartupListener)
+      if gAcpManager != nil:
+        gAcpManager.shutdown()
+        gAcpManager = nil

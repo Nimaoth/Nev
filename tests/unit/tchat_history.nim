@@ -1204,6 +1204,48 @@ suite "Chat history":
     b.sessionFrame(history)
     check b.textPresent("The session may still be created. Refresh the list before retrying.")
 
+  test "stopped provider start action dispatches its identity":
+    for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
+      var b = newBuilder(measureChatText)
+      b.backendType = backend
+      let history = ChatHistoryView.new()
+      var started = ""
+      history.onSessionProviderStartRequested = proc(view: ChatHistoryView, id: string) =
+        {.cast(gcsafe).}:
+          started = id
+      history.setStoppedSessionProviders(@[
+        ChatSessionProvider(id: "first", label: "First"),
+        ChatSessionProvider(id: "second", label: "Second")])
+      b.sessionFrame(history)
+      var index = -1
+      for i in 0 ..< b.frame.nodes.len:
+        if b.nodeText(i).text == "Start / Second".uiString:
+          index = i
+      require index >= 0
+      let mouse = b.absoluteNodePos(index) + b.frame.nodes[index].size * 0.5'f32
+      b.sessionFrame(history, UiInputSnapshot(mouse: mouse,
+        mousePressed: {MouseLeft}, mouseDown: {MouseLeft}))
+      b.sessionFrame(history, UiInputSnapshot(mouse: mouse, mouseReleased: {MouseLeft}))
+      b.sessionFrame(history)
+      check started == "second"
+
+  test "session list requests providers only when first rendered":
+    var b = newBuilder(measureChatText)
+    let history = ChatHistoryView.new()
+    var requests = 0
+    history.onSessionsRequested = proc(view: ChatHistoryView, loadMore: bool) =
+      {.cast(gcsafe).}:
+        inc requests
+    history.showSessionList()
+    check requests == 0
+    for frame in 0..2:
+      discard b.beginUiFrame(400, 300, UiInputSnapshot())
+      b.node("session-list-test"):
+        discard b.size(400, 300)
+        history.buildSessionList(b)
+      b.endUiFrame()
+    check requests == 1
+
   test "session creation controls dispatch the chosen provider and location":
     for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
       var b = newBuilder(measureChatText)

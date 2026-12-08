@@ -4,7 +4,7 @@ discard """
 """
 
 include ../../modules/agent_chat_acp
-import std/[sequtils, unittest]
+import std/[sequtils, tempfiles, unittest]
 import misc/event
 
 if paramCount() > 0 and paramStr(1) in [
@@ -104,15 +104,31 @@ proc tick(provider: AcpProvider) =
   except CancelledError:
     raiseAssert("Test tick was cancelled")
 
-proc fixture(replies: seq[string]): tuple[provider: AcpProvider, peer: FakeConnection] =
+proc fixture(replies: seq[string], config: AcpProviderConfig):
+    tuple[provider: AcpProvider, peer: FakeConnection] =
   let peer = FakeConnection(replies: replies)
-  let provider = newAcpProvider()
+  let provider = newAcpProvider(config)
   provider.startImpl = proc(self: AcpProvider): Result[void, AgentChatError] =
     self.connection = peer
     Result[void, AgentChatError].ok()
   provider.aliveImpl = proc(self: AcpProvider): bool = true
   provider.closeImpl = proc(self: AcpProvider) = self.connection = nil
   (provider, peer)
+
+proc fixture(replies: seq[string]): tuple[provider: AcpProvider, peer: FakeConnection] =
+  fixture(replies, AcpProviderConfig(instanceId: "fixture-acp",
+    source: "Fixture ACP", command: "fixture"))
+
+proc configuredAcpProvider(name, command: string, args: seq[string],
+    autoStart: bool): jsonex.JsonNodeEx =
+  result = jsonex.newJexObject()
+  result.add("name", jsonex.newJexString(name))
+  result.add("command", jsonex.newJexString(command))
+  let argsNode = jsonex.newJexArray()
+  for arg in args:
+    argsNode.add(jsonex.newJexString(arg))
+  result.add("args", argsNode)
+  result.add("autoStart", jsonex.newJexBool(autoStart))
 
 const initOk = """{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,
   "agentCapabilities":{"sessionCapabilities":{"list":{}}}}}"""
@@ -139,7 +155,205 @@ else:
   const firstCwd = "/work"
   const secondCwd = "/other"
 
-suite "Copilot ACP session listing":
+suite "ACP session listing":
+  when defined(windows):
+    test "Windows batch shims resolve on PATH and exchange ACP messages":
+      let directory = createTempDir("nev acp ", "")
+      let base = directory / "nev-acp-test-shim"
+      let script = base & ".cmd"
+      let exe = base & ".exe"
+      let oldPath = getEnv("PATH")
+      defer:
+        putEnv("PATH", oldPath)
+        if fileExists(exe):
+          removeFile(exe)
+        removeFile(script)
+        removeDir(directory)
+      let init = $(%*{"jsonrpc": "2.0", "id": 1, "result": {
+        "protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"list": {}}}}})
+      let sessions = $(%*{"jsonrpc": "2.0", "id": 2, "result": {
+        "sessions": [{"sessionId": "shim-session", "cwd": firstCwd}]}})
+      writeFile(script, "@echo off\r\nset /p input=\r\necho " & init &
+        "\r\nset /p input=\r\necho " & sessions & "\r\nset /p input=\r\n")
+      putEnv("PATH", directory & $PathSep & oldPath)
+      check resolveAcpCommand("nev-acp-test-shim").value == script
+      let provider = newAcpProvider(AcpProviderConfig(instanceId: "shim",
+        source: "Shim", command: "nev-acp-test-shim"))
+      defer: provider.shutdownImpl(provider)
+      let page = waitFor provider.listSessions("", 50)
+      require page.isOk
+      check page.value.sessions[0].id == "shim-session"
+      writeFile(exe, "")
+      check resolveAcpCommand("nev-acp-test-shim").value == exe
+      check resolveAcpCommand(script).value == script
+
+    test "Windows batch shims reject unsafe arguments":
+      let provider = newAcpProvider(AcpProviderConfig(instanceId: "shim",
+        source: "Shim", command: "missing-acp-shim.cmd", args: @["bad&argument"]))
+      let started = provider.startImpl(provider)
+      require started.isErr
+      check started.error.code == "unsafe-argument"
+      check provider.process == nil
+
+  test "provider manager follows loaded and changed settings":
+    let store = ConfigStore.new("runtime", "settings://runtime")
+    let registered = new(seq[AcpProvider])
+    let removed = new(seq[string])
+    let starts = new(int)
+    let manager = newAcpProviderManager(store,
+      proc(provider: AcpProvider): bool =
+        let peer = FakeConnection(replies: @[initOk])
+        provider.startImpl = proc(self: AcpProvider): Result[void, AgentChatError] =
+          {.cast(gcsafe).}:
+            inc starts[]
+          self.connection = peer
+          Result[void, AgentChatError].ok()
+        provider.aliveImpl = proc(self: AcpProvider): bool = true
+        provider.closeImpl = proc(self: AcpProvider) = self.connection = nil
+        {.cast(gcsafe).}:
+          registered[].add provider
+        true,
+      proc(instanceId: string): bool =
+        {.cast(gcsafe).}:
+          removed[].add instanceId
+          for i in countdown(registered[].high, 0):
+            let provider = registered[][i]
+            if provider.instanceId == instanceId:
+              provider.shutdownImpl(provider)
+              return true
+        false)
+    store.setSettings(jsonex.parseJsonex("""{
+      "agent-chat.acp.providers": {
+        "first": {"name": "First", "command": "first-agent"},
+        "second": {"name": "Second", "command": "second-agent"}
+      }
+    }"""))
+    check registered[].len == 0
+    manager.start()
+    require registered[].len == 2
+    let first = registered[][0]
+    let second = registered[][1]
+    store.set("unrelated", true)
+    store.set("agent-chat.acp.providers.first.autoStart", true)
+    check starts[] == 0
+    check registered[].len == 2
+    check manager.providers[0] == first
+    store.set("agent-chat.acp.providers.first.autoStart", false)
+    check not first.initialized
+    check starts[] == 0
+    store.set("agent-chat.acp.providers.first.command", 123)
+    check manager.providers[0] == first
+    check first.available
+    store.set("agent-chat.acp.providers.first.command", "new-agent")
+    require registered[].len == 3
+    check not first.available
+    check second.available
+    check removed[] == @["first"]
+    check manager.providers[0] == second
+    check manager.providers[1].command == "new-agent"
+    store.set("agent-chat.acp.providers", jsonex.newJexObject())
+    check manager.providers.len == 0
+    check removed[].len == 3
+    store.setSettings(jsonex.parseJsonex("""{
+      "agent-chat.acp.providers": {"last": {"name": "Last", "command": "last"}}
+    }"""))
+    require manager.providers.len == 1
+    let last = manager.providers[0]
+    manager.shutdown()
+    check not last.available
+    check removed[][^1] == "last"
+    store.setSettings(jsonex.parseJsonex("""{
+      "agent-chat.acp.providers": {"later": {"name": "Later", "command": "later"}}
+    }"""))
+    check registered[].len == 4
+
+  test "configured agents each support independent session creation":
+    let entries = jsonex.newJexObject()
+    entries.add("copilot", configuredAcpProvider("Copilot", "copilot",
+      @["--acp", "--stdio"], false))
+    entries.add("opencode", configuredAcpProvider("OpenCode", "opencode",
+      @["acp"], true))
+    let parsed = parseAcpProviderConfigs(entries)
+    require parsed.isOk
+    require parsed.value.len == 2
+    check parsed.value[0].instanceId == "copilot"
+    check parsed.value[0].args == @["--acp", "--stdio"]
+    check not parsed.value[0].autoStart
+    check parsed.value[1].instanceId == "opencode"
+    check parsed.value[1].args == @["acp"]
+    check parsed.value[1].autoStart
+    for config in parsed.value:
+      let (provider, peer) = fixture(@[initOk,
+        """{"jsonrpc":"2.0","id":2,"result":{"sessionId":"new-session"}}"""], config)
+      check CreateSession in provider.capabilities
+      check peer.sent.len == 0
+      let created = waitFor provider.createSession(firstCwd)
+      require created.isOk
+      check created.value.id == "new-session"
+      check parseJson(peer.sent[0])["method"].getStr() == "initialize"
+      check parseJson(peer.sent[^1])["method"].getStr() == "session/new"
+
+  test "invalid provider configurations are rejected":
+    check parseAcpProviderConfigs(jsonex.newJexArray()).isErr
+    let invalid = jsonex.newJexObject()
+    let entry = configuredAcpProvider("Agent", "agent", @[], false)
+    invalid.add("agent", entry)
+    entry.add("autoStart", jsonex.newJexString("yes"))
+    check parseAcpProviderConfigs(invalid).isErr
+    let emptyId = jsonex.newJexObject()
+    emptyId.add("", configuredAcpProvider("Agent", "agent", @[], false))
+    check parseAcpProviderConfigs(emptyId).isErr
+    check parseAcpProviderConfigs(jsonex.newJexObject()).value.len == 0
+
+  test "nested settings resolve to the ACP provider object":
+    let entries = jsonex.newJexObject()
+    entries.add("opencode", configuredAcpProvider("OpenCode", "opencode",
+      @["acp"], false))
+    let acp = jsonex.newJexObject()
+    acp.add("providers", entries)
+    let agentChat = jsonex.newJexObject()
+    agentChat.add("+acp", acp)
+    let settings = jsonex.newJexObject()
+    settings.add("+agent-chat", agentChat)
+    let store = ConfigStore.new("fixture", "settings://fixture", settings = settings)
+    let configured = store.get("agent-chat.acp.providers", jsonex.JsonNodeEx, nil)
+    let parsed = parseAcpProviderConfigs(configured)
+    require parsed.isOk
+    check parsed.value.len == 1
+    check parsed.value[0].instanceId == "opencode"
+
+  test "settings can extend providers and override a single field":
+    let defaults = ConfigStore.new("defaults", "settings://defaults",
+      settings = jsonex.parseJsonex(readFile(getCurrentDir() / "config" / "settings.json")))
+    let overrides = jsonex.parseJsonex("""{
+      "+agent-chat": {"+acp": {"+providers": {
+        "+opencode-acp": {"autoStart": true},
+        "other": {"name": "Other", "command": "other-agent", "args": ["acp"]}
+      }}}
+    }""")
+    let store = ConfigStore.new("user", "settings://user", parent = defaults,
+      settings = overrides)
+    let parsed = parseAcpProviderConfigs(store.get("agent-chat.acp.providers", jsonex.JsonNodeEx, nil))
+    require parsed.isOk
+    require parsed.value.len == 3
+    check parsed.value[0].instanceId == "copilot-acp"
+    check parsed.value[1].instanceId == "opencode-acp"
+    check parsed.value[1].command == "opencode"
+    check parsed.value[1].autoStart
+    check parsed.value[2].instanceId == "other"
+
+  test "default settings configure Copilot and OpenCode ACP servers":
+    let settings = ConfigStore.new("app-settings", "settings://app",
+      settings = jsonex.parseJsonex(readFile(getCurrentDir() / "config" / "settings.json")))
+    let configured = settings.get("agent-chat.acp.providers", jsonex.JsonNodeEx, nil)
+    let parsed = parseAcpProviderConfigs(configured)
+    require parsed.isOk
+    require parsed.value.len == 2
+    check parsed.value[0].instanceId == "copilot-acp"
+    check parsed.value[0].args == @["--acp", "--stdio"]
+    check parsed.value[1].instanceId == "opencode-acp"
+    check parsed.value[1].args == @["acp"]
+
   test "session timestamps accept RFC3339 with and without fractional seconds":
     for updated in ["2026-12-08T17:42:00Z", "2026-12-08T18:42:00+01:00",
         "2026-12-08T17:42:00.1Z", "2026-12-08T17:42:00.123Z",
@@ -251,7 +465,8 @@ suite "Copilot ACP session listing":
     check waitFor(pending).error.code == "disconnected"
 
   test "stdio process lists and shuts down":
-    let provider = newAcpProvider(getAppFilename(), @["--fake-acp-peer"])
+    let provider = newAcpProvider(AcpProviderConfig(instanceId: "fake-acp",
+      source: "Fake ACP", command: getAppFilename(), args: @["--fake-acp-peer"]))
     let first = provider.listSessions("", 50)
     let second = provider.listSessions("", 50)
     let page = waitFor(first)
@@ -266,7 +481,7 @@ suite "Copilot ACP session listing":
     provider.shutdownImpl(provider)
     check provider.process == nil
 
-suite "Copilot ACP history replay":
+suite "ACP history replay":
   test "session info titles survive replay and publish live metadata updates":
     let replay = AcpReplay(sessionId: "session")
     let params = %*{"sessionId":"session","update":{
@@ -380,9 +595,10 @@ suite "Copilot ACP history replay":
     check result.value.messages[0].blocks[0].text == "[Image not displayed]"
     check result.value.messages[1].blocks[0].text == "[completed] second"
 
-suite "Copilot ACP live updates":
+suite "ACP live updates":
   test "stdio peer delivers unsolicited updates after loading":
-    let provider = newAcpProvider(getAppFilename(), @["--fake-acp-live-peer"])
+    let provider = newAcpProvider(AcpProviderConfig(instanceId: "fake-acp-live",
+      source: "Fake ACP", command: getAppFilename(), args: @["--fake-acp-live-peer"]))
     let session = AgentChatSessionRef(sessionId: "process-session", location: getCurrentDir())
     let snapshot = waitFor(provider.loadSession(session))
     require snapshot.isOk
@@ -550,9 +766,10 @@ suite "Copilot ACP live updates":
     provider.detachSessionImpl(provider, second)
     provider.shutdownImpl(provider)
 
-suite "Copilot ACP prompt submission":
+suite "ACP prompt submission":
   test "stdio fake peer streams a prompt response":
-    let provider = newAcpProvider(getAppFilename(), @["--fake-acp-prompt-peer"])
+    let provider = newAcpProvider(AcpProviderConfig(instanceId: "fake-acp-prompt",
+      source: "Fake ACP", command: getAppFilename(), args: @["--fake-acp-prompt-peer"]))
     let session = AgentChatSessionRef(sessionId: "process-session", location: getCurrentDir())
     provider.attachSessionImpl(provider, session)
     require waitFor(provider.loadSession(session)).isOk
@@ -713,9 +930,10 @@ suite "Copilot ACP prompt submission":
     provider.detachSessionImpl(provider, second)
     provider.shutdownImpl(provider)
 
-suite "Copilot ACP cancellation and permissions":
+suite "ACP cancellation and permissions":
   test "stdio peer waits for a permission decision":
-    let provider = newAcpProvider(getAppFilename(), @["--fake-acp-interaction-peer"])
+    let provider = newAcpProvider(AcpProviderConfig(instanceId: "fake-acp-interaction",
+      source: "Fake ACP", command: getAppFilename(), args: @["--fake-acp-interaction-peer"]))
     let session = AgentChatSessionRef(sessionId: "process-session", location: getCurrentDir())
     provider.attachSessionImpl(provider, session)
     require waitFor(provider.loadSession(session)).isOk
@@ -737,7 +955,8 @@ suite "Copilot ACP cancellation and permissions":
     provider.shutdownImpl(provider)
 
   test "stdio peer cancels a turn waiting for permission":
-    let provider = newAcpProvider(getAppFilename(), @["--fake-acp-interaction-peer"])
+    let provider = newAcpProvider(AcpProviderConfig(instanceId: "fake-acp-interaction",
+      source: "Fake ACP", command: getAppFilename(), args: @["--fake-acp-interaction-peer"]))
     let session = AgentChatSessionRef(sessionId: "process-session", location: getCurrentDir())
     provider.attachSessionImpl(provider, session)
     require waitFor(provider.loadSession(session)).isOk

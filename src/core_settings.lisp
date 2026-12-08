@@ -278,6 +278,10 @@ which enables features like opening a recent session or opening the last session
     (setting treesitter-wasm-download-url "string" "https://github.com/Nimaoth/tree-sitter-wasm-binaries/releases/download/v0.3/{language}.tar.gz"
       "Global mode to apply while the command line is open showing a command result."))
 
+  (group AgentChatAcpSettings "agent-chat.acp"
+    (setting providers "JsonNodeEx" nil
+      "ACP agent server definitions keyed by stable provider ID. Each entry requires name and command; args defaults to an empty list and autoStart defaults to false."))
+
   (group TreesitterSettings "text.treesitter"
     (setting enable "bool" true
       "Enable parsing code into ASTs using treesitter. Also requires a treesitter parser for a specific language.")

@@ -72,6 +72,8 @@ type
     source*: string
     available*: bool
     capabilities*: set[AgentChatCapability]
+    requiresStart*, autoStart*, started*: bool
+    isStartedImpl*: proc(self: AgentChatProvider): bool {.gcsafe, raises: [].}
     onUpdate*: Event[AgentChatUpdate]
     listSessionsImpl*: proc(self: AgentChatProvider, cursor: string, limit: int):
       Future[Result[AgentChatSessionPage, AgentChatError]] {.gcsafe, raises: [].}
@@ -143,6 +145,7 @@ type
 {.push modrtl, gcsafe, raises: [].}
 proc agentChatRegisterProvider(provider: AgentChatProvider): bool
 proc agentChatUnregisterProvider(instanceId: string): bool
+proc agentChatProviderChanged(provider: AgentChatProvider)
 proc agentChatOpen()
 proc agentChatCreateSession(view: ChatHistoryView, providerId, location: string)
 {.pop.}
@@ -211,6 +214,9 @@ proc registerProvider*(provider: AgentChatProvider): bool =
 proc unregisterProvider*(instanceId: string): bool =
   agentChatUnregisterProvider(instanceId)
 
+proc providerChanged*(provider: AgentChatProvider) =
+  agentChatProviderChanged(provider)
+
 proc createSession*(view: ChatHistoryView, providerId, location: string) =
   agentChatCreateSession(view, providerId, location)
 
@@ -267,13 +273,17 @@ when implModule:
     let currentWorkspace = getService(Workspace).get(nil)
     let entries = state.entries.filterIt(it.location.matchesWorkspace(currentWorkspace))
     state.view.setSessions(entries, state.pending > 0, errors, hasMore)
-    var providers: seq[ChatSessionProvider]
+    var providers, stopped: seq[ChatSessionProvider]
     for provider in self.providers:
-      if provider.available and CreateSession in provider.capabilities and
+      let label = provider.source & " (" & provider.instanceId & ")"
+      if provider.available and provider.requiresStart and not provider.started:
+        stopped.add ChatSessionProvider(id: provider.instanceId, label: label)
+      elif provider.available and CreateSession in provider.capabilities and
           provider.createSessionImpl != nil:
         providers.add ChatSessionProvider(id: provider.instanceId,
-          label: provider.source & " (" & provider.instanceId & ")")
+          label: label)
     state.view.setSessionProviders(providers, self.defaultLocation)
+    state.view.setStoppedSessionProviders(stopped)
 
   proc sessionRefFor(self: AgentChatService, view: ChatHistoryView,
       entryId: string): Option[AgentChatSessionRef] =
@@ -287,6 +297,8 @@ when implModule:
     if not self.hasSessionList(state):
       return
     state.pending = max(0, state.pending - 1)
+    if provider.requiresStart and provider.isStartedImpl != nil:
+      provider.started = provider.isStartedImpl(provider)
     if result.isOk:
       state.errors.del(provider.instanceId)
       let page = result.value
@@ -312,7 +324,8 @@ when implModule:
       state.errors[provider.instanceId] = ChatSessionSourceError(
         source: provider.source, message: result.error.message)
       state.cursors.del(provider.instanceId)
-    self.updateSessionList(state)
+    for list in self.sessionLists.values:
+      self.updateSessionList(list)
 
   proc fetchSessionPage(self: AgentChatService, state: SessionRefresh,
       provider: AgentChatProvider, cursor: string) {.async: (raises: []).} =
@@ -347,6 +360,10 @@ when implModule:
         state.errors[provider.instanceId] = ChatSessionSourceError(
           source: provider.source, message: "Provider is unavailable")
         continue
+      if provider.requiresStart and not provider.started:
+        if loadMore or not provider.autoStart:
+          continue
+        provider.started = true
       if loadMore:
         if state.cursors.getOrDefault(provider.instanceId).len > 0:
           requests.add (provider, state.cursors[provider.instanceId])
@@ -481,6 +498,10 @@ when implModule:
     binding.snapshotLoading = false
     if not binding.active:
       return
+    if binding.provider.requiresStart and binding.provider.isStartedImpl != nil:
+      binding.provider.started = binding.provider.isStartedImpl(binding.provider)
+      for state in self.sessionLists.values:
+        self.updateSessionList(state)
     if result.isErr:
       binding.snapshotReady = false
       binding.view.setPresentationStatus(ChatFailed, result.error.message)
@@ -547,6 +568,24 @@ when implModule:
       view.onRestoreCheckpointRequested = nil
     asyncSpawn self.requestSnapshot(binding, false)
 
+  proc restorePendingSessions(self: AgentChatService, provider: AgentChatProvider) =
+    if not provider.available or
+        (provider.requiresStart and not provider.started and not provider.autoStart):
+      return
+    var pending: seq[ChatHistoryView]
+    for view in self.pendingRestores.values:
+      if view.sessionIdentity.providerId == provider.instanceId:
+        pending.add view
+    if pending.len == 0:
+      return
+    if provider.requiresStart:
+      provider.started = true
+    for view in pending:
+      let saved = view.sessionIdentity
+      self.openSession(view, AgentChatSessionRef(providerId: saved.providerId,
+        sessionId: saved.sessionId, title: saved.sessionName,
+        location: saved.location, context: saved.context))
+
   proc routeSession(self: AgentChatService, view: ChatHistoryView, entryId: string) =
     let reference = self.sessionRefFor(view, entryId)
     if reference.isNone:
@@ -603,6 +642,7 @@ when implModule:
       return
     let provider = self.findProvider(providerId)
     if provider == nil or not provider.available or
+        (provider.requiresStart and not provider.started) or
         CreateSession notin provider.capabilities or provider.createSessionImpl == nil:
       view.setSessionCreationStatus(false, "Session creation is not available for this provider.")
       return
@@ -623,6 +663,29 @@ when implModule:
         {.gcsafe, raises: [].} =
       {.cast(gcsafe).}:
         self.refreshSessions(v, loadMore)
+    view.onSessionProviderStartRequested = proc(v: ChatHistoryView, providerId: string)
+        {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        let provider = self.findProvider(providerId)
+        if provider == nil or not provider.available or not provider.requiresStart:
+          log lvlError, "Cannot start unknown or unavailable agent chat provider: ", providerId
+          return
+        provider.started = true
+        var lists: seq[ChatHistoryView]
+        for state in self.sessionLists.values:
+          lists.add state.view
+        for list in lists:
+          self.refreshSessions(list, false)
+    view.onSessionListClosed = proc(v: ChatHistoryView) {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        if self.pendingRestores.hasKey(v.id2):
+          let saved = v.sessionIdentity
+          let provider = self.findProvider(saved.providerId)
+          if provider != nil and provider.available and
+              (not provider.requiresStart or provider.started):
+            self.openSession(v, AgentChatSessionRef(providerId: saved.providerId,
+              sessionId: saved.sessionId, title: saved.sessionName,
+              location: saved.location, context: saved.context))
     view.onSessionSelected = proc(v: ChatHistoryView, entryId: string)
         {.gcsafe, raises: [].} =
       {.cast(gcsafe).}:
@@ -658,15 +721,19 @@ when implModule:
         self.unbindView(base.ChatHistoryView)
     if view.sessionIdentity.providerId.len == 0:
       view.showSessionList()
-      self.refreshSessions(view, false)
     else:
       let saved = view.sessionIdentity
       let provider = self.findProvider(saved.providerId)
-      if provider == nil or not provider.available:
+      if provider == nil or not provider.available or
+          (provider.requiresStart and not provider.started and not provider.autoStart):
         self.pendingRestores[view.id2] = view
         view.setPresentationStatus(ChatDisconnected,
-          "The saved session provider is unavailable.")
+          if provider != nil and provider.available:
+            "Start the session provider from the session list."
+          else: "The saved session provider is unavailable.")
       else:
+        if provider.requiresStart:
+          provider.started = true
         self.openSession(view, AgentChatSessionRef(providerId: saved.providerId,
           sessionId: saved.sessionId, title: saved.sessionName, location: saved.location, context: saved.context))
 
@@ -786,14 +853,7 @@ when implModule:
       lists.add state.view
     for view in lists:
       self.refreshSessions(view, false)
-    var pending: seq[ChatHistoryView]
-    for view in self.pendingRestores.values:
-      if view.sessionIdentity.providerId == provider.instanceId:
-        pending.add view
-    for view in pending:
-      let saved = view.sessionIdentity
-      self.openSession(view, AgentChatSessionRef(providerId: saved.providerId,
-        sessionId: saved.sessionId, title: saved.sessionName, location: saved.location, context: saved.context))
+    self.restorePendingSessions(provider)
     true
 
   proc unregisterProviderImpl(self: AgentChatService, instanceId: string): bool =
@@ -843,6 +903,17 @@ when implModule:
       log lvlError, "Agent chat service has not been initialized"
       return false
     service.unregisterProviderImpl(instanceId)
+
+  proc agentChatProviderChanged(provider: AgentChatProvider) =
+    let service = getAgentChatService()
+    if service == nil or provider == nil or service.findProvider(provider.instanceId) != provider:
+      return
+    service.restorePendingSessions(provider)
+    var lists: seq[ChatHistoryView]
+    for state in service.sessionLists.values:
+      lists.add state.view
+    for view in lists:
+      service.refreshSessions(view, false)
 
   proc agentChatCreateSession(view: ChatHistoryView, providerId,
       location: string) =

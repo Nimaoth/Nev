@@ -1113,6 +1113,25 @@
         }
     },
 
+    "+agent-chat": {
+        "+acp": {
+            "providers": {
+                "copilot-acp": {
+                    "name": "Copilot",
+                    "command": "copilot",
+                    "args": ["--acp", "--stdio"],
+                    "autoStart": false
+                },
+                "opencode-acp": {
+                    "name": "OpenCode",
+                    "command": "opencode",
+                    "args": ["acp"],
+                    "autoStart": false
+                }
+            }
+        }
+    },
+
     "markdown.enabled": true,
     "markdown.languages": ["markdown"],
 

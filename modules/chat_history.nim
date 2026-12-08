@@ -150,6 +150,8 @@ type
     sessionsLoading: bool
     sessionsHaveMore: bool
     sessionProviders: seq[ChatSessionProvider]
+    stoppedSessionProviders: seq[ChatSessionProvider]
+    sessionListRequested: bool
     newSessionProvider: string
     newSessionLocation: string
     newSessionError: string
@@ -163,6 +165,8 @@ type
     cancelAvailable: bool
     usage: ChatUsage
     onSessionsRequested*: ChatSessionsRequested
+    onSessionProviderStartRequested*: ChatSessionSelected
+    onSessionListClosed*: ChatCancelRequested
     onSessionCreateRequested*: ChatSessionCreateRequested
     onSessionCreateCancelled*: ChatCancelRequested
     onPromptSubmitted*: ChatPromptSubmitted
@@ -207,6 +211,7 @@ proc chatHistoryShowSessionList(self: ChatHistoryView)
 proc chatHistoryShowConversation(self: ChatHistoryView)
 proc chatHistorySetSessionProviders(self: ChatHistoryView, providers: seq[ChatSessionProvider],
   defaultLocation: string)
+proc chatHistorySetStoppedSessionProviders(self: ChatHistoryView, providers: seq[ChatSessionProvider])
 proc chatHistorySetSessionCreationStatus(self: ChatHistoryView, creating: bool, error: string)
 {.pop.}
 
@@ -270,6 +275,9 @@ proc showConversation*(self: ChatHistoryView) =
 proc setSessionProviders*(self: ChatHistoryView, providers: seq[ChatSessionProvider],
     defaultLocation = "") =
   chatHistorySetSessionProviders(self, providers, defaultLocation)
+
+proc setStoppedSessionProviders*(self: ChatHistoryView, providers: seq[ChatSessionProvider]) =
+  chatHistorySetStoppedSessionProviders(self, providers)
 
 proc setSessionCreationStatus*(self: ChatHistoryView, creating: bool, error = "") =
   chatHistorySetSessionCreationStatus(self, creating, error)
@@ -770,8 +778,22 @@ when implModule:
   proc chatHistorySetSessionProviders(self: ChatHistoryView,
       providers: seq[ChatSessionProvider], defaultLocation: string) =
     self.sessionProviders = providers
+    if self.newSessionProvider.len > 0 and not self.creatingSession:
+      var found = false
+      for provider in providers:
+        if provider.id == self.newSessionProvider:
+          found = true
+          break
+      if not found:
+        self.newSessionProvider = ""
+        self.newSessionError = ""
     if self.newSessionLocation.len == 0:
       self.newSessionLocation = defaultLocation
+    self.markDirty()
+
+  proc chatHistorySetStoppedSessionProviders(self: ChatHistoryView,
+      providers: seq[ChatSessionProvider]) =
+    self.stoppedSessionProviders = providers
     self.markDirty()
 
   proc chatHistorySetSessionCreationStatus(self: ChatHistoryView, creating: bool, error: string) =
@@ -1168,6 +1190,7 @@ when implModule:
     result.sessionsLoading = self.sessionsLoading
     result.sessionsHaveMore = self.sessionsHaveMore
     result.sessionProviders = self.sessionProviders
+    result.stoppedSessionProviders = self.stoppedSessionProviders
     result.newSessionLocation = self.newSessionLocation
     result.presentationStatus = self.presentationStatus
     result.statusMessage = self.statusMessage
@@ -1177,6 +1200,8 @@ when implModule:
     result.cancelAvailable = self.cancelAvailable
     result.usage = self.usage
     result.onSessionsRequested = self.onSessionsRequested
+    result.onSessionProviderStartRequested = self.onSessionProviderStartRequested
+    result.onSessionListClosed = self.onSessionListClosed
     result.onSessionCreateRequested = self.onSessionCreateRequested
     result.onSessionCreateCancelled = self.onSessionCreateCancelled
     result.onPromptSubmitted = self.onPromptSubmitted
@@ -1491,6 +1516,14 @@ when implModule:
 
   proc buildSessionEntries(self: ChatHistoryView, b: var UiBuilder) =
     b.chatText("Sessions", UiStyleIndexHeadingText, bold = true)
+    if self.onSessionProviderStartRequested != nil:
+      for provider in self.stoppedSessionProviders:
+        b.pushId(provider.id)
+        if b.chatSessionAction("Start / " & provider.label):
+          let callback = self.onSessionProviderStartRequested
+          let providerId = provider.id
+          b.enqueueNextFrame(proc() = callback(self, providerId))
+        b.popId()
     if self.sessionCreationNotice.len > 0:
       b.chatText(self.sessionCreationNotice, UiStyleIndexMutedText)
     if self.onSessionCreateRequested != nil:
@@ -1593,7 +1626,7 @@ when implModule:
           b.popId()
       b.popId()
     if not self.sessionsLoading and self.sessions.len == 0 and
-        self.sessionErrors.len == 0:
+        self.sessionErrors.len == 0 and self.stoppedSessionProviders.len == 0:
       b.chatText("No sessions are available.", UiStyleIndexMutedText)
     if self.sessionsHaveMore and self.onSessionsRequested != nil:
       if b.chatSessionAction(if self.sessionsLoading: "Loading more..." else: "Load more"):
@@ -1602,6 +1635,10 @@ when implModule:
           b.enqueueNextFrame(proc() = callback(self, true))
 
   proc buildSessionList(self: ChatHistoryView, b: var UiBuilder) =
+    if not self.sessionListRequested and self.onSessionsRequested != nil:
+      self.sessionListRequested = true
+      let callback = self.onSessionsRequested
+      b.enqueueNextFrame(proc() = callback(self, false))
     b.node("chat-session-list"):
       discard b.fill()
       b.scrollBox:
@@ -1623,8 +1660,12 @@ when implModule:
       self.showSessions = not self.showSessions
       self.markDirty()
       if self.showSessions and self.onSessionsRequested != nil:
+        self.sessionListRequested = true
         let callback = self.onSessionsRequested
         b.enqueueNextFrame(proc() = callback(self, false))
+      elif not self.showSessions and self.onSessionListClosed != nil:
+        let callback = self.onSessionListClosed
+        b.enqueueNextFrame(proc() = callback(self))
     self.buildChatStatus(b)
 
   proc renderChatHistory(self: ChatHistoryView, b: var UiBuilder) =
@@ -1733,6 +1774,7 @@ when implModule:
     let view = getChatHistoryView()
     view.showSessions = true
     if view.onSessionsRequested != nil:
+      view.sessionListRequested = true
       view.onSessionsRequested(view, false)
     view.markDirty()
     getServiceChecked(LayoutService).showView(view, focus = true)

@@ -429,6 +429,12 @@ proc getEditorTreesitterWasmDownloadUrl*(s: ConfigStore, def = string.default): 
 proc setEditorTreesitterWasmDownloadUrl*(s: ConfigStore, value: string) =
   s.set("editor.treesitter-wasm-download-url", value)
 
+# AgentChatAcpSettings - agent-chat.acp
+proc getAgentChatAcpProviders*(s: ConfigStore, def = JsonNodeEx.default): JsonNodeEx =
+  s.get("agent-chat.acp.providers", def)
+proc setAgentChatAcpProviders*(s: ConfigStore, value: JsonNodeEx) =
+  s.set("agent-chat.acp.providers", value)
+
 # TreesitterSettings - text.treesitter
 proc getTextTreesitterEnable*(s: ConfigStore, def = bool.default): bool =
   s.get("text.treesitter.enable", def)
