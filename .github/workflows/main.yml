@@ -84,7 +84,7 @@ jobs:
       - name: Build the Pages site
         run: |
           source ./emsdk/emsdk_env.sh
-          nim ./tools/nev_build.nims nuigi-deps-wasm build-wasm-release download-coi-serviceworker
+          nim ./tools/nev_build.nims nuigi-deps-wasm build-wasm-file tests/unit/topencode_provider_platform.nim build-wasm-release download-coi-serviceworker
           mkdir -p build/pages
           cp build/index.html build/nev.js build/nev.wasm \
             build/coi-serviceworker.js build/coi-serviceworker.LICENSE build/pages/
