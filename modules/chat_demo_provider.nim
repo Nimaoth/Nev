@@ -1,5 +1,5 @@
 #use agent_chat chat_history
-import std/[os, tables, times]
+import std/[os, random, tables, times]
 import results
 import agent_chat, chat_history
 import misc/custom_async
@@ -12,8 +12,8 @@ include module_base
 type
   DemoStream = object
     messageId: string
-    blockId: string
-    text: string
+    content: ChatBlock
+    chunkInterval: float
 
   DemoConversation = ref object
     sessionId: string
@@ -32,6 +32,75 @@ type
     conversation: DemoConversation
     conversations: Table[string, DemoConversation]
     nextSessionId: int
+    rng: Rand
+
+const
+  thinkingExamples = [
+    ChatBlock(kind: Text, title: "Considering the request", isThinking: true,
+      text: "Breaking the request into smaller pieces and deciding what to show next."),
+    ChatBlock(kind: Output, title: "Planning the response", isThinking: true,
+      text: "1. Review the request\n2. Explore a possible solution\n3. Prepare a Markdown summary"),
+    ChatBlock(kind: Output, title: "Simulating a workspace search", isThinking: true,
+      text: "Demo search (no files are read):\n  src/example.nim: sample entry point\n  docs/example.md: sample documentation\nFound 2 illustrative matches."),
+    ChatBlock(kind: Code, title: "Sketching an example", language: "nim", isThinking: true,
+      text: "proc greet(name: string): string =\n  \"Hello, \" & name & \"!\"\n\necho greet(\"Nev\")"),
+    ChatBlock(kind: Output, title: "Reviewing the result", isThinking: true,
+      text: "Demo review:\n  [ok] Clear structure\n  [ok] Useful examples\n  [ok] Ready to summarize")
+  ]
+  markdownExamples = [
+    """# A small Markdown tour
+
+This is a **bold idea**, with *a little emphasis* and some `inline code`.
+
+## A few useful ingredients
+
+- Stable message identities
+- Streamed text updates
+- Collapsible thinking steps
+
+> The work is finished. Expand the steps above to inspect the demo.
+
+""",
+    """## An example in Nim
+
+Here's a short **code example**:
+
+```nim
+proc greeting(name: string): string =
+  "Hello, " & name & "!"
+
+echo greeting("Markdown")
+```
+
+### Try it in three steps
+
+1. Copy the snippet.
+2. Save it as `hello.nim`.
+3. Run `nim r hello.nim`.
+
+---
+
+*This is sample content, not the result of executing code.*
+""",
+    """# Demo status report
+
+| Feature | What to look for |
+| --- | --- |
+| Thinking | Different kinds of steps |
+| Timing | Steps finish at different speeds |
+| Completion | The run collapses automatically |
+
+## Review checklist
+
+- [x] Show intermediate work
+- [x] Stream a final answer
+- [ ] Expand the completed run to explore its steps
+
+> **Tip:** Individual steps can also be expanded independently.
+
+Nothing was executed or sent over the network; this is a local demo.
+"""
+  ]
 
 {.push modrtl, gcsafe, raises: [].}
 proc init_module_chat_demo_provider*() {.cdecl, exportc, dynlib.}
@@ -87,27 +156,63 @@ proc publishActivity(provider: DemoChatProvider, conversation: DemoConversation,
     kind: ChatActivityUpdated,
     activity: activity))
 
-proc queueAssistant(provider: DemoChatProvider, text: string,
-    selected: DemoConversation = nil) =
-  let conversation = if selected == nil: provider.conversation else: selected
-  let wasIdle = conversation.activity == ChatActivityIdle
-  let messageId = conversation.nextIdentity("demo-assistant-")
-  let blockId = messageId & "-text"
-  provider.publishMessage(conversation, ChatMessage(id: messageId, role: Assistant,
-    author: "Demo Agent", blocks: @[
-      ChatBlock(id: blockId, kind: Text, text: "")]))
-  conversation.queuedStreams.add DemoStream(
-    messageId: messageId, blockId: blockId, text: text)
-  if wasIdle:
-    provider.publishActivity(conversation, ChatActivityActive)
-
-proc startNextStream(conversation: DemoConversation) =
+proc startNextStream(provider: DemoChatProvider, conversation: DemoConversation,
+    now: float = epochTime()) =
   if conversation.activeStream.messageId.len == 0 and
       conversation.queuedStreams.len > 0:
     conversation.activeStream = conversation.queuedStreams[0]
     conversation.queuedStreams.delete(0)
     conversation.streamOffset = 0
-    conversation.lastChunkAt = epochTime()
+    conversation.lastChunkAt = now
+    var content = conversation.activeStream.content
+    if content.isThinking:
+      content.stepStatus = StepPending
+      content.startedAt = now
+      conversation.activeStream.content = content
+    content.text = ""
+    provider.publishMessage(conversation, ChatMessage(
+      id: conversation.activeStream.messageId, role: Assistant,
+      author: "Demo Agent", blocks: @[content]))
+
+proc queueAssistant(provider: DemoChatProvider, text: string,
+    selected: DemoConversation = nil, content = ChatBlock(kind: Text),
+    duration: float = 0) =
+  let conversation = if selected == nil: provider.conversation else: selected
+  let wasIdle = conversation.activity == ChatActivityIdle
+  let messageId = conversation.nextIdentity("demo-assistant-")
+  var content = content
+  content.id = messageId & "-text"
+  content.text = text
+  conversation.queuedStreams.add DemoStream(
+    messageId: messageId, content: content,
+    chunkInterval: if duration > 0: duration / max(1, (text.len + 4) div 5).float else: 0.06)
+  if wasIdle:
+    provider.publishActivity(conversation, ChatActivityActive)
+    provider.startNextStream(conversation)
+
+proc publishStreamContent(provider: DemoChatProvider, conversation: DemoConversation,
+    now: float, status = StepPending) =
+  let stream = conversation.activeStream
+  var content = stream.content
+  content.text = content.text[0 ..< conversation.streamOffset]
+  if content.isThinking:
+    content.stepStatus = status
+    if status in {StepCompleted, StepFailed}:
+      content.finishedAt = now
+  for message in conversation.messages.mitems:
+    if message.id == stream.messageId:
+      for existing in message.blocks.mitems:
+        if existing.id == content.id:
+          existing = content
+          inc conversation.revision
+          provider.publishUpdate(AgentChatUpdate(
+            sessionId: conversation.conversationId,
+            revision: conversation.revision,
+            kind: ChatBlockUpdated,
+            messageId: message.id,
+            blockId: content.id,
+            content: content))
+          return
 
 proc nextUtf8Offset(text: string, offset, maxBytes: int): int =
   result = min(text.len, offset + maxBytes)
@@ -163,8 +268,11 @@ proc sendPrompt(provider: AgentChatProvider, session: AgentChatSessionRef,
   let messageId = conversation.nextIdentity("demo-user-")
   demo.publishMessage(conversation, ChatMessage(id: messageId, role: User, author: "You",
     blocks: @[ChatBlock(id: messageId & "-text", kind: Text, text: prompt)]))
-  demo.queueAssistant("You said: " & prompt &
-    "\n\nThis response is arriving incrementally from the demo provider.", conversation)
+  for i in 0 ..< demo.rng.rand(2 .. 6):
+    let content = thinkingExamples[demo.rng.rand(thinkingExamples.high)]
+    demo.queueAssistant(content.text, conversation, content,
+      duration = demo.rng.rand(800 .. 3200).float / 1000)
+  demo.queueAssistant(markdownExamples[demo.rng.rand(markdownExamples.high)], conversation)
   readyVoid()
 
 proc cancelTurn(provider: AgentChatProvider,
@@ -175,6 +283,8 @@ proc cancelTurn(provider: AgentChatProvider,
     return toFuture(Result[void, AgentChatError].err(
       AgentChatError(code: "not-found", message: "Demo session not found.")))
   let wasActive = conversation.activity == ChatActivityActive
+  if conversation.activeStream.messageId.len > 0:
+    demo.publishStreamContent(conversation, epochTime(), StepFailed)
   conversation.activeStream = DemoStream()
   conversation.streamOffset = 0
   conversation.queuedStreams.setLen(0)
@@ -197,43 +307,31 @@ proc detachSession(provider: AgentChatProvider, session: AgentChatSessionRef) =
   if conversation != nil:
     conversation.attachedViews = max(0, conversation.attachedViews - 1)
 
-proc tickConversation(demo: DemoChatProvider, conversation: DemoConversation) =
+proc tickConversation(demo: DemoChatProvider, conversation: DemoConversation,
+    now: float = epochTime()) =
   if conversation.attachedViews == 0:
     return
 
-  let now = epochTime()
-  conversation.startNextStream()
+  demo.startNextStream(conversation, now)
   if conversation.activeStream.messageId.len == 0 and
       now >= conversation.nextAutonomousUpdate:
     demo.queueAssistant(
       "Live update: the demo provider is still connected and can stream changes.", conversation)
     conversation.nextAutonomousUpdate = now + 12.0
-    conversation.startNextStream()
+    demo.startNextStream(conversation, now)
 
   if conversation.activeStream.messageId.len == 0 or
-      now - conversation.lastChunkAt < 0.06:
+      now - conversation.lastChunkAt < conversation.activeStream.chunkInterval:
     return
 
   let stream = conversation.activeStream
-  conversation.streamOffset = nextUtf8Offset(stream.text, conversation.streamOffset, 5)
+  conversation.streamOffset = nextUtf8Offset(stream.content.text, conversation.streamOffset, 5)
   conversation.lastChunkAt = now
-  for message in conversation.messages.mitems:
-    if message.id == stream.messageId:
-      for content in message.blocks.mitems:
-        if content.id == stream.blockId:
-          content.text = stream.text[0 ..< conversation.streamOffset]
-          demo.publishUpdate(AgentChatUpdate(
-            sessionId: conversation.conversationId,
-            revision: conversation.revision + 1,
-            kind: ChatBlockUpdated,
-            messageId: message.id,
-            blockId: content.id,
-            content: content))
-          inc conversation.revision
-          break
-      break
+  let completed = conversation.streamOffset >= stream.content.text.len
+  demo.publishStreamContent(conversation, now,
+    if completed: StepCompleted else: StepPending)
 
-  if conversation.streamOffset >= stream.text.len:
+  if completed:
     conversation.activeStream = DemoStream()
     conversation.nextAutonomousUpdate = now + 12.0
     if conversation.activity == ChatActivityIdle:
@@ -273,6 +371,7 @@ when implModule:
       revision: 1,
       queuedStreams: @[])
     let provider = DemoChatProvider(
+      rng: initRand(),
       instanceId: "nev-demo",
       source: "Demo",
       available: true,
