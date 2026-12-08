@@ -128,6 +128,7 @@ when defined(emscripten):
   # Two std/threadpool workers plus one Malebolgia worker (its size includes the caller).
   switch("d", "MaxThreadPoolSize=2")
   switch("d", "ThreadPoolSize=2")
+  patchFile("bearssl", "csources", "patches/emscripten/bearssl_csources")
   patchFile("chronos", "threadsync", "patches/emscripten/threadsync")
 else:
   patchFile("chronos", "threadsync", "patches/threadsync") # Patch this to change asserts to exceptions
