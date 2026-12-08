@@ -64,7 +64,6 @@ when not defined(useDynlib):
   import "../modules/terminal/terminal.nim"
   import "../modules/language_server_ue_as.nim"
   import "../modules/lsp_server.nim"
-  import "../modules/opencode_selection.nim"
   import "../modules/log_terminal.nim"
   import "../modules/snippet_component.nim"
   import "../modules/markdown_component.nim"
@@ -157,7 +156,6 @@ proc initModules*() =
   when declared(init_module_terminal): init_module_terminal()
   when declared(init_module_language_server_ue_as): init_module_language_server_ue_as()
   when declared(init_module_lsp_server): init_module_lsp_server()
-  when declared(init_module_opencode_selection): init_module_opencode_selection()
   when declared(init_module_log_terminal): init_module_log_terminal()
   when declared(init_module_snippet_component): init_module_snippet_component()
   when declared(init_module_markdown_component): init_module_markdown_component()
@@ -218,7 +216,6 @@ proc shutdownModules*() =
   when declared(shutdown_module_markdown_component): shutdown_module_markdown_component()
   when declared(shutdown_module_snippet_component): shutdown_module_snippet_component()
   when declared(shutdown_module_log_terminal): shutdown_module_log_terminal()
-  when declared(shutdown_module_opencode_selection): shutdown_module_opencode_selection()
   when declared(shutdown_module_lsp_server): shutdown_module_lsp_server()
   when declared(shutdown_module_language_server_ue_as): shutdown_module_language_server_ue_as()
   when declared(shutdown_module_terminal): shutdown_module_terminal()
@@ -343,7 +340,6 @@ proc loadModulesDynamically*(loadModule: proc(name: string) {.raises: [].}) =
   loadModule("terminal")
   loadModule("language_server_ue_as")
   loadModule("lsp_server")
-  loadModule("opencode_selection")
   loadModule("log_terminal")
   loadModule("snippet_component")
   loadModule("markdown_component")
