@@ -165,6 +165,24 @@
     },
 
     "+builds": {
+        "run-nev": {
+            "kind": "run",
+            "description": "Run Nev",
+            "command": "nev --monitor:1",
+            "group": "build-run"
+        },
+        "run-nev-wasm": {
+            "kind": "run",
+            "description": "Serve Nev WebAssembly",
+            "command": "python tools/serve_wasm.py",
+            "group": "build-run"
+        },
+        "debug-nev-raddbg": {
+            "kind": "run",
+            "description": "Debug Nev (raddbg)",
+            "command": "C:/Users/nimao/Downloads/raddbg/raddbg.exe --ipc run",
+            "group": "build-run"
+        },
         "nev-modules": {
             "description": "Build Nev modules",
             "command": "nim ./tools/nev_build.nims modules --nuigi-dir:C:/dev/nuigi",
@@ -273,24 +291,6 @@
             "command": "ntagger -f ./deps/tags -e tests -e experiments -e xio -e bearssl -e bitty -e c2nim -e crunchy -e docopt -e flatty -e graphemes -e httputils -e libssh2 -e mddoc -e nimgen -e opengl -e segmentation -e ssh2 -e supersnappy -e unicodedb -e unicodeplus -e unittest2 -e winim -e xio -e xflywind -e npeg -p deps",
             "group": "build-run"
         },
-        "run-nev": {
-            "kind": "run",
-            "description": "Run Nev",
-            "command": "nev --monitor:1",
-            "group": "build-run"
-        },
-        "run-nev-wasm": {
-            "kind": "run",
-            "description": "Serve Nev WebAssembly",
-            "command": "python tools/serve_wasm.py",
-            "group": "build-run"
-        },
-        "debug-nev-raddbg": {
-            "kind": "run",
-            "description": "Debug Nev (raddbg)",
-            "command": "C:/Users/nimao/Downloads/raddbg/raddbg.exe --ipc run",
-            "group": "build-run"
-        }
     },
 
 }
