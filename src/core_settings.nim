@@ -277,6 +277,11 @@ proc getUiHighlightCurrentLine*(s: ConfigStore, def = bool.default): bool =
 proc setUiHighlightCurrentLine*(s: ConfigStore, value: bool) =
   s.set("ui.highlight-current-line", value)
 
+proc getUiProportionalFont*(s: ConfigStore, def = bool.default): bool =
+  s.get("ui.proportional-font", def)
+proc setUiProportionalFont*(s: ConfigStore, value: bool) =
+  s.set("ui.proportional-font", value)
+
 proc getUiDiagnosticsLocation*(s: ConfigStore, def = DiagnosticsLocation.default): DiagnosticsLocation =
   s.get("ui.diagnostics-location", def)
 proc setUiDiagnosticsLocation*(s: ConfigStore, value: DiagnosticsLocation) =

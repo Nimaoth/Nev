@@ -176,6 +176,9 @@ the screen height.")
     (setting highlight-current-line "bool" true
       "Whether to highlight the line the cursor is on.")
 
+    (setting proportional-font "bool" false
+      "Render text editors with the default UI font instead of the monospace font.")
+
     (setting diagnostics-location "DiagnosticsLocation" line-end
       "Where diagnostics are displayed relative to their source line.
 'below' renders them on a separate line below.

@@ -56,6 +56,7 @@ proc fillDefaultSettings*(s: ConfigStore) =
   s.set("ui.vsync", true)
   s.set("ui.line-numbers", "absolute")
   s.set("ui.highlight-current-line", true)
+  s.set("ui.proportional-font", false)
   s.set("ui.diagnostics-location", "line-end")
   s.set("ui.tab-header-width", 30)
   s.set("ui.hide-tab-bar-when-single", false)
