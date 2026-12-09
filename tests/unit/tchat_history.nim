@@ -45,6 +45,14 @@ proc sessionFrame(b: var UiBuilder, history: ChatHistoryView,
         history.buildSessionEntries(b)
     b.endUiFrame()
 
+proc sessionListFrame(b: var UiBuilder, history: ChatHistoryView,
+    input = UiInputSnapshot(), width = 400.0'f32) =
+  discard b.beginUiFrame(width, 300, input)
+  b.node("session-list-test"):
+    discard b.size(width, 300)
+    history.buildSessionList(b)
+  b.endUiFrame()
+
 proc textPresent(b: UiBuilder, value: string): bool =
   for index in 0 ..< b.frame.nodes.len:
     if b.nodeText(index).text == value.uiString:
@@ -55,7 +63,7 @@ proc composerSvg(context: pointer, source: string, width, height: int): UiSvgIma
   UiSvgImage(imageId: UiImageId(91), uv1: nuiMath.vec2(1, 1))
 
 suite "Chat history":
-  test "only the focused prompt blocks global input without handling widget input":
+  test "focused prompt and form inputs block global keybindings":
     let previousServices = gServices
     gServices = Services()
     defer: gServices = previousServices
@@ -106,6 +114,16 @@ suite "Chat history":
     check delayed.len == 0
     b.historyFrame(history, input = UiInputSnapshot(textInput: "hello world"))
     check history.draft == "hello world"
+    history.setMessages(@[ChatMessage(id: "form-message", role: System,
+      blocks: @[ChatBlock(id: "form", kind: Interaction, overlay: true, isForm: true,
+        formFields: @[ChatFormField(id: "name", label: "Name", kind: FormText,
+          required: true)])])])
+    b.historyFrame(history)
+    require history.interactionInputNodes.len == 1
+    require b.requestFocus(history.interactionInputNodes[0])
+    check history.getEventHandlers(initTable[string, EventHandler]()).len == 1
+    b.historyFrame(history, input = UiInputSnapshot(textInput: "example name"))
+    check history.formDrafts[("form-message", "form")].fields["name"].text == "example name"
     history.showSessionList()
     check history.getEventHandlers(initTable[string, EventHandler]()).len == 0
     history.showConversation()
@@ -117,6 +135,16 @@ suite "Chat history":
     check unfocusedHandlers.handleEvent('g'.ord, {}, delayed) == Handled
     check unfocusedHandlers.handleEvent('x'.ord, {Control}, delayed) == Handled
     check unfocusedHandlers.handleEvent(INPUT_ENTER, {Modifier.Release}, delayed) == Handled
+    history.setConnectionInteractions(@[ChatMessage(id: "connection", role: System,
+      blocks: @[ChatBlock(id: "form", kind: Interaction, overlay: true, isForm: true,
+        formFields: @[ChatFormField(id: "name", kind: FormText, required: true)])])])
+    history.onConnectionInteractionResponded = proc(view: ChatHistoryView,
+        messageId, blockId: string, response: ChatInteractionResponse) = discard
+    history.showSessionList()
+    b.sessionListFrame(history)
+    require history.interactionInputNodes.len == 1
+    require b.requestFocus(history.interactionInputNodes[0])
+    check history.getEventHandlers(initTable[string, EventHandler]()).len == 1
 
   test "selection references normalize ranges and use one-based positions":
     check selectionReference("src/file.nim", point(1, 2)...point(3, 5)) ==
@@ -1316,6 +1344,175 @@ suite "Chat history":
       ChatInteractionResponse(cancelled: true))
     check received.cancelled
 
+  test "forms validate typed values and optional fields":
+    let fields = @[
+      ChatFormField(id: "text", kind: FormText, required: true,
+        minLength: some(2), maxLength: some(3)),
+      ChatFormField(id: "count", kind: FormInteger, required: true,
+        minimum: some(1.0), maximum: some(4.0)),
+      ChatFormField(id: "ratio", kind: FormNumber),
+      ChatFormField(id: "enabled", kind: FormBoolean, required: true),
+      ChatFormField(id: "choice", kind: FormSelect, required: true,
+        choices: @[ChatInteractionChoice(id: "a"), ChatInteractionChoice(id: "b")]),
+      ChatFormField(id: "topics", kind: FormMultiSelect, minItems: some(1),
+        maxItems: some(2), choices: @[ChatInteractionChoice(id: "a"),
+          ChatInteractionChoice(id: "b")])]
+    check validateChatForm(fields, %*{"text": "éa", "count": 2, "enabled": false,
+      "choice": "a", "topics": ["b"]}).len == 0
+    check validateChatForm(fields, %*{"text": "é", "count": 5, "enabled": "false",
+      "choice": "missing", "topics": ["a", "a"], "extra": 1}).len == 6
+    check validateChatForm(fields, %*{"text": "ok", "count": 2.5,
+      "enabled": false, "choice": "a", "topics": []}).len == 2
+    check validateChatForm(fields, %*{}).len == 4
+    let large = @[ChatFormField(id: "value", kind: FormInteger,
+      maximum: some(9007199254740992.0))]
+    check validateChatForm(large, %*{"value": 9007199254740993'i64}).len == 1
+
+  test "form overlay validates and submits structured data":
+    var b = newBuilder(measureChatText)
+    let history = ChatHistoryView.new()
+    var received: JsonNode
+    history.onInteractionResponded = proc(view: ChatHistoryView,
+        messageId, blockId: string, response: ChatInteractionResponse) =
+      {.cast(gcsafe).}: received = response.formValues
+    let form = ChatBlock(id: "form", kind: Interaction, overlay: true, isForm: true,
+      title: "Agent question", text: "Choose an option.", allowReject: true, allowCancel: true,
+      formFields: @[ChatFormField(id: "name", label: "Name", kind: FormText,
+        required: true, minLength: some(1))])
+    history.setMessages(@[ChatMessage(id: "message", role: System, blocks: @[form])])
+    b.historyFrame(history)
+    check b.textPresent("Decline")
+    check b.textPresent("Cancel request")
+    var submit = -1
+    for index in 0 ..< b.frame.nodes.len:
+      if b.nodeText(index).text == "Submit".uiString:
+        submit = index
+        break
+    require submit >= 0
+    let mouse = b.absoluteNodePos(submit) + b.frame.nodes[submit].size * 0.5'f32
+    b.historyFrame(history, input = UiInputSnapshot(mouse: mouse,
+      mousePressed: {MouseLeft}, mouseDown: {MouseLeft}))
+    b.historyFrame(history, input = UiInputSnapshot(mouse: mouse,
+      mouseReleased: {MouseLeft}))
+    b.flushNextFrameActions()
+    b.historyFrame(history)
+    check received == nil
+    check b.textPresent("Text is too short.")
+    let draft = history.formDraft("message", form)
+    draft.fields["name"].text = "Example"
+    b.historyFrame(history, input = UiInputSnapshot(mouse: mouse,
+      mousePressed: {MouseLeft}, mouseDown: {MouseLeft}))
+    b.historyFrame(history, input = UiInputSnapshot(mouse: mouse,
+      mouseReleased: {MouseLeft}))
+    b.flushNextFrameActions()
+    require received != nil
+    check received == %*{"name": "Example"}
+
+  test "connection forms render on the session list and survive session changes":
+    var b = newBuilder(measureChatText)
+    let history = ChatHistoryView.new()
+    var received = ""
+    history.onConnectionInteractionResponded = proc(view: ChatHistoryView,
+        messageId, blockId: string, response: ChatInteractionResponse) =
+      {.cast(gcsafe).}: received = messageId
+    let form = ChatBlock(id: "form", kind: Interaction, overlay: true, isForm: true,
+      title: "Connection question", allowReject: true, allowCancel: true,
+      formFields: @[ChatFormField(id: "name", label: "Name", kind: FormText, required: true)])
+    history.setConnectionInteractions(@[ChatMessage(id: "connection", role: System, blocks: @[form])])
+    history.showSessionList()
+    b.sessionListFrame(history)
+    check b.textPresent("Connection question")
+    check b.textPresent("Submit")
+    history.formDraft("connection", form).fields["name"].text = "Saved draft"
+    history.showConversation()
+    history.setMessages(@[ChatMessage(id: "session", role: User,
+      blocks: @[ChatBlock(id: "text", kind: Text, text: "hello")])])
+    b.historyFrame(history)
+    check b.textPresent("Connection question")
+    check history.formDraft("connection", form).fields["name"].text == "Saved draft"
+    history.showSessionList()
+    b.sessionListFrame(history)
+    var submit = -1
+    for index in 0 ..< b.frame.nodes.len:
+      if b.nodeText(index).text == "Submit".uiString:
+        submit = index
+        break
+    require submit >= 0
+    let mouse = b.absoluteNodePos(submit) + b.frame.nodes[submit].size * 0.5'f32
+    b.sessionListFrame(history, input = UiInputSnapshot(mouse: mouse,
+      mousePressed: {MouseLeft}, mouseDown: {MouseLeft}))
+    b.sessionListFrame(history, input = UiInputSnapshot(mouse: mouse,
+      mouseReleased: {MouseLeft}))
+    b.flushNextFrameActions()
+    check received == "connection"
+    history.setConnectionInteractions(@[])
+    check not history.formDrafts.hasKey(("connection", "form"))
+
+  test "form choice and permission overlays share navigation and retain drafts":
+    for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
+      var b = newBuilder(measureChatText)
+      b.backendType = backend
+      if backend == UiBackendType.Terminal:
+        b.defaultText.fontSize = 1
+        for style in b.themeTextStyles.mitems:
+          style.fontSize = 1
+        for style in b.themeStyles.mitems:
+          style.paddingX = 0
+          style.paddingY = 0
+      let history = ChatHistoryView.new()
+      var received: JsonNode
+      var receivedMessage = ""
+      history.onInteractionResponded = proc(view: ChatHistoryView,
+          messageId, blockId: string, response: ChatInteractionResponse) =
+        {.cast(gcsafe).}:
+          received = response.formValues
+          receivedMessage = messageId
+      let form = ChatBlock(id: "form", kind: Interaction, overlay: true, isForm: true,
+        title: "Question", allowReject: true, allowCancel: true,
+        formFields: @[ChatFormField(id: "strategy", label: "Strategy",
+          kind: FormSelect, required: true,
+          choices: @[ChatInteractionChoice(id: "small", label: "Small"),
+            ChatInteractionChoice(id: "large", label: "Large")])])
+      history.setMessages(@[
+        ChatMessage(id: "form-message", role: System, blocks: @[form]),
+        ChatMessage(id: "permission", role: System, blocks: @[
+          ChatBlock(id: "permission-block", kind: Interaction, overlay: true,
+            title: "Permission", allowReject: true)])])
+      b.historyFrame(history)
+      var choice = -1
+      for index in 0 ..< b.frame.nodes.len:
+        if b.nodeText(index).text == "[ ] Small".uiString:
+          choice = index
+          break
+      require choice >= 0
+      let mouse = b.absoluteNodePos(choice) + b.frame.nodes[choice].size * 0.5'f32
+      b.historyFrame(history, input = UiInputSnapshot(mouse: mouse,
+        mousePressed: {MouseLeft}, mouseDown: {MouseLeft}))
+      b.historyFrame(history, input = UiInputSnapshot(mouse: mouse,
+        mouseReleased: {MouseLeft}))
+      b.historyFrame(history)
+      check b.textPresent("[x] Small")
+      history.cycleOverlay(1)
+      b.historyFrame(history)
+      check b.textPresent("Permission")
+      history.cycleOverlay(-1)
+      b.historyFrame(history)
+      check b.textPresent("[x] Small")
+      var submit = -1
+      for index in 0 ..< b.frame.nodes.len:
+        if b.nodeText(index).text == "Submit".uiString:
+          submit = index
+          break
+      require submit >= 0
+      let submitMouse = b.absoluteNodePos(submit) + b.frame.nodes[submit].size * 0.5'f32
+      b.historyFrame(history, input = UiInputSnapshot(mouse: submitMouse,
+        mousePressed: {MouseLeft}, mouseDown: {MouseLeft}))
+      b.historyFrame(history, input = UiInputSnapshot(mouse: submitMouse,
+        mouseReleased: {MouseLeft}))
+      b.flushNextFrameActions()
+      check receivedMessage == "form-message"
+      check received == %*{"strategy": "small"}
+
   test "pending interaction overlays history just above the composer":
     for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
       var b = newBuilder(measureChatText)
@@ -1350,6 +1547,54 @@ suite "Chat history":
       check history.removeMessage("pending")
       b.historyFrame(history)
       check not b.textPresent("Permission")
+
+  test "interaction titles stay above details with or without navigation":
+    for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
+      for count in [1, 2]:
+        for form in [false, true]:
+          checkpoint $backend & " count=" & $count & " form=" & $form
+          var b = newBuilder(measureChatText)
+          b.backendType = backend
+          if backend == UiBackendType.Terminal:
+            b.defaultText.fontSize = 1
+            for style in b.themeTextStyles.mitems:
+              style.fontSize = 1
+            for style in b.themeStyles.mitems:
+              style.paddingX = 0
+              style.paddingY = 0
+          let history = ChatHistoryView.new()
+          history.onInteractionResponded = proc(view: ChatHistoryView,
+              messageId, blockId: string, response: ChatInteractionResponse) = discard
+          var requests = @[ChatMessage(id: "first", role: System,
+            blocks: @[ChatBlock(id: "request", kind: Interaction, overlay: true,
+              isForm: form, title: "Agent request with a long wrapping title", text: "Request details",
+              allowReject: true, allowCancel: true)])]
+          if count == 2:
+            requests.add ChatMessage(id: "second", role: System, blocks: @[
+              ChatBlock(id: "other", kind: Interaction, overlay: true, title: "Other")])
+          history.setMessages(requests)
+          b.historyFrame(history, width = 160)
+          var title = -1
+          var details = -1
+          var header = -1
+          var body = -1
+          for index, node in b.frame.nodes:
+            if b.nodeText(index).text == "Agent request with a long wrapping title".uiString:
+              title = index
+            if b.nodeText(index).text == "Request details".uiString:
+              body = index
+            if node.debugName == "chat-interaction-header":
+              header = index
+            if node.debugName == "chat-interaction-details":
+              details = index
+          require title >= 0 and header >= 0 and details >= 0 and body >= 0
+          check b.frame.nodes[title].size.y > 0
+          check b.frame.nodes[header].size.y > 0
+          let titleBottom = b.absoluteNodePos(title).y + b.frame.nodes[title].size.y
+          let headerBottom = b.absoluteNodePos(header).y + b.frame.nodes[header].size.y
+          check titleBottom <= headerBottom
+          check headerBottom <= b.absoluteNodePos(details).y
+          check titleBottom <= b.absoluteNodePos(body).y
 
   test "permission header and decisions stay visible while only details scroll":
     for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
@@ -1462,6 +1707,105 @@ suite "Chat history":
         check received.rejected
       else:
         check received.choiceId == "once"
+
+  test "pending overlays cycle and keep their selection as requests change":
+    for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
+      checkpoint $backend
+      var b = newBuilder(measureChatText)
+      b.backendType = backend
+      if backend == UiBackendType.Terminal:
+        b.defaultText.fontSize = 1
+        for style in b.themeTextStyles.mitems:
+          style.fontSize = 1
+        b.defaultStyle.paddingX = 0
+        b.defaultStyle.paddingY = 0
+        for style in b.themeStyles.mitems:
+          style.paddingX = 0
+          style.paddingY = 0
+      let history = ChatHistoryView.new()
+      var receivedIds: tuple[message, content: string]
+      history.onInteractionResponded = proc(view: ChatHistoryView,
+          messageId, blockId: string, response: ChatInteractionResponse) =
+        {.cast(gcsafe).}:
+          receivedIds = (messageId, blockId)
+      let permission = ChatMessage(id: "permission", role: System,
+        blocks: @[ChatBlock(id: "permission-block", kind: Interaction,
+          overlay: true, title: "Permission", allowReject: true)])
+      let form = ChatMessage(id: "form", role: System,
+        blocks: @[ChatBlock(id: "form-block", kind: Interaction,
+          overlay: true, title: "Question", allowCancel: true)])
+      history.setMessages(@[permission, form])
+      b.historyFrame(history)
+      check b.textPresent("Permission")
+      check b.textPresent("1/2")
+      check not b.textPresent("Question")
+
+      var next = -1
+      for index, node in b.frame.nodes:
+        if b.nodeText(index).text == ">".uiString:
+          next = index
+          break
+      require next >= 0
+      var previous = -1
+      var header = -1
+      for index, node in b.frame.nodes:
+        if b.nodeText(index).text == "<".uiString:
+          previous = index
+        if node.debugName == "chat-interaction-header":
+          header = index
+      require previous >= 0 and header >= 0
+      let headerPos = b.absoluteNodePos(header)
+      let nextPos = b.absoluteNodePos(next)
+      check b.absoluteNodePos(previous).x < nextPos.x
+      check nextPos.x + b.frame.nodes[next].size.x <=
+        headerPos.x + b.frame.nodes[header].size.x
+      check nextPos.y >= headerPos.y
+      check nextPos.y + b.frame.nodes[next].size.y <=
+        headerPos.y + b.frame.nodes[header].size.y
+      let mouse = b.absoluteNodePos(next) + b.frame.nodes[next].size * 0.5'f32
+      b.historyFrame(history, input = UiInputSnapshot(mouse: mouse,
+        mousePressed: {MouseLeft}, mouseDown: {MouseLeft}))
+      b.historyFrame(history, input = UiInputSnapshot(mouse: mouse,
+        mouseReleased: {MouseLeft}))
+      b.flushNextFrameActions()
+      b.historyFrame(history)
+      check b.textPresent("Question")
+      check b.textPresent("2/2")
+      check not b.textPresent("Permission")
+
+      var cancel = -1
+      for index, node in b.frame.nodes:
+        if b.nodeText(index).text == "Cancel request".uiString:
+          cancel = index
+          break
+      require cancel >= 0
+      let cancelMouse = b.absoluteNodePos(cancel) + b.frame.nodes[cancel].size * 0.5'f32
+      b.historyFrame(history, input = UiInputSnapshot(mouse: cancelMouse,
+        mousePressed: {MouseLeft}, mouseDown: {MouseLeft}))
+      b.historyFrame(history, input = UiInputSnapshot(mouse: cancelMouse,
+        mouseReleased: {MouseLeft}))
+      b.flushNextFrameActions()
+      check receivedIds == ("form", "form-block")
+      check history.insertMessage(ChatMessage(id: "new", role: System,
+        blocks: @[ChatBlock(id: "new-block", kind: Interaction,
+          overlay: true, title: "Another request")]), beforeId = "permission")
+      b.historyFrame(history)
+      check b.textPresent("Question")
+      check b.textPresent("3/3")
+      history.cycleOverlay(1)
+      b.historyFrame(history)
+      check b.textPresent("Another request")
+      history.cycleOverlay(-1)
+      check history.removeMessage("permission")
+      b.historyFrame(history)
+      check b.textPresent("Question")
+      check b.textPresent("2/2")
+      check history.removeMessage("new")
+      b.historyFrame(history)
+      check not b.textPresent("1/1")
+      check history.removeMessage("form")
+      b.historyFrame(history)
+      check not b.textPresent("Question")
 
   test "borrowed images preserve aspect ratio and custom blocks use their renderer":
     var b = newBuilder(measureChatText)

@@ -1,5 +1,5 @@
 #use agent_chat chat_history event_service
-import std/[json, os, strutils, tables, times]
+import std/[json, math, monotimes, options, os, strutils, tables, times]
 import results
 import agent_chat, chat_history, config_provider, service, event_service
 import misc/jsonex as jsonex
@@ -23,13 +23,23 @@ type
     initialized: bool
     supportsList: bool
     supportsLoad: bool
-    busy: bool
+    supportsSteering: bool
     writeBusy: bool
-    promptInFlight: bool
     nextId: int
     nextPermissionId: uint64
     timeoutSeconds: float
     pendingLine: Future[string]
+    readerRunning: bool
+    initializing: Future[Result[void, AgentChatError]]
+    pending: Table[int, Future[Result[JsonNode, AgentChatError]]]
+    sentRequests: Table[int, bool]
+    requestSessions: Table[int, string]
+    requestForms: Table[int, seq[AcpPermission]]
+    requestTimings: Table[int, AcpRequestTiming]
+    replays: Table[string, AcpReplay]
+    replayRequests: Table[int, AcpReplay]
+    abandonedReplays: Table[int, AcpReplay]
+    loads: Table[string, Future[Result[AgentChatSnapshot, AgentChatError]]]
     generation: uint64
     attachments: int
     sessionAttachments: Table[string, int]
@@ -57,9 +67,24 @@ type
     requestId: JsonNode
     key: string
     sessionId: string
+    sessionState: AcpReplay
+    originRequestId: int
+    waitRequestId: int
     message: ChatMessage
     responding: bool
     cancelled: bool
+
+  AcpRequestTiming = ref object
+    pauseStarted: MonoTime
+    paused: times.Duration
+    pauseCount: int
+
+  AcpSteeringEcho = ref object
+    prompt: string
+    text: string
+    updates: seq[JsonNode]
+    matched: bool
+    confirmed: bool
 
   AcpReplay = ref object
     title: string
@@ -73,7 +98,13 @@ type
     sending: bool
     turnStarted: bool
     cancelling: bool
+    modelChanging: bool
+    steering: bool
+    steeringEcho: AcpSteeringEcho
+    replaySent: bool
+    replayAbandoned: bool
     cancelRequested: bool
+    cancelEpoch: uint64
     permissions: seq[AcpPermission]
     echoPrompt: string
     echoText: string
@@ -139,6 +170,162 @@ proc stringField(node: JsonNode, key: string): string =
     node[key].getStr()
   else:
     ""
+
+proc parseAcpForm(schema: JsonNode): Result[seq[ChatFormField], AgentChatError] =
+  template invalid(): untyped =
+    return acpError[seq[ChatFormField]]("invalid-form",
+      "The ACP form schema is invalid or uses unsupported constraints.")
+  template present(node: JsonNode, key: string): bool =
+    node.hasKey(key) and node[key].kind != JNull
+  if schema == nil or schema.kind != JObject or
+      (schema.hasKey("type") and schema.stringField("type") != "object"):
+    invalid()
+  let properties = if schema.hasKey("properties"): schema["properties"] else: newJObject()
+  if properties.kind != JObject or properties.len > 64:
+    invalid()
+  for key, value in schema:
+    if key notin ["type", "properties", "required", "title", "description", "_meta"]:
+      invalid()
+    if key in ["title", "description"] and value.kind != JNull and
+        (value.kind != JString or value.getStr().len > 4096):
+      invalid()
+  var required = initTable[string, bool]()
+  let requiredNode = schema{"required"}
+  if requiredNode != nil and requiredNode.kind != JNull:
+    if requiredNode.kind != JArray or requiredNode.len > properties.len:
+      invalid()
+    for item in requiredNode:
+      if item.kind != JString or not properties.hasKey(item.getStr()) or
+          required.hasKey(item.getStr()):
+        invalid()
+      required[item.getStr()] = true
+  var fields: seq[ChatFormField]
+  for id, spec in properties:
+    if id.len == 0 or id.len > 256 or spec.kind != JObject:
+      invalid()
+    var field = ChatFormField(id: id, label: spec.stringField("title"),
+      description: spec.stringField("description"), required: required.hasKey(id))
+    for key, value in spec:
+      if key in ["title", "description", "format"] and value.kind != JNull and
+          (value.kind != JString or value.getStr().len > 4096):
+        invalid()
+      if key notin ["type", "title", "description", "format", "default",
+          "minLength", "maxLength", "minimum", "maximum", "enum", "oneOf",
+          "items", "minItems", "maxItems", "pattern", "_meta"]:
+        invalid()
+      if key == "pattern" and value.kind != JNull:
+        invalid()
+    let fieldType = spec.stringField("type")
+    let choicesKey = if spec.present("enum"): "enum" else: "oneOf"
+    case fieldType
+    of "string":
+      if spec.present("enum") or spec.present("oneOf"):
+        if spec.present("enum") and spec.present("oneOf"):
+          invalid()
+        field.kind = FormSelect
+      else:
+        field.kind = FormText
+    of "integer": field.kind = FormInteger
+    of "number": field.kind = FormNumber
+    of "boolean": field.kind = FormBoolean
+    of "array": field.kind = FormMultiSelect
+    else: invalid()
+    for key, value in spec:
+      if value.kind == JNull and key in ["title", "description", "format", "default",
+          "minLength", "maxLength", "minimum", "maximum", "enum", "oneOf",
+          "minItems", "maxItems", "pattern"]:
+        continue
+      if key in ["minLength", "maxLength", "minItems", "maxItems"]:
+        if value.kind != JsonNodeKind.JInt or value.getBiggestInt() < 0 or value.getBiggestInt() > 16384:
+          invalid()
+        let bound = some(value.getInt())
+        case key
+        of "minLength":
+          if field.kind notin {FormText, FormSelect}: invalid()
+          field.minLength = bound
+        of "maxLength":
+          if field.kind notin {FormText, FormSelect}: invalid()
+          field.maxLength = bound
+        of "minItems":
+          if field.kind != FormMultiSelect: invalid()
+          field.minItems = bound
+        of "maxItems":
+          if field.kind != FormMultiSelect: invalid()
+          field.maxItems = bound
+        else: discard
+      elif key in ["minimum", "maximum"]:
+        if field.kind notin {FormInteger, FormNumber} or value.kind notin {JsonNodeKind.JInt, JsonNodeKind.JFloat}:
+          invalid()
+        if field.kind == FormInteger and value.kind != JsonNodeKind.JInt:
+          invalid()
+        if value.kind == JsonNodeKind.JInt and (value.getBiggestInt() < -9007199254740992'i64 or
+            value.getBiggestInt() > 9007199254740992'i64):
+          invalid()
+        let number = if value.kind == JsonNodeKind.JInt: value.getBiggestInt().float64 else: value.getFloat()
+        if classify(number) in {fcNan, fcInf, fcNegInf}:
+          invalid()
+        if key == "minimum": field.minimum = some(number)
+        else: field.maximum = some(number)
+      elif key == "format" and field.kind notin {FormText, FormSelect}:
+        invalid()
+      elif key in ["enum", "oneOf"] and field.kind != FormSelect:
+        invalid()
+      elif key == "items" and field.kind != FormMultiSelect:
+        invalid()
+    if (field.minLength.isSome and field.maxLength.isSome and field.minLength.get > field.maxLength.get) or
+        (field.minItems.isSome and field.maxItems.isSome and field.minItems.get > field.maxItems.get) or
+        (field.minimum.isSome and field.maximum.isSome and field.minimum.get > field.maximum.get):
+      invalid()
+    if field.kind in {FormSelect, FormMultiSelect}:
+      var source = spec
+      var variant = choicesKey
+      if field.kind == FormMultiSelect:
+        source = spec{"items"}
+        if source == nil or source.kind != JObject:
+          invalid()
+        for key, _ in source:
+          if key notin ["type", "enum", "anyOf", "_meta"]:
+            invalid()
+        if source.hasKey("enum") == source.hasKey("anyOf"):
+          invalid()
+        variant = if source.hasKey("enum"): "enum" else: "anyOf"
+        if (variant == "enum" and source.stringField("type") != "string") or
+            (variant == "anyOf" and source.hasKey("type")):
+          invalid()
+      let choices = source{variant}
+      if choices == nil or choices.kind != JArray or choices.len > 128:
+        invalid()
+      var seen = initTable[string, bool]()
+      for choice in choices:
+        var option: ChatInteractionChoice
+        if variant == "enum":
+          if choice.kind != JString: invalid()
+          option.id = choice.getStr()
+          option.label = option.id
+        else:
+          if choice.kind != JObject or choice{"const"} == nil or choice["const"].kind != JString or
+              choice{"title"} == nil or choice["title"].kind != JString:
+            invalid()
+          for key, value in choice:
+            if key notin ["const", "title", "description", "_meta"] or
+                (key == "description" and value.kind notin {JsonNodeKind.JString, JsonNodeKind.JNull}):
+              invalid()
+          option.id = choice["const"].getStr()
+          option.label = choice["title"].getStr()
+          option.description = choice.stringField("description")
+        if option.id.len > 4096 or option.label.len > 4096 or
+            option.description.len > 4096 or seen.hasKey(option.id):
+          invalid()
+        seen[option.id] = true
+        field.choices.add option
+    if spec.present("default"):
+      field.defaultValue = spec["default"]
+      var values = newJObject()
+      values[id] = field.defaultValue
+      if validateChatForm(@[field], values).len > 0:
+        invalid()
+    fields.add field
+  Result[seq[ChatFormField], AgentChatError].ok(fields)
 
 proc parseAcpJson(text: string): Result[JsonNode, AgentChatError] =
   prof("agentChatAcp.parseJson")
@@ -488,13 +675,33 @@ when implModule:
       log lvlError, "Failed to check ACP process: ", e.msg
       false
 
-  proc disconnect(self: AcpProvider, message = "Copilot ACP disconnected. Reopen the session to reconnect.") =
+  proc disconnect(self: AcpProvider, message = "Copilot ACP disconnected. Reopen the session to reconnect.",
+      code = "disconnected") =
     let message = genericAcpMessage(message)
     inc self.generation
     self.initialized = false
     self.supportsList = false
     self.supportsLoad = false
+    self.supportsSteering = false
     self.pendingLine = nil
+    self.readerRunning = false
+    self.writeBusy = false
+    for pending in self.pending.values:
+      if not pending.finished():
+        pending.complete(acpError[JsonNode](code, message))
+    self.pending.clear()
+    self.sentRequests.clear()
+    self.requestSessions.clear()
+    for session in self.replays.values:
+      for interaction in session.permissions:
+        inc session.revision
+        self.publishUpdate(AgentChatUpdate(sessionId: session.sessionId,
+          revision: session.revision, kind: ChatMessageRemoved, messageId: interaction.message.id))
+      session.permissions.setLen(0)
+    self.replays.clear()
+    self.replayRequests.clear()
+    self.abandonedReplays.clear()
+    self.loads.clear()
     if self.snapshots.len > 0 and self.attachments > 0:
       self.needsRestore = true
     for session in self.snapshots.values:
@@ -513,7 +720,18 @@ when implModule:
         revision: session.revision, kind: ChatStatusUpdated,
         presentationStatus: ChatDisconnected, status: message))
     self.snapshots.clear()
+    for interaction in self.permissions.values:
+      if interaction.originRequestId != 0:
+        self.publishConnectionUpdate(AgentChatUpdate(kind: ChatMessageRemoved,
+          messageId: interaction.message.id))
+      elif interaction.sessionState != nil and interaction in interaction.sessionState.permissions:
+        inc interaction.sessionState.revision
+        self.publishUpdate(AgentChatUpdate(sessionId: interaction.sessionId,
+          revision: interaction.sessionState.revision, kind: ChatMessageRemoved,
+          messageId: interaction.message.id))
     self.permissions.clear()
+    self.requestForms.clear()
+    self.requestTimings.clear()
     if self.closeImpl != nil:
       self.closeImpl(self)
 
@@ -523,6 +741,11 @@ when implModule:
     if params == nil or params.kind != JObject or params.stringField("sessionId").len == 0:
       return acpError[void]("invalid-response", "ACP returned an invalid session update.")
     let sessionId = params.stringField("sessionId")
+    let loading = self.replays.getOrDefault(sessionId)
+    if loading != nil:
+      if loading.replayAbandoned:
+        return Result[void, AgentChatError].ok()
+      return loading.applyReplay(params)
     if replay != nil and sessionId == replay.sessionId:
       return replay.applyReplay(params)
     if not self.snapshots.hasKey(sessionId):
@@ -530,6 +753,26 @@ when implModule:
     let state = self.snapshots[sessionId]
     let update = params{"update"}
     let kind = update.stringField("sessionUpdate")
+    let steeringEcho = state.steeringEcho
+    if steeringEcho != nil and not steeringEcho.matched and kind == "user_message_chunk":
+      let content = update{"content"}
+      if content != nil and content.kind == JObject and
+          content.stringField("type") == "text" and content{"text"} != nil and
+          content["text"].kind == JString:
+        let text = steeringEcho.text & content["text"].getStr()
+        if steeringEcho.prompt.startsWith(text):
+          steeringEcho.text = text
+          steeringEcho.updates.add params
+          if text == steeringEcho.prompt:
+            steeringEcho.matched = true
+            if steeringEcho.confirmed:
+              state.steeringEcho = nil
+          return Result[void, AgentChatError].ok()
+      state.steeringEcho = nil
+      for item in steeringEcho.updates:
+        let applied = self.handleUpdate(item, nil)
+        if applied.isErr:
+          return applied
     if state.echoPrompt.len > 0:
       if kind == "user_message_chunk":
         let content = update{"content"}
@@ -599,12 +842,26 @@ when implModule:
         message: state.messages[index]))
     Result[void, AgentChatError].ok()
 
+  proc flushSteeringEcho(self: AcpProvider, state: AcpReplay): Result[void, AgentChatError] =
+    let echo = state.steeringEcho
+    state.steeringEcho = nil
+    if echo != nil and not (echo.matched and echo.confirmed):
+      for item in echo.updates:
+        let applied = self.handleUpdate(item, nil)
+        if applied.isErr:
+          return applied
+    Result[void, AgentChatError].ok()
+
   proc emitActivity(self: AcpProvider, state: AcpReplay, activity: ChatActivity) =
     if state.activity != activity:
       state.activity = activity
       inc state.revision
       self.publishUpdate(AgentChatUpdate(sessionId: state.sessionId,
         revision: state.revision, kind: ChatActivityUpdated, activity: activity))
+
+  proc respondingStatus(self: AcpProvider): string =
+    if self.supportsSteering: "Copilot is responding. Send another message to steer."
+    else: "Copilot is responding."
 
   proc emitStatus(self: AcpProvider, state: AcpReplay, status: string,
       presentationStatus = ChatReady) =
@@ -624,7 +881,8 @@ when implModule:
       activity: state.activity, status: genericAcpMessage(state.status), usage: state.usage)
 
   proc sendMessage(self: AcpProvider, message: JsonNode,
-      allowed: proc(): bool {.gcsafe, raises: [].} = nil):
+      allowed: proc(): bool {.gcsafe, raises: [].} = nil,
+      onWritten: proc() {.gcsafe, raises: [].} = nil):
       Future[Result[void, AgentChatError]] {.async: (raises: []).} =
     let generation = self.generation
     try:
@@ -634,12 +892,16 @@ when implModule:
           not self.aliveImpl(self):
         return acpError[void]("disconnected", "Copilot ACP connection closed.")
       self.writeBusy = true
-      defer: self.writeBusy = false
+      defer:
+        if generation == self.generation:
+          self.writeBusy = false
       if allowed != nil and not allowed():
         return acpError[void]("stale-permission", "The permission request is no longer available.")
       let write = self.connection.send($message & "\n")
       if write == nil:
         return acpError[void]("disconnected", "Copilot ACP input is closed.")
+      if onWritten != nil:
+        onWritten()
       await write
       if not self.available or generation != self.generation or not self.aliveImpl(self):
         return acpError[void]("disconnected", "Copilot ACP connection closed while writing.")
@@ -649,11 +911,46 @@ when implModule:
     except CatchableError:
       return acpError[void]("disconnected", "Copilot ACP connection closed while writing.")
 
+  proc trackRequestForm(self: AcpProvider, requestId: int, permission: AcpPermission) =
+    permission.waitRequestId = requestId
+    self.requestForms.mgetOrPut(requestId, @[]).add permission
+    let timing = self.requestTimings.getOrDefault(requestId)
+    if timing != nil:
+      if timing.pauseCount == 0:
+        timing.pauseStarted = getMonoTime()
+      inc timing.pauseCount
+
+  proc interactionState(self: AcpProvider, sessionId: string): AcpReplay =
+    result = self.snapshots.getOrDefault(sessionId)
+    if result == nil:
+      result = self.replays.getOrDefault(sessionId)
+
   proc removePermission(self: AcpProvider, permission: AcpPermission) =
     if self.permissions.getOrDefault(permission.key) != permission:
       return
     self.permissions.del(permission.key)
-    let state = self.snapshots.getOrDefault(permission.sessionId)
+    if permission.waitRequestId != 0:
+      let requestId = permission.waitRequestId
+      var forms = self.requestForms.getOrDefault(requestId)
+      for i, item in forms:
+        if item == permission:
+          forms.delete(i)
+          break
+      if forms.len == 0:
+        self.requestForms.del(requestId)
+      else:
+        self.requestForms[requestId] = forms
+      let timing = self.requestTimings.getOrDefault(requestId)
+      if timing != nil and timing.pauseCount > 0:
+        dec timing.pauseCount
+        if timing.pauseCount == 0:
+          timing.paused += getMonoTime() - timing.pauseStarted
+    if permission.originRequestId != 0:
+      self.publishConnectionUpdate(AgentChatUpdate(kind: ChatMessageRemoved,
+        messageId: permission.message.id))
+      return
+    let state = if permission.sessionState != nil: permission.sessionState
+      else: self.interactionState(permission.sessionId)
     if state == nil:
       return
     for i, item in state.permissions:
@@ -664,7 +961,7 @@ when implModule:
     self.publishUpdate(AgentChatUpdate(sessionId: state.sessionId, revision: state.revision,
       kind: ChatMessageRemoved, messageId: permission.message.id))
     if state.permissions.len == 0 and state.turnStarted and not state.cancelRequested:
-      self.emitStatus(state, "Copilot is responding.")
+      self.emitStatus(state, self.respondingStatus())
 
   proc permissionResult(id: JsonNode, choice: string): JsonNode =
     if choice.len == 0:
@@ -673,24 +970,44 @@ when implModule:
       %*{"jsonrpc": "2.0", "id": id,
         "result": {"outcome": {"outcome": "selected", "optionId": choice}}}
 
-  proc cancelPermissions(self: AcpProvider, state: AcpReplay):
-      Future[Result[void, AgentChatError]] {.async: (raises: []).} =
-    while state.permissions.len > 0:
-      let permission = state.permissions[0]
-      try:
-        while (permission.responding or permission.cancelled) and
-            self.permissions.getOrDefault(permission.key) == permission:
-          await sleepAsync(10)
-      except CancelledError:
-        return acpError[void]("cancelled", "Cancelling Copilot permissions was interrupted.")
+  proc cancelInteraction(self: AcpProvider, permission: AcpPermission,
+      agentCancelled = false, claimed = false): Future[Result[void, AgentChatError]] {.async: (raises: []).} =
+    try:
+      if not claimed:
+        if permission.cancelled:
+          while self.permissions.getOrDefault(permission.key) == permission:
+            await sleepAsync(10)
+          return Result[void, AgentChatError].ok()
+        permission.cancelled = true
+      while permission.responding and self.permissions.getOrDefault(permission.key) == permission:
+        await sleepAsync(10)
       if self.permissions.getOrDefault(permission.key) != permission:
-        continue
+        return Result[void, AgentChatError].ok()
       permission.responding = true
-      let sent = await self.sendMessage(permissionResult(permission.requestId, ""))
+      let reply =
+        if agentCancelled:
+          %*{"jsonrpc": "2.0", "id": permission.requestId,
+            "error": {"code": -32800, "message": "Request cancelled"}}
+        elif permission.message.blocks[0].isForm:
+          %*{"jsonrpc": "2.0", "id": permission.requestId, "result": {"action": "cancel"}}
+        else:
+          permissionResult(permission.requestId, "")
+      let sent = await self.sendMessage(reply)
       permission.responding = false
       if sent.isErr:
         return sent
       self.removePermission(permission)
+      return Result[void, AgentChatError].ok()
+    except CancelledError:
+      return acpError[void]("cancelled", "Cancelling the ACP interaction was interrupted.")
+
+  proc cancelPermissions(self: AcpProvider, state: AcpReplay):
+      Future[Result[void, AgentChatError]] {.async: (raises: []).} =
+    while state.permissions.len > 0:
+      let permission = state.permissions[0]
+      let sent = await self.cancelInteraction(permission)
+      if sent.isErr:
+        return sent
     return Result[void, AgentChatError].ok()
 
   proc receivePermission(self: AcpProvider, request: JsonNode):
@@ -757,7 +1074,7 @@ when implModule:
       text.add "\nNo operation details provided."
     inc self.nextPermissionId
     let messageId = "acp-permission-" & $self.nextPermissionId
-    let permission = AcpPermission(requestId: id, key: $id, sessionId: sessionId,
+    let permission = AcpPermission(requestId: id, key: $id, sessionId: sessionId, sessionState: state,
       message: ChatMessage(id: messageId, role: System, author: "Agent",
         blocks: @[ChatBlock(id: messageId & "-choice", kind: Interaction,
           title: "Permission requested" & (if kind.len > 0: ": " & kind else: ""),
@@ -770,6 +1087,125 @@ when implModule:
     self.emitStatus(state, "Copilot is waiting for permission.")
     return Result[void, AgentChatError].ok()
 
+  proc receiveSessionForm(self: AcpProvider, request: JsonNode):
+      Future[Result[void, AgentChatError]] {.async: (raises: []).} =
+    let id = request{"id"}
+    let params = request{"params"}
+    if id == nil or id.kind notin {JsonNodeKind.JString, JsonNodeKind.JInt}:
+      return acpError[void]("invalid-response", "ACP returned an invalid elicitation request ID.")
+    if self.permissions.hasKey($id):
+      return acpError[void]("invalid-response", "ACP reused a pending interaction request ID.")
+    if params == nil or params.kind != JObject or params.stringField("mode") != "form" or
+        params{"message"} == nil or params["message"].kind != JString or
+        params["message"].getStr().len > 32768 or params.stringField("sessionId").len == 0 or
+        params.hasKey("requestId") or
+        (params.hasKey("toolCallId") and params["toolCallId"].kind notin {JsonNodeKind.JString, JsonNodeKind.JNull}):
+      return await self.sendMessage(%*{"jsonrpc": "2.0", "id": id,
+        "error": {"code": -32602, "message": "Invalid session form request"}})
+    let fields = parseAcpForm(params{"requestedSchema"})
+    if fields.isErr:
+      return await self.sendMessage(%*{"jsonrpc": "2.0", "id": id,
+        "error": {"code": -32602, "message": fields.error.message}})
+    let sessionId = params.stringField("sessionId")
+    let state = self.interactionState(sessionId)
+    if state == nil or state.replayAbandoned or self.sessionAttachments.getOrDefault(sessionId) == 0:
+      return await self.sendMessage(%*{"jsonrpc": "2.0", "id": id,
+        "error": {"code": -32002, "message": "Unknown or unattached session",
+          "data": {"sessionId": sessionId}}})
+    if state.cancelRequested:
+      return await self.sendMessage(%*{"jsonrpc": "2.0", "id": id,
+        "result": {"action": "cancel"}})
+    let schema = params["requestedSchema"]
+    var text = params["message"].getStr()
+    let description = schema.stringField("description")
+    if description.len > 0:
+      text.add "\n\n" & description
+    let toolId = params.stringField("toolCallId")
+    if toolId.len > 0:
+      text.add "\n\nTool call: " & toolId
+    let title = schema.stringField("title")
+    inc self.nextPermissionId
+    let messageId = "acp-form-" & $self.nextPermissionId
+    let permission = AcpPermission(requestId: id, key: $id, sessionId: sessionId, sessionState: state,
+      message: ChatMessage(id: messageId, role: System, author: self.source,
+        blocks: @[ChatBlock(id: messageId & "-form", kind: Interaction,
+          title: self.source & ": " & (if title.len > 0: title else: "Information requested"),
+          text: text, isForm: true, formFields: fields.value, overlay: true,
+          allowReject: true, allowCancel: true)]))
+    self.permissions[permission.key] = permission
+    state.permissions.add permission
+    for requestId, replay in self.replayRequests:
+      if replay == state and self.sentRequests.getOrDefault(requestId):
+        self.trackRequestForm(requestId, permission)
+        break
+    inc state.revision
+    self.publishUpdate(AgentChatUpdate(sessionId: sessionId, revision: state.revision,
+      kind: ChatMessageInserted, message: permission.message))
+    if state.turnStarted:
+      self.emitStatus(state, "ACP agent is waiting for information.")
+    return Result[void, AgentChatError].ok()
+
+  proc receiveRequestForm(self: AcpProvider, request: JsonNode):
+      Future[Result[void, AgentChatError]] {.async: (raises: []).} =
+    let id = request{"id"}
+    let params = request{"params"}
+    if id == nil or id.kind notin {JsonNodeKind.JString, JsonNodeKind.JInt}:
+      return acpError[void]("invalid-response", "ACP returned an invalid elicitation request ID.")
+    if self.permissions.hasKey($id):
+      return acpError[void]("invalid-response", "ACP reused a pending interaction request ID.")
+    if params == nil or params.kind != JObject or params.stringField("mode") != "form" or
+        params{"message"} == nil or params["message"].kind != JString or
+        params["message"].getStr().len > 32768 or params.hasKey("sessionId") or
+        params.hasKey("toolCallId") or params{"requestId"} == nil or
+        params["requestId"].kind != JsonNodeKind.JInt or params["requestId"].getBiggestInt() <= 0:
+      return await self.sendMessage(%*{"jsonrpc": "2.0", "id": id,
+        "error": {"code": -32602, "message": "Invalid request-scoped form"}})
+    let origin = params["requestId"].getInt()
+    if not self.pending.hasKey(origin) or not self.sentRequests.getOrDefault(origin) or
+        self.requestSessions.hasKey(origin):
+      return await self.sendMessage(%*{"jsonrpc": "2.0", "id": id,
+        "error": {"code": -32602, "message": "Unknown client request"}})
+    let fields = parseAcpForm(params{"requestedSchema"})
+    if fields.isErr:
+      return await self.sendMessage(%*{"jsonrpc": "2.0", "id": id,
+        "error": {"code": -32602, "message": fields.error.message}})
+    let schema = params["requestedSchema"]
+    var text = params["message"].getStr()
+    let description = schema.stringField("description")
+    if description.len > 0:
+      text.add "\n\n" & description
+    let title = schema.stringField("title")
+    inc self.nextPermissionId
+    let messageId = "acp-form-" & $self.nextPermissionId
+    let interaction = AcpPermission(requestId: id, key: $id, originRequestId: origin,
+      message: ChatMessage(id: messageId, role: System, author: self.source,
+        blocks: @[ChatBlock(id: messageId & "-form", kind: Interaction,
+          title: self.source & ": " & (if title.len > 0: title else: "Information requested"),
+          text: text, isForm: true, formFields: fields.value, overlay: true,
+          allowReject: true, allowCancel: true)]))
+    self.permissions[interaction.key] = interaction
+    self.trackRequestForm(origin, interaction)
+    self.publishConnectionUpdate(AgentChatUpdate(kind: ChatMessageInserted, message: interaction.message))
+    return Result[void, AgentChatError].ok()
+
+  proc cancelRequestForms(self: AcpProvider, forms: seq[AcpPermission], generation: uint64)
+      {.async: (raises: []).} =
+    for form in forms:
+      let sent = await self.cancelInteraction(form, claimed = true)
+      if sent.isErr:
+        if generation == self.generation:
+          self.disconnect(sent.error.message)
+        return
+
+  proc retireRequestForms(self: AcpProvider, requestId: int) =
+    var forms: seq[AcpPermission]
+    for form in self.requestForms.getOrDefault(requestId):
+      if not form.cancelled:
+        form.cancelled = true
+        forms.add form
+    if forms.len > 0:
+      asyncSpawn self.cancelRequestForms(forms, self.generation)
+
   proc handleMessage(self: AcpProvider, response: JsonNode, replay: AcpReplay):
       Future[Result[bool, AgentChatError]] {.async: (raises: []).} =
     if response.kind != JObject or response.stringField("jsonrpc") != "2.0":
@@ -779,6 +1215,18 @@ when implModule:
     if response.hasKey("id"):
       if response.stringField("method") == "session/request_permission":
         let received = await self.receivePermission(response)
+        if received.isErr:
+          return Result[bool, AgentChatError].err(received.error)
+      elif response.stringField("method") == "elicitation/create":
+        let params = response{"params"}
+        var received: Result[void, AgentChatError]
+        if params.stringField("mode") != "form":
+          received = await self.sendMessage(%*{"jsonrpc": "2.0", "id": response["id"],
+            "error": {"code": -32602, "message": "Elicitation mode not supported"}})
+        elif params != nil and params.kind == JObject and params.hasKey("requestId"):
+          received = await self.receiveRequestForm(response)
+        else:
+          received = await self.receiveSessionForm(response)
         if received.isErr:
           return Result[bool, AgentChatError].err(received.error)
       else:
@@ -791,21 +1239,9 @@ when implModule:
       if id != nil and id.kind in {JsonNodeKind.JString, JsonNodeKind.JInt}:
         let permission = self.permissions.getOrDefault($id)
         if permission != nil:
-          permission.cancelled = true
-          try:
-            while permission.responding and self.permissions.getOrDefault(permission.key) == permission:
-              await sleepAsync(10)
-          except CancelledError:
-            return acpError[bool]("cancelled", "Copilot permission cancellation was interrupted.")
-          if self.permissions.getOrDefault(permission.key) != permission:
-            return Result[bool, AgentChatError].ok(true)
-          permission.responding = true
-          let sent = await self.sendMessage(%*{"jsonrpc": "2.0", "id": id,
-            "error": {"code": -32800, "message": "Request cancelled"}})
-          permission.responding = false
+          let sent = await self.cancelInteraction(permission, agentCancelled = true)
           if sent.isErr:
             return Result[bool, AgentChatError].err(sent.error)
-          self.removePermission(permission)
     elif response.stringField("method") == "session/update":
       let applied = self.handleUpdate(response{"params"}, replay)
       if applied.isErr:
@@ -817,121 +1253,206 @@ when implModule:
       self.pendingLine = self.connection.recvLine()
     self.pendingLine
 
-  proc drainIncoming(self: AcpProvider) {.async: (raises: []).} =
-    defer: self.busy = false
-    let generation = self.generation
+  proc dispatchIncomingMethod(self: AcpProvider, message: JsonNode,
+      generation: uint64) {.async: (raises: []).} =
+    let handled = await self.handleMessage(message, nil)
+    if generation == self.generation and handled.isErr:
+      self.disconnect(handled.error.message)
+
+  proc drainIncoming(self: AcpProvider, generation: uint64) {.async: (raises: []).} =
     try:
-      for i in 0 ..< 100:
-        if generation != self.generation:
+      while generation == self.generation and self.available:
+        if not self.aliveImpl(self):
+          self.disconnect("Copilot ACP process exited. Reopen the session to reconnect.")
           return
         let line = self.nextLine()
         if not line.finished():
-          return
+          await sleepAsync(10)
+          continue
         self.pendingLine = nil
         let parsed = parseAcpJson(line.read())
         if parsed.isErr:
-          self.disconnect(parsed.error.message)
+          self.disconnect(parsed.error.message, parsed.error.code)
           return
-        let handled = await self.handleMessage(parsed.value, nil)
-        if generation != self.generation:
+        let response = parsed.value
+        if response.kind != JObject or response.stringField("jsonrpc") != "2.0":
+          self.disconnect("Copilot ACP returned an invalid JSON-RPC message.")
           return
-        if handled.isErr:
-          self.disconnect(handled.error.message)
-          return
-        if not handled.value:
-          self.disconnect("Copilot ACP returned an unexpected response.")
-          return
+        if response.hasKey("method"):
+          if response.stringField("method") == "session/update" and not response.hasKey("id"):
+            let applied = self.handleUpdate(response{"params"}, nil)
+            if applied.isErr:
+              self.disconnect(applied.error.message, applied.error.code)
+              return
+          else:
+            asyncSpawn self.dispatchIncomingMethod(response, generation)
+        else:
+          if not response.hasKey("id") or response["id"].kind != JInt or
+              response.hasKey("result") == response.hasKey("error"):
+            self.disconnect("Copilot ACP returned an invalid JSON-RPC response.")
+            return
+          let id = response["id"].getInt()
+          let pending = self.pending.getOrDefault(id)
+          if pending == nil:
+            let abandoned = self.abandonedReplays.getOrDefault(id)
+            if abandoned != nil:
+              self.abandonedReplays.del(id)
+              if self.replays.getOrDefault(abandoned.sessionId) == abandoned:
+                self.replays.del(abandoned.sessionId)
+            if id <= 0 or id > self.nextId:
+              self.disconnect("Copilot ACP returned an unexpected response.")
+              return
+          else:
+            self.retireRequestForms(id)
+            self.pending.del(id)
+            self.sentRequests.del(id)
+            self.requestSessions.del(id)
+            self.requestTimings.del(id)
+            let replay = self.replayRequests.getOrDefault(id)
+            if replay != nil:
+              self.replayRequests.del(id)
+              self.replays.del(replay.sessionId)
+            if response.hasKey("error"):
+              let error = response["error"]
+              if error.kind != JObject or error{"code"} == nil or error["code"].kind != JInt:
+                pending.complete(acpError[JsonNode]("invalid-response", "Copilot ACP returned an invalid JSON-RPC error."))
+                self.disconnect()
+                return
+              let code = error["code"].getInt()
+              if code == -32000:
+                pending.complete(acpError[JsonNode]("authentication-required",
+                  "The ACP agent requires authentication. Sign in with its CLI and refresh."))
+              else:
+                pending.complete(acpError[JsonNode]("rpc-error",
+                  "Copilot ACP request failed (JSON-RPC code " & $code & ")."))
+            else:
+              if replay != nil:
+                if response["result"].kind != JObject:
+                  pending.complete(acpError[JsonNode]("invalid-response", "ACP returned an invalid session load response."))
+                  self.disconnect()
+                  return
+                replay.applyModels(response["result"])
+                self.snapshots[replay.sessionId] = replay
+              pending.complete(Result[JsonNode, AgentChatError].ok(response["result"]))
+          # Let the completed operation establish its turn boundary before later updates.
+          await sleepAsync(1)
+    except CancelledError:
+      if generation == self.generation:
+        self.disconnect("Copilot ACP reader was cancelled.")
     except CatchableError:
       if generation == self.generation:
         self.disconnect("Copilot ACP connection closed.")
 
+  proc startReader(self: AcpProvider) =
+    if not self.readerRunning:
+      self.readerRunning = true
+      asyncSpawn self.drainIncoming(self.generation)
+
   proc tickAcp(provider: AgentChatProvider) =
     prof("agentChatAcp.tickAcp")
     let self = AcpProvider(provider)
-    if not self.initialized or self.busy:
+    if not self.initialized:
       return
     if not self.aliveImpl(self):
       self.disconnect("Copilot ACP process exited. Reopen the session to reconnect.")
       return
-    self.busy = true
-    asyncSpawn self.drainIncoming()
+    self.startReader()
+
+  proc expireRequest(self: AcpProvider, id: int,
+      pending: Future[Result[JsonNode, AgentChatError]], generation: uint64) {.async: (raises: []).} =
+    try:
+      let started = getMonoTime()
+      let timeout = max(1, int(self.timeoutSeconds * 1000))
+      while generation == self.generation and self.pending.getOrDefault(id) == pending:
+        let timing = self.requestTimings.getOrDefault(id)
+        let now = getMonoTime()
+        var paused = if timing == nil: initDuration() else: timing.paused
+        if timing != nil and timing.pauseCount > 0:
+          paused += now - timing.pauseStarted
+        let elapsed = (now - started - paused).inMilliseconds
+        if elapsed >= timeout:
+          self.retireRequestForms(id)
+          self.pending.del(id)
+          self.sentRequests.del(id)
+          self.requestSessions.del(id)
+          self.requestTimings.del(id)
+          let replay = self.replayRequests.getOrDefault(id)
+          if replay != nil and replay.replaySent:
+            replay.replayAbandoned = true
+            self.abandonedReplays[id] = replay
+          self.replayRequests.del(id)
+          pending.complete(acpError[JsonNode]("timeout", "Copilot ACP request timed out."))
+          return
+        await sleepAsync(min(50, max(1, timeout - int(elapsed))))
+    except CancelledError:
+      discard
+
+  proc writeRequest(self: AcpProvider, message: JsonNode, id: int,
+      pending: Future[Result[JsonNode, AgentChatError]], generation: uint64,
+      onSent: proc() {.gcsafe, raises: [].},
+      allowed: proc(): bool {.gcsafe, raises: [].}) {.async: (raises: []).} =
+    let sent = await self.sendMessage(message,
+      allowed = proc(): bool =
+        self.pending.getOrDefault(id) == pending and (allowed == nil or allowed()),
+      onWritten = proc() =
+        self.sentRequests[id] = true
+        let replay = self.replayRequests.getOrDefault(id)
+        if replay != nil:
+          replay.replaySent = true
+        if onSent != nil:
+          onSent()
+        self.startReader())
+    if sent.isErr and generation == self.generation:
+      if self.pending.getOrDefault(id) == pending:
+        self.retireRequestForms(id)
+        self.pending.del(id)
+        self.sentRequests.del(id)
+        self.requestSessions.del(id)
+        self.requestTimings.del(id)
+        self.replayRequests.del(id)
+        pending.complete(Result[JsonNode, AgentChatError].err(sent.error))
+      if sent.error.code != "stale-permission":
+        self.disconnect(sent.error.message)
 
   proc request(self: AcpProvider, methodName: string, params: JsonNode,
-      replay: AcpReplay = nil, timed = true,
-      onSent: proc() {.gcsafe, raises: [].} = nil):
+      timed = true, onSent: proc() {.gcsafe, raises: [].} = nil,
+      allowed: proc(): bool {.gcsafe, raises: [].} = nil, replay: AcpReplay = nil):
       Future[Result[JsonNode, AgentChatError]] {.async: (raises: []).} =
     inc self.nextId
     let id = self.nextId
     let generation = self.generation
+    let pending = newFuture[Result[JsonNode, AgentChatError]]()
+    self.pending[id] = pending
+    if params.stringField("sessionId").len > 0:
+      self.requestSessions[id] = params.stringField("sessionId")
+    if timed:
+      self.requestTimings[id] = AcpRequestTiming()
+    if replay != nil:
+      self.replayRequests[id] = replay
     let request = %*{"jsonrpc": "2.0", "id": id, "method": methodName, "params": params}
     try:
-      let sent = await self.sendMessage(request)
-      if sent.isErr:
-        self.disconnect(sent.error.message)
-        return Result[JsonNode, AgentChatError].err(sent.error)
-      if onSent != nil:
-        onSent()
-      let deadline = epochTime() + self.timeoutSeconds
-      while true:
-        if generation != self.generation:
-          return acpError[JsonNode]("disconnected", "Copilot ACP connection closed.")
-        if not self.available:
-          self.disconnect()
-          return acpError[JsonNode]("disconnected", "Copilot ACP provider is shut down.")
-        if timed and epochTime() >= deadline:
-          self.disconnect()
-          return acpError[JsonNode]("timeout", "Copilot ACP request timed out.")
-        let line = self.nextLine()
-        while not line.finished():
-          if generation != self.generation:
-            return acpError[JsonNode]("disconnected", "Copilot ACP connection closed.")
-          if not self.available or not self.aliveImpl(self):
-            self.disconnect()
-            return acpError[JsonNode]("disconnected", "Copilot ACP process exited.")
-          if timed and epochTime() >= deadline:
-            self.disconnect()
-            return acpError[JsonNode]("timeout", "Copilot ACP request timed out.")
-          await sleepAsync(10)
-        self.pendingLine = nil
-        let text = line.read()
-        let parsed = parseAcpJson(text)
-        if parsed.isErr:
-          self.disconnect()
-          return Result[JsonNode, AgentChatError].err(parsed.error)
-        let response = parsed.value
-        let handled = await self.handleMessage(response, replay)
-        if handled.isErr:
-          self.disconnect()
-          return Result[JsonNode, AgentChatError].err(handled.error)
-        if handled.value:
-          continue
-        if not response.hasKey("id") or response["id"].kind != JInt or
-            response["id"].getInt() != id or
-            response.hasKey("result") == response.hasKey("error"):
-          self.disconnect()
-          return acpError[JsonNode]("invalid-response", "Copilot ACP returned an invalid JSON-RPC response.")
-        if response.hasKey("error"):
-          let error = response["error"]
-          if error.kind != JObject or error{"code"} == nil or error["code"].kind != JInt:
-            self.disconnect()
-            return acpError[JsonNode]("invalid-response", "Copilot ACP returned an invalid JSON-RPC error.")
-          let code = error["code"].getInt()
-          if code == -32000:
-            return acpError[JsonNode]("authentication-required",
-              "The ACP agent requires authentication. Sign in with its CLI and refresh.")
-          return acpError[JsonNode]("rpc-error", "Copilot ACP request failed (JSON-RPC code " & $code & ").")
-        return Result[JsonNode, AgentChatError].ok(response["result"])
-    except IOError:
-      self.disconnect()
-      return acpError[JsonNode]("disconnected", "Copilot ACP connection closed.")
+      asyncSpawn self.writeRequest(request, id, pending, generation, onSent, allowed)
+      if timed:
+        asyncSpawn self.expireRequest(id, pending, generation)
+      return await pending
     except CancelledError:
-      self.disconnect()
+      self.retireRequestForms(id)
+      self.pending.del(id)
+      self.sentRequests.del(id)
+      self.requestSessions.del(id)
+      self.requestTimings.del(id)
+      let replay = self.replayRequests.getOrDefault(id)
+      if replay != nil and replay.replaySent:
+        replay.replayAbandoned = true
+        self.abandonedReplays[id] = replay
+      self.replayRequests.del(id)
       return acpError[JsonNode]("cancelled", "Copilot ACP request was cancelled.")
     except CatchableError:
-      self.disconnect()
+      if generation == self.generation:
+        self.disconnect()
       return acpError[JsonNode]("disconnected", "Copilot ACP transport failed.")
 
-  proc ensureInitialized(self: AcpProvider):
+  proc initializeConnection(self: AcpProvider):
       Future[Result[void, AgentChatError]] {.async: (raises: []).} =
     if self.initialized and not self.aliveImpl(self):
       self.disconnect("Copilot ACP process exited. Reopen the session to reconnect.")
@@ -943,7 +1464,7 @@ when implModule:
       if started.isErr:
         return started
       let init = await self.request("initialize", %*{
-        "protocolVersion": 1, "clientCapabilities": {},
+        "protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}}},
         "clientInfo": {"name": "nev", "version": "0.1.0"}})
       if init.isErr:
         self.disconnect()
@@ -957,39 +1478,32 @@ when implModule:
       self.supportsList = caps != nil and caps.kind == JObject
       let load = value{"agentCapabilities", "loadSession"}
       self.supportsLoad = load != nil and load.kind == JBool and load.getBool()
+      let steering = value{"_meta", "steering", "supported"}
+      self.supportsSteering = steering != nil and steering.kind == JBool and steering.getBool()
       self.initialized = true
     return Result[void, AgentChatError].ok()
 
-  proc acquire(self: AcpProvider, failDuringPrompt = false,
-      cancelled: proc(): bool {.gcsafe, raises: [].} = nil):
+  proc ensureInitialized(self: AcpProvider):
       Future[Result[void, AgentChatError]] {.async: (raises: []).} =
-    while self.busy and self.available:
-      if cancelled != nil and cancelled():
-        return acpError[void]("cancelled", "Queued Copilot prompt cancelled.")
-      if failDuringPrompt and self.promptInFlight:
-        return acpError[void]("prompt-pending",
-          "Copilot is responding. Try again after the current turn finishes.")
-      try:
-        await sleepAsync(10)
-      except CancelledError:
-        return acpError[void]("cancelled", "Copilot ACP request was cancelled.")
     if not self.available:
       return acpError[void]("disconnected", "Copilot ACP provider is shut down.")
-    if cancelled != nil and cancelled():
-      return acpError[void]("cancelled", "Queued Copilot prompt cancelled.")
-    if self.needsRestore:
-      return acpError[void]("disconnected",
-        "Copilot ACP disconnected. Close all Copilot sessions, then reopen one to reconnect.")
-    self.busy = true
-    return Result[void, AgentChatError].ok()
+    if self.initializing == nil:
+      self.initializing = self.initializeConnection()
+    let initializing = self.initializing
+    try:
+      let initialized = await initializing
+      if self.initializing == initializing:
+        self.initializing = nil
+      return initialized
+    except CancelledError:
+      return acpError[void]("cancelled", "Copilot ACP initialization was cancelled.")
+    except CatchableError as e:
+      self.disconnect("Copilot ACP initialization failed: " & e.msg)
+      return acpError[void]("disconnected", "Copilot ACP initialization failed: " & e.msg)
 
   proc listAcpSessions(provider: AgentChatProvider, cursor: string,
       limit: int): Future[Result[AgentChatSessionPage, AgentChatError]] {.async: (raises: []).} =
     let self = AcpProvider(provider)
-    let acquired = await self.acquire(failDuringPrompt = true)
-    if acquired.isErr:
-      return Result[AgentChatSessionPage, AgentChatError].err(acquired.error)
-    defer: self.busy = false
     let initialized = await self.ensureInitialized()
     if initialized.isErr:
       return Result[AgentChatSessionPage, AgentChatError].err(initialized.error)
@@ -1009,10 +1523,6 @@ when implModule:
     if location.len == 0 or not location.isAbsolute:
       return acpError[AgentChatSession]("invalid-location",
         "ACP requires an absolute working directory.")
-    let acquired = await self.acquire(failDuringPrompt = true)
-    if acquired.isErr:
-      return Result[AgentChatSession, AgentChatError].err(acquired.error)
-    defer: self.busy = false
     let initialized = await self.ensureInitialized()
     if initialized.isErr:
       return Result[AgentChatSession, AgentChatError].err(initialized.error)
@@ -1032,7 +1542,7 @@ when implModule:
     return Result[AgentChatSession, AgentChatError].ok(
       AgentChatSession(id: id, title: id, location: location))
 
-  proc loadAcpSession(provider: AgentChatProvider, session: AgentChatSessionRef):
+  proc loadAcpSessionImpl(provider: AgentChatProvider, session: AgentChatSessionRef):
       Future[Result[AgentChatSnapshot, AgentChatError]] {.async: (raises: []).} =
     let self = AcpProvider(provider)
     if session.sessionId.len == 0 or session.location.len == 0 or not session.location.isAbsolute:
@@ -1043,10 +1553,6 @@ when implModule:
       if state.location != session.location:
         return acpError[AgentChatSnapshot]("invalid-session", "ACP session location changed.")
       return Result[AgentChatSnapshot, AgentChatError].ok(state.currentSnapshot())
-    let acquired = await self.acquire(failDuringPrompt = true)
-    if acquired.isErr:
-      return Result[AgentChatSnapshot, AgentChatError].err(acquired.error)
-    defer: self.busy = false
     let initialized = await self.ensureInitialized()
     if initialized.isErr:
       return Result[AgentChatSnapshot, AgentChatError].err(initialized.error)
@@ -1058,20 +1564,53 @@ when implModule:
       if state.location != session.location:
         return acpError[AgentChatSnapshot]("invalid-session", "ACP session location changed.")
       return Result[AgentChatSnapshot, AgentChatError].ok(state.currentSnapshot())
+    if self.replays.hasKey(key):
+      return acpError[AgentChatSnapshot]("load-pending",
+        "An earlier ACP session load has not finished.")
     let replay = AcpReplay(sessionId: session.sessionId, location: session.location, planIndex: -1,
       status: "Connected to Copilot ACP.",
       toolIndices: initTable[string, int](), toolStates: initTable[string, JsonNode]())
+    self.replays[key] = replay
+    defer:
+      if not replay.replayAbandoned and self.replays.getOrDefault(key) == replay:
+        self.replays.del(key)
     let response = await self.request("session/load", %*{
-      "sessionId": session.sessionId, "cwd": session.location, "mcpServers": []}, replay)
+      "sessionId": session.sessionId, "cwd": session.location, "mcpServers": []}, replay = replay)
     if response.isErr:
       return Result[AgentChatSnapshot, AgentChatError].err(response.error)
-    if response.value.kind != JObject:
-      self.disconnect()
-      return acpError[AgentChatSnapshot]("invalid-response", "ACP returned an invalid session load response.")
-    replay.applyModels(response.value)
-    let snapshot = replay.currentSnapshot()
-    self.snapshots[key] = replay
-    return Result[AgentChatSnapshot, AgentChatError].ok(snapshot)
+    return Result[AgentChatSnapshot, AgentChatError].ok(replay.currentSnapshot())
+
+  proc loadAcpSession(provider: AgentChatProvider, session: AgentChatSessionRef):
+      Future[Result[AgentChatSnapshot, AgentChatError]] {.async: (raises: []).} =
+    let self = AcpProvider(provider)
+    if self.loads.hasKey(session.sessionId):
+      let replay = self.replays.getOrDefault(session.sessionId)
+      if replay != nil and replay.location != session.location:
+        return acpError[AgentChatSnapshot]("invalid-session", "ACP session location changed.")
+      try:
+        let loaded = await self.loads[session.sessionId]
+        if loaded.isOk and self.snapshots.hasKey(session.sessionId) and
+            self.snapshots[session.sessionId].location != session.location:
+          return acpError[AgentChatSnapshot]("invalid-session", "ACP session location changed.")
+        return loaded
+      except CancelledError:
+        return acpError[AgentChatSnapshot]("cancelled", "ACP session load was cancelled.")
+      except CatchableError as e:
+        return acpError[AgentChatSnapshot]("disconnected", "ACP session load failed: " & e.msg)
+    let loading = loadAcpSessionImpl(provider, session)
+    self.loads[session.sessionId] = loading
+    try:
+      return await loading
+    except CancelledError:
+      return acpError[AgentChatSnapshot]("cancelled", "ACP session load was cancelled.")
+    except CatchableError as e:
+      return acpError[AgentChatSnapshot]("disconnected", "ACP session load failed: " & e.msg)
+    finally:
+      if self.loads.getOrDefault(session.sessionId) == loading:
+        self.loads.del(session.sessionId)
+
+  proc steerAcpPrompt(self: AcpProvider, session: AgentChatSessionRef, state: AcpReplay,
+      prompt: string): Future[Result[void, AgentChatError]] {.async: (raises: []).}
 
   proc sendAcpPrompt(provider: AgentChatProvider, session: AgentChatSessionRef,
       prompt: string): Future[Result[void, AgentChatError]] {.async: (raises: []).} =
@@ -1084,18 +1623,15 @@ when implModule:
     if state == nil or state.location != session.location or
         self.sessionAttachments.getOrDefault(session.sessionId) == 0:
       return acpError[void]("invalid-session", "Open and load the Copilot session before sending a prompt.")
-    if state.sending or state.cancelling:
+    if state.sending and self.supportsSteering and state.turnStarted and
+        not state.cancelling and not state.cancelRequested and not state.steering:
+      return await self.steerAcpPrompt(session, state, prompt)
+    if state.sending or state.cancelling or state.modelChanging or state.steering:
       return acpError[void]("prompt-pending", "A prompt is already running for this Copilot session.")
     state.sending = true
     state.cancelRequested = false
     let epoch = self.attachmentEpochs.getOrDefault(session.sessionId)
     try:
-      let acquired = await self.acquire(cancelled = proc(): bool = state.cancelRequested)
-      if acquired.isErr:
-        if acquired.error.code == "cancelled" and state.cancelRequested:
-          return Result[void, AgentChatError].ok()
-        return Result[void, AgentChatError].err(acquired.error)
-      defer: self.busy = false
       if not self.initialized or not self.aliveImpl(self):
         self.disconnect("Copilot ACP process exited. Reopen the session to reconnect.")
         return acpError[void]("disconnected", "Copilot ACP process exited before prompt submission.")
@@ -1105,12 +1641,10 @@ when implModule:
         return acpError[void]("disconnected", "Copilot session was detached before prompt submission.")
       if state.cancelRequested:
         return Result[void, AgentChatError].ok()
-      self.promptInFlight = true
-      defer: self.promptInFlight = false
-      state.turnStarted = true
       let response = await self.request("session/prompt", %*{
         "sessionId": session.sessionId, "prompt": [{"type": "text", "text": prompt}]},
         timed = false, onSent = proc() =
+          state.turnStarted = true
           let id = "acp-replay-" & $state.messages.len
           state.messages.add ChatMessage(id: id, role: User, author: "You",
             blocks: @[ChatBlock(id: id & "-content", kind: Text, text: prompt)])
@@ -1122,8 +1656,16 @@ when implModule:
           inc state.revision
           self.publishUpdate(AgentChatUpdate(sessionId: session.sessionId,
             revision: state.revision, kind: ChatMessageInserted, message: state.messages[^1]))
-          self.emitStatus(state, "Copilot is responding.")
-          self.emitActivity(state, ChatActivityActive))
+          self.emitStatus(state, self.respondingStatus())
+          self.emitActivity(state, ChatActivityActive),
+        allowed = proc(): bool =
+          not state.cancelRequested and self.snapshots.getOrDefault(session.sessionId) == state and
+            self.sessionAttachments.getOrDefault(session.sessionId) > 0 and
+            self.attachmentEpochs.getOrDefault(session.sessionId) == epoch)
+      if response.isErr and response.error.code == "stale-permission":
+        if state.cancelRequested:
+          return Result[void, AgentChatError].ok()
+        return acpError[void]("disconnected", "Copilot session was detached before prompt submission.")
       if self.snapshots.getOrDefault(session.sessionId) != state:
         if response.isErr:
           return Result[void, AgentChatError].err(response.error)
@@ -1142,6 +1684,11 @@ when implModule:
         if applied.isErr:
           self.disconnect(applied.error.message)
           return applied
+      if not state.steering:
+        let flushed = self.flushSteeringEcho(state)
+        if flushed.isErr:
+          self.disconnect(flushed.error.message)
+          return flushed
       state.lastChunkKind = ""
       self.emitActivity(state, ChatActivityIdle)
       if response.isErr:
@@ -1165,6 +1712,98 @@ when implModule:
       if not state.cancelling:
         state.cancelRequested = false
 
+  proc steerAcpPrompt(self: AcpProvider, session: AgentChatSessionRef, state: AcpReplay,
+      prompt: string): Future[Result[void, AgentChatError]] {.async: (raises: []).} =
+    let flushed = self.flushSteeringEcho(state)
+    if flushed.isErr:
+      self.disconnect(flushed.error.message)
+      return flushed
+    state.steering = true
+    var ownsSteering = true
+    let epoch = self.attachmentEpochs.getOrDefault(session.sessionId)
+    let cancelEpoch = state.cancelEpoch
+    let generation = self.generation
+    let echo = AcpSteeringEcho(prompt: prompt)
+    try:
+      let response = await self.request("_session/steering", %*{
+        "sessionId": session.sessionId, "prompt": [{"type": "text", "text": prompt}],
+        "_meta": {"steering": {"idleBehavior": "promptRequired"}}},
+        onSent = proc() = state.steeringEcho = echo,
+        allowed = proc(): bool =
+          self.snapshots.getOrDefault(session.sessionId) == state and
+            self.sessionAttachments.getOrDefault(session.sessionId) > 0 and
+            self.attachmentEpochs.getOrDefault(session.sessionId) == epoch and
+            state.cancelEpoch == cancelEpoch and not state.cancelRequested and
+            state.sending and state.turnStarted)
+      if generation != self.generation or self.snapshots.getOrDefault(session.sessionId) != state:
+        return acpError[void]("disconnected", "ACP disconnected while steering.")
+      if response.isErr and response.error.code != "stale-permission":
+        if state.steeringEcho == echo:
+          let restored = self.flushSteeringEcho(state)
+          if restored.isErr:
+            self.disconnect(restored.error.message)
+            return restored
+        if response.error.code == "timeout":
+          return acpError[void]("timeout", "Steering timed out; the agent may have received the message.")
+        return Result[void, AgentChatError].err(response.error)
+      let outcome = if response.isOk: response.value.stringField("outcome") else: "promptRequired"
+      if outcome in ["injected", "startedNewTurn"]:
+        let id = "acp-replay-" & $state.messages.len
+        state.messages.add ChatMessage(id: id, role: User, author: "You",
+          blocks: @[ChatBlock(id: id & "-content", kind: Text, text: prompt)])
+        state.lastChunkKind = ""
+        inc state.revision
+        self.publishUpdate(AgentChatUpdate(sessionId: session.sessionId,
+          revision: state.revision, kind: ChatMessageInserted, message: state.messages[^1],
+          beforeMessageId: if state.permissions.len > 0: state.permissions[0].message.id else: ""))
+        echo.confirmed = true
+        if echo.matched and state.steeringEcho == echo:
+          state.steeringEcho = nil
+        if not state.sending and state.steeringEcho == echo:
+          let restored = self.flushSteeringEcho(state)
+          if restored.isErr:
+            self.disconnect(restored.error.message)
+            return restored
+        if outcome == "startedNewTurn":
+          return acpError[void]("untracked-turn",
+            "The agent started an untracked turn instead of steering; its completion cannot be observed.")
+        return Result[void, AgentChatError].ok()
+      if outcome != "promptRequired" or
+          (response.isOk and response.value.stringField("reason") != "noRunningTurn"):
+        if state.steeringEcho == echo:
+          let restored = self.flushSteeringEcho(state)
+          if restored.isErr:
+            self.disconnect(restored.error.message)
+            return restored
+        return acpError[void]("invalid-response", "ACP returned an invalid steering response.")
+      if state.steeringEcho == echo:
+        let restored = self.flushSteeringEcho(state)
+        if restored.isErr:
+          self.disconnect(restored.error.message)
+          return restored
+      let deadline = epochTime() + self.timeoutSeconds
+      while state.sending or state.cancelling:
+        if generation != self.generation or self.snapshots.getOrDefault(session.sessionId) != state:
+          return acpError[void]("disconnected", "ACP disconnected while steering.")
+        if state.cancelEpoch != cancelEpoch:
+          return acpError[void]("cancelled", "The turn was cancelled before steering could be sent.")
+        if epochTime() >= deadline:
+          return acpError[void]("prompt-pending", "The previous ACP turn has not finished.")
+        await sleepAsync(10)
+      if state.cancelEpoch != cancelEpoch:
+        return acpError[void]("cancelled", "The turn was cancelled before steering could be sent.")
+      if self.attachmentEpochs.getOrDefault(session.sessionId) != epoch or
+          self.sessionAttachments.getOrDefault(session.sessionId) == 0:
+        return acpError[void]("disconnected", "The session was detached before steering could be sent.")
+      state.steering = false
+      ownsSteering = false
+      return await sendAcpPrompt(self, session, prompt)
+    except CancelledError:
+      return acpError[void]("cancelled", "Steering was cancelled.")
+    finally:
+      if ownsSteering:
+        state.steering = false
+
   proc cancelAcpTurn(provider: AgentChatProvider, session: AgentChatSessionRef):
       Future[Result[void, AgentChatError]] {.async: (raises: []).} =
     let self = AcpProvider(provider)
@@ -1178,6 +1817,7 @@ when implModule:
       return acpError[void]("no-active-turn", "There is no active Copilot turn to cancel.")
     if state.cancelRequested:
       return Result[void, AgentChatError].ok()
+    inc state.cancelEpoch
     state.cancelRequested = true
     if not state.turnStarted:
       self.emitStatus(state, "Queued Copilot prompt cancelled.")
@@ -1203,13 +1843,62 @@ when implModule:
       if not state.sending:
         state.cancelRequested = false
 
+  proc formResponse(permission: AcpPermission, response: ChatInteractionResponse):
+      Result[JsonNode, AgentChatError] =
+    let content = permission.message.blocks[0]
+    if response.choiceId.len > 0 or response.freeform.len > 0 or
+        (response.rejected and response.cancelled) or
+        ((response.rejected or response.cancelled) and response.formValues != nil):
+      return acpError[JsonNode]("invalid-response", "Invalid ACP form response.")
+    if response.rejected:
+      return Result[JsonNode, AgentChatError].ok(
+        %*{"jsonrpc": "2.0", "id": permission.requestId, "result": {"action": "decline"}})
+    if response.cancelled:
+      return Result[JsonNode, AgentChatError].ok(
+        %*{"jsonrpc": "2.0", "id": permission.requestId, "result": {"action": "cancel"}})
+    if response.formValues == nil or validateChatForm(content.formFields, response.formValues).len > 0:
+      return acpError[JsonNode]("invalid-response", "The ACP form values are invalid.")
+    Result[JsonNode, AgentChatError].ok(%*{"jsonrpc": "2.0", "id": permission.requestId,
+      "result": {"action": "accept", "content": response.formValues}})
+
+  proc respondAcpConnectionForm(provider: AgentChatProvider, messageId, blockId: string,
+      response: ChatInteractionResponse): Future[Result[void, AgentChatError]] {.async: (raises: []).} =
+    let self = AcpProvider(provider)
+    var interaction: AcpPermission
+    for candidate in self.permissions.values:
+      if candidate.originRequestId != 0 and candidate.message.id == messageId and
+          candidate.message.blocks[0].id == blockId:
+        interaction = candidate
+        break
+    if interaction == nil:
+      return acpError[void]("unknown-interaction", "The ACP form is no longer pending.")
+    let reply = formResponse(interaction, response)
+    if reply.isErr:
+      return Result[void, AgentChatError].err(reply.error)
+    if interaction.responding or interaction.cancelled:
+      return acpError[void]("interaction-pending", "A response to this form is already being sent.")
+    interaction.responding = true
+    try:
+      let sent = await self.sendMessage(reply.value, allowed = proc(): bool =
+        not interaction.cancelled and self.permissions.getOrDefault(interaction.key) == interaction and
+          self.pending.hasKey(interaction.originRequestId))
+      if sent.isErr:
+        if sent.error.code == "stale-permission":
+          return acpError[void]("cancelled", sent.error.message)
+        self.disconnect(sent.error.message)
+        return sent
+      self.removePermission(interaction)
+      return Result[void, AgentChatError].ok()
+    finally:
+      interaction.responding = false
+
   proc respondAcpPermission(provider: AgentChatProvider, session: AgentChatSessionRef,
       messageId, blockId: string, response: ChatInteractionResponse):
       Future[Result[void, AgentChatError]] {.async: (raises: []).} =
     let self = AcpProvider(provider)
     if not self.available or not self.initialized or self.needsRestore:
       return acpError[void]("disconnected", "Copilot ACP is disconnected.")
-    let state = self.snapshots.getOrDefault(session.sessionId)
+    let state = self.interactionState(session.sessionId)
     if state == nil or state.location != session.location or
         self.sessionAttachments.getOrDefault(session.sessionId) == 0:
       return acpError[void]("invalid-session", "Copilot session is not attached.")
@@ -1220,22 +1909,33 @@ when implModule:
         break
     if permission == nil or state.cancelRequested:
       return acpError[void]("unknown-permission", "This Copilot permission request is no longer pending.")
-    if response.cancelled or response.rejected or response.freeform.len > 0 or response.choiceId.len == 0:
-      return acpError[void]("invalid-response", "Choose one of the offered Copilot permission options.")
-    var valid = false
-    for choice in permission.message.blocks[0].choices:
-      if choice.id == response.choiceId:
-        valid = true
-        break
-    if not valid:
-      return acpError[void]("invalid-response", "Choose one of the offered Copilot permission options.")
+    let content = permission.message.blocks[0]
+    var reply: JsonNode
+    if content.isForm:
+      let form = formResponse(permission, response)
+      if form.isErr:
+        return Result[void, AgentChatError].err(form.error)
+      reply = form.value
+    else:
+      if response.cancelled or response.rejected or response.freeform.len > 0 or
+          response.formValues != nil or response.choiceId.len == 0:
+        return acpError[void]("invalid-response", "Choose one of the offered Copilot permission options.")
+      var valid = false
+      for choice in content.choices:
+        if choice.id == response.choiceId:
+          valid = true
+          break
+      if not valid:
+        return acpError[void]("invalid-response", "Choose one of the offered Copilot permission options.")
+      reply = permissionResult(permission.requestId, response.choiceId)
     if permission.responding:
       return acpError[void]("permission-pending", "A response to this permission request is already being sent.")
     permission.responding = true
     try:
-      let sent = await self.sendMessage(permissionResult(permission.requestId, response.choiceId),
+      let sent = await self.sendMessage(reply,
         allowed = proc(): bool =
           not state.cancelRequested and not permission.cancelled and
+            (not content.isForm or self.sessionAttachments.getOrDefault(session.sessionId) > 0) and
             self.permissions.getOrDefault(permission.key) == permission)
       if sent.isErr:
         if sent.error.code == "stale-permission":
@@ -1250,7 +1950,7 @@ when implModule:
   proc setAcpModel(provider: AgentChatProvider, session: AgentChatSessionRef,
       modelId: string): Future[Result[void, AgentChatError]] {.async: (raises: []).} =
     let self = AcpProvider(provider)
-    let state = self.snapshots.getOrDefault(session.sessionId)
+    let state = self.interactionState(session.sessionId)
     if state == nil or state.location != session.location or
         self.sessionAttachments.getOrDefault(session.sessionId) == 0:
       return acpError[void]("invalid-session", "Copilot session is not attached.")
@@ -1261,10 +1961,10 @@ when implModule:
         break
     if not known:
       return acpError[void]("invalid-model", "Choose one of the offered Copilot models.")
-    let acquired = await self.acquire(failDuringPrompt = true)
-    if acquired.isErr:
-      return acquired
-    defer: self.busy = false
+    if state.sending or state.cancelling or state.modelChanging:
+      return acpError[void]("prompt-pending", "Copilot session is busy.")
+    state.modelChanging = true
+    defer: state.modelChanging = false
     if not self.initialized or not self.aliveImpl(self):
       self.disconnect("Copilot ACP process exited. Reopen the session to reconnect.")
       return acpError[void]("disconnected", "Copilot ACP process exited.")
@@ -1297,6 +1997,16 @@ when implModule:
     inc self.attachments
     self.sessionAttachments.mgetOrPut(session.sessionId, 0).inc
 
+  proc cancelDetachedForms(self: AcpProvider, forms: seq[AcpPermission])
+      {.async: (raises: []).} =
+    let generation = self.generation
+    for form in forms:
+      let cancelled = await self.cancelInteraction(form, claimed = true)
+      if cancelled.isErr:
+        if generation == self.generation:
+          self.disconnect(cancelled.error.message)
+        return
+
   proc detachAcp(provider: AgentChatProvider, session: AgentChatSessionRef) =
     let self = AcpProvider(provider)
     self.attachments = max(0, self.attachments - 1)
@@ -1305,6 +2015,15 @@ when implModule:
       if count == 1:
         self.sessionAttachments.del(session.sessionId)
         self.attachmentEpochs.mgetOrPut(session.sessionId, 0).inc
+        let state = self.snapshots.getOrDefault(session.sessionId)
+        if state != nil:
+          var forms: seq[AcpPermission]
+          for item in state.permissions:
+            if item.message.blocks[0].isForm and not item.cancelled:
+              item.cancelled = true
+              forms.add item
+          if forms.len > 0:
+            asyncSpawn self.cancelDetachedForms(forms)
       else:
         self.sessionAttachments[session.sessionId] = count - 1
     if self.attachments == 0:
@@ -1339,6 +2058,9 @@ when implModule:
       respondToInteractionImpl: proc(provider: AgentChatProvider, session: AgentChatSessionRef,
           messageId, blockId: string, response: ChatInteractionResponse): AgentChatFuture[void] =
         respondAcpPermission(provider, session, messageId, blockId, response),
+      respondToConnectionInteractionImpl: proc(provider: AgentChatProvider,
+          messageId, blockId: string, response: ChatInteractionResponse): AgentChatFuture[void] =
+        respondAcpConnectionForm(provider, messageId, blockId, response),
       setModelImpl: proc(provider: AgentChatProvider, session: AgentChatSessionRef,
           modelId: string): AgentChatFuture[void] =
         setAcpModel(provider, session, modelId),

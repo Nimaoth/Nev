@@ -134,6 +134,9 @@ const initOk = """{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,
   "agentCapabilities":{"sessionCapabilities":{"list":{}}}}}"""
 const initWithLoad = """{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,
   "agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{}}}}}"""
+const initWithSteering = """{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,
+  "agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{}}},
+  "_meta":{"steering":{"supported":true}}}}"""
 
 proc update(kind: string, fields: JsonNode, sessionId = "session"): string =
   fields["sessionUpdate"] = %kind
@@ -148,12 +151,80 @@ proc permissionRequest(id: JsonNode, sessionId = "session"): string =
         {"optionId": "deny", "name": "Reject this command", "kind": "reject_once"},
         {"optionId": "always", "name": "Remember", "kind": "allow_always"}]}})
 
+proc formRequest(id: JsonNode, sessionId = "session"): JsonNode =
+  %*{"jsonrpc": "2.0", "id": id, "method": "elicitation/create", "params": {
+    "mode": "form", "sessionId": sessionId, "message": "Choose a name",
+    "requestedSchema": {"type": "object", "required": ["name"], "properties": {
+      "name": {"type": "string", "minLength": 2},
+      "includeTests": {"type": "boolean", "default": false}}}}}
+
+proc requestForm(id: JsonNode, origin: int): JsonNode =
+  let templateForm = formRequest(id)
+  %*{"jsonrpc": "2.0", "id": id, "method": "elicitation/create", "params": {
+    "mode": "form", "requestId": origin, "message": "Choose a name",
+    "requestedSchema": templateForm["params"]["requestedSchema"]}}
+
 when defined(windows):
   const firstCwd = "C:\\work"
   const secondCwd = "C:\\other"
 else:
   const firstCwd = "/work"
   const secondCwd = "/other"
+
+suite "ACP form schemas":
+  test "parses typed fields, constraints, defaults and titled selections":
+    let parsed = parseAcpForm(%*{"type": "object", "required": ["name", "choice"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 10,
+          "format": "custom", "default": "hello"},
+        "count": {"type": "integer", "minimum": 1, "maximum": 10},
+        "weight": {"type": "number", "default": 0.5},
+        "enabled": {"type": "boolean", "default": false},
+        "choice": {"type": "string", "oneOf": [
+          {"const": "a", "title": "First", "description": "First option"},
+          {"const": "b", "title": "Second"}]},
+        "topics": {"type": "array", "minItems": 1, "maxItems": 2,
+          "items": {"anyOf": [{"const": "x", "title": "X"}]}}
+      }})
+    require parsed.isOk
+    let fields = parsed.value
+    require fields.len == 6
+    check fields[0].kind == FormText and fields[0].required
+    check fields[0].defaultValue == %"hello"
+    check fields[1].kind == FormInteger
+    check fields[2].kind == FormNumber
+    check fields[3].kind == FormBoolean and fields[3].defaultValue == %false
+    check fields[4].kind == FormSelect and fields[4].choices[0].description == "First option"
+    check fields[5].kind == FormMultiSelect and fields[5].minItems.get == 1
+    check validateChatForm(fields, %*{"name": "a", "choice": "b",
+      "enabled": false, "topics": ["x"]}).len == 0
+
+  test "rejects malformed or unsafe schemas instead of accepting unsupported constraints":
+    for schema in [
+        %*{"type": "object", "properties": {"x": {"type": "string", "pattern": "(a+)+"}}},
+        %*{"type": "object", "properties": {"x": {"type": "object"}}},
+        %*{"type": "object", "properties": {"x": {"type": "string", "minLength": 2, "default": "a"}}},
+        %*{"type": "object", "properties": {"x": {"type": "integer", "minimum": 9007199254740993'i64}}},
+        %*{"type": "object", "required": ["missing"], "properties": {}},
+        %*{"type": "object", "properties": {"x": {"type": "array",
+          "items": {"type": "integer", "enum": [1]}}}}]:
+      check parseAcpForm(schema).isErr
+
+  test "handles schema defaults and nullable annotations":
+    let empty = parseAcpForm(%*{})
+    require empty.isOk
+    check empty.value.len == 0
+    let parsed = parseAcpForm(%*{"type": "object", "required": nil,
+      "properties": {
+        "choice": {"type": "string", "format": "future-format", "minLength": 2,
+          "enum": ["x", "yes"], "oneOf": nil, "pattern": nil, "default": nil},
+        "choices": {"type": "array", "items": {"type": "string", "enum": ["a", "b"]}},
+        "optional": {"type": "boolean", "title": nil, "default": nil}
+      }})
+    require parsed.isOk
+    check parsed.value[0].defaultValue == nil
+    check validateChatForm(parsed.value, %*{"choice": "x"}).len == 1
+    check validateChatForm(parsed.value, %*{"choice": "yes", "choices": ["b"]}).len == 0
 
 suite "ACP session listing":
   when defined(windows):
@@ -448,6 +519,34 @@ suite "ACP session listing":
     check parseJson(peer.sent[2])["id"].getStr() == "server"
     check parseJson(peer.sent[2])["error"]["code"].getInt() == -32601
 
+  test "invalid forms and unadvertised elicitation modes are rejected without blocking initialization":
+    let (provider, peer) = fixture(@[
+      """{"jsonrpc":"2.0","id":"form","method":"elicitation/create","params":{"requestId":1,"mode":"form"}}""",
+      """{"jsonrpc":"2.0","id":9,"method":"elicitation/create","params":{"requestId":1,"mode":"url"}}""",
+      initOk, """{"jsonrpc":"2.0","id":2,"result":{"sessions":[]}}"""])
+    let page = waitFor(provider.listSessions("", 50))
+    require page.isOk
+    provider.tick()
+    require peer.sent.len == 4
+    let initialization = parseJson(peer.sent[0])
+    check initialization["params"]["clientCapabilities"]["elicitation"]["form"] == %*{}
+    check not initialization["params"]["clientCapabilities"]["elicitation"].hasKey("url")
+    var formSeen = false
+    var urlSeen = false
+    var listSeen = false
+    for data in peer.sent[1..^1]:
+      let wire = parseJson(data)
+      if wire.stringField("method") == "session/list":
+        listSeen = true
+      elif wire["id"] == %"form":
+        formSeen = true
+        check wire["error"]["code"].getInt() == -32602
+      elif wire["id"] == %9:
+        urlSeen = true
+        check wire["error"]["code"].getInt() == -32602
+    check formSeen and urlSeen and listSeen
+    provider.shutdownImpl(provider)
+
   test "malformed replies and process exit are visible":
     let (bad, _) = fixture(@[initOk, "not json"])
     check waitFor(bad.listSessions("", 50)).error.code == "invalid-json"
@@ -463,6 +562,25 @@ suite "ACP session listing":
     let pending = closing.listSessions("", 50)
     closing.shutdownImpl(closing)
     check waitFor(pending).error.code == "disconnected"
+
+  test "concurrent requests share one initialization barrier":
+    let (provider, peer) = fixture(@[])
+    let first = provider.listSessions("", 50)
+    let second = provider.listSessions("next", 50)
+    check peer.sent.len == 1
+    check parseJson(peer.sent[0])["method"].getStr() == "initialize"
+    peer.enqueue(initOk)
+    provider.tick()
+    require peer.sent.len == 3
+    peer.enqueue("""{"jsonrpc":"2.0","id":3,"result":{"sessions":[],"nextCursor":"after"}}""")
+    peer.enqueue("""{"jsonrpc":"2.0","id":2,"result":{"sessions":[]}}""")
+    let firstResult = waitFor(first)
+    let secondResult = waitFor(second)
+    require firstResult.isOk
+    require secondResult.isOk
+    check firstResult.value.nextCursor == ""
+    check secondResult.value.nextCursor == "after"
+    provider.shutdownImpl(provider)
 
   test "stdio process lists and shuts down":
     let provider = newAcpProvider(AcpProviderConfig(instanceId: "fake-acp",
@@ -767,6 +885,160 @@ suite "ACP live updates":
     provider.shutdownImpl(provider)
 
 suite "ACP prompt submission":
+  test "concurrent sessions route prompts, replay, permissions and cancellation independently":
+    let (provider, peer) = fixture(@[initWithLoad,
+      """{"jsonrpc":"2.0","id":2,"result":{}}""",
+      """{"jsonrpc":"2.0","id":3,"result":{}}"""])
+    let first = AgentChatSessionRef(sessionId: "first", location: firstCwd)
+    let second = AgentChatSessionRef(sessionId: "second", location: secondCwd)
+    let third = AgentChatSessionRef(sessionId: "third", location: firstCwd)
+    provider.attachSessionImpl(provider, first)
+    provider.attachSessionImpl(provider, second)
+    require waitFor(provider.loadSession(first)).isOk
+    require waitFor(provider.loadSession(second)).isOk
+    var updates: seq[AgentChatUpdate]
+    discard provider.onUpdate.subscribe(proc(update: AgentChatUpdate) =
+      {.cast(gcsafe).}:
+        updates.add update)
+    let one = provider.sendPrompt(first, "one")
+    let two = provider.sendPrompt(second, "two")
+    check not one.finished()
+    check not two.finished()
+    check waitFor(provider.sendPrompt(first, "duplicate")).error.code == "prompt-pending"
+    let loading = provider.loadSession(third)
+    let listing = provider.listSessions("", 50)
+    peer.enqueue(update("agent_message_chunk", %*{"content": {"type": "text", "text": "first answer"}}, "first"))
+    peer.enqueue(update("user_message_chunk", %*{"content": {"type": "text", "text": "third history"}}, "third"))
+    peer.enqueue(permissionRequest(%"first-permission", "first"))
+    peer.enqueue(permissionRequest(%"second-permission", "second"))
+    peer.enqueue(update("agent_message_chunk", %*{"content": {"type": "text", "text": "second answer"}}, "second"))
+    peer.enqueue("""{"jsonrpc":"2.0","id":7,"result":{"sessions":[]}}""")
+    peer.enqueue("""{"jsonrpc":"2.0","id":6,"result":{}}""")
+    require waitFor(listing).isOk
+    let history = waitFor(loading)
+    require history.isOk
+    require history.value.messages.len == 1
+    check history.value.messages[0].blocks[0].text == "third history"
+    provider.tick()
+    let secondSnapshot = waitFor(provider.loadSession(second)).value
+    require secondSnapshot.messages.len == 3
+    let permission = secondSnapshot.messages[^1]
+    require waitFor(provider.respondToInteraction(second, permission.id, permission.blocks[0].id,
+      ChatInteractionResponse(choiceId: "allow"))).isOk
+    require waitFor(provider.cancelTurn(first)).isOk
+    provider.detachSessionImpl(provider, first)
+    peer.enqueue("""{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}""")
+    require waitFor(two).isOk
+    check not one.finished()
+    peer.enqueue("""{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled"}}""")
+    require waitFor(one).isOk
+    let firstSnapshot = waitFor(provider.loadSession(first)).value
+    let finalSecond = waitFor(provider.loadSession(second)).value
+    check firstSnapshot.messages.len == 2
+    check firstSnapshot.messages[0].blocks[0].text == "one"
+    check firstSnapshot.messages[1].blocks[0].text == "first answer"
+    check firstSnapshot.status.contains("cancelled")
+    check finalSecond.messages.len == 2
+    check finalSecond.messages[0].blocks[0].text == "two"
+    check finalSecond.messages[1].blocks[0].text == "second answer"
+    check finalSecond.activity == ChatActivityIdle
+    var revisions = initTable[string, uint64]()
+    for event in updates:
+      check event.revision == revisions.getOrDefault(event.sessionId) + 1
+      revisions[event.sessionId] = event.revision
+    var selected, cancelled, cancelNotifications = 0
+    for line in peer.sent:
+      let wire = parseJson(line)
+      if wire.stringField("method") == "session/cancel":
+        inc cancelNotifications
+        check wire["params"]["sessionId"].getStr() == "first"
+      if wire{"result", "outcome", "outcome"} != nil:
+        if wire["result"]["outcome"]["outcome"].getStr() == "selected":
+          inc selected
+          check wire["id"].getStr() == "second-permission"
+        else:
+          inc cancelled
+          check wire["id"].getStr() == "first-permission"
+    check selected == 1
+    check cancelled == 1
+    check cancelNotifications == 1
+    provider.detachSessionImpl(provider, second)
+    provider.shutdownImpl(provider)
+
+  test "shutdown releases multiple prompts even when a write is blocked":
+    let (provider, peer) = fixture(@[initWithLoad,
+      """{"jsonrpc":"2.0","id":2,"result":{}}""",
+      """{"jsonrpc":"2.0","id":3,"result":{}}"""])
+    let first = AgentChatSessionRef(sessionId: "first", location: firstCwd)
+    let second = AgentChatSessionRef(sessionId: "second", location: secondCwd)
+    provider.attachSessionImpl(provider, first)
+    provider.attachSessionImpl(provider, second)
+    require waitFor(provider.loadSession(first)).isOk
+    require waitFor(provider.loadSession(second)).isOk
+    var disconnected: seq[string]
+    discard provider.onUpdate.subscribe(proc(update: AgentChatUpdate) =
+      if update.kind == ChatStatusUpdated and update.presentationStatus == ChatDisconnected:
+        {.cast(gcsafe).}:
+          disconnected.add update.sessionId)
+    peer.blockNext = true
+    let one = provider.sendPrompt(first, "one")
+    let two = provider.sendPrompt(second, "two")
+    provider.shutdownImpl(provider)
+    check waitFor(one).error.code == "disconnected"
+    check waitFor(two).error.code == "disconnected"
+    check "first" in disconnected
+    check "second" in disconnected
+    check provider.pending.len == 0
+    peer.blocked.complete()
+    provider.detachSessionImpl(provider, first)
+    provider.detachSessionImpl(provider, second)
+
+  test "a timed-out list does not interrupt another session's prompt":
+    let (provider, peer) = fixture(@[initWithLoad,
+      """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    let prompt = provider.sendPrompt(session, "one")
+    provider.timeoutSeconds = 0.02
+    check waitFor(provider.listSessions("", 50)).error.code == "timeout"
+    check not prompt.finished()
+    peer.enqueue("""{"jsonrpc":"2.0","id":4,"result":{"sessions":[]}}""")
+    peer.enqueue(update("agent_message_chunk", %*{"content": {"type": "text", "text": "answer"}}))
+    peer.enqueue("""{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}""")
+    require waitFor(prompt).isOk
+    check waitFor(provider.loadSession(session)).value.messages[^1].blocks[0].text == "answer"
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
+  test "a timed-out replay cannot contaminate a retry or interrupt another prompt":
+    let (provider, peer) = fixture(@[initWithLoad,
+      """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let first = AgentChatSessionRef(sessionId: "first", location: firstCwd)
+    let second = AgentChatSessionRef(sessionId: "second", location: secondCwd)
+    provider.attachSessionImpl(provider, first)
+    require waitFor(provider.loadSession(first)).isOk
+    let prompt = provider.sendPrompt(first, "one")
+    provider.timeoutSeconds = 0.02
+    check waitFor(provider.loadSession(second)).error.code == "timeout"
+    check not prompt.finished()
+    check waitFor(provider.loadSession(second)).error.code == "load-pending"
+    peer.enqueue(update("user_message_chunk", %*{"content": {"type": "text", "text": "old"}}, "second"))
+    peer.enqueue("""{"jsonrpc":"2.0","id":4,"result":{}}""")
+    provider.tick()
+    provider.timeoutSeconds = 1
+    let retry = provider.loadSession(second)
+    peer.enqueue(update("user_message_chunk", %*{"content": {"type": "text", "text": "new"}}, "second"))
+    peer.enqueue("""{"jsonrpc":"2.0","id":5,"result":{}}""")
+    let loaded = waitFor(retry)
+    require loaded.isOk
+    require loaded.value.messages.len == 1
+    check loaded.value.messages[0].blocks[0].text == "new"
+    peer.enqueue("""{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}""")
+    check waitFor(prompt).isOk
+    provider.detachSessionImpl(provider, first)
+    provider.shutdownImpl(provider)
+
   test "stdio fake peer streams a prompt response":
     let provider = newAcpProvider(AcpProviderConfig(instanceId: "fake-acp-prompt",
       source: "Fake ACP", command: getAppFilename(), args: @["--fake-acp-prompt-peer"]))
@@ -803,9 +1075,6 @@ suite "ACP prompt submission":
     require active.isOk
     check active.value.activity == ChatActivityActive
     check active.value.messages[^1].blocks[0].text == prompt
-    check waitFor(provider.listSessions("", 50)).error.code == "prompt-pending"
-    check waitFor(provider.loadSession(AgentChatSessionRef(
-      sessionId: "other", location: secondCwd))).error.code == "prompt-pending"
     try:
       waitFor sleepAsync(60)
     except CancelledError:
@@ -916,11 +1185,13 @@ suite "ACP prompt submission":
     provider.attachSessionImpl(provider, second)
     require waitFor(provider.loadSession(first)).isOk
     require waitFor(provider.loadSession(second)).isOk
+    peer.blockNext = true
     let running = provider.sendPrompt(first, "one")
     let queued = provider.sendPrompt(second, "two")
     check not queued.finished()
     provider.detachSessionImpl(provider, second)
     provider.attachSessionImpl(provider, second)
+    peer.blocked.complete()
     peer.enqueue("""{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}""")
     require waitFor(running).isOk
     check waitFor(queued).error.code == "disconnected"
@@ -928,6 +1199,488 @@ suite "ACP prompt submission":
     check waitFor(provider.loadSession(second)).value.messages.len == 0
     provider.detachSessionImpl(provider, first)
     provider.detachSessionImpl(provider, second)
+    provider.shutdownImpl(provider)
+
+suite "ACP steering":
+  test "steering is disabled unless advertised in initialize metadata":
+    let wrongPlace = initWithLoad.replace(
+      "\"loadSession\":true", "\"loadSession\":true,\"_meta\":{\"steering\":{\"supported\":true}}")
+    let (provider, peer) = fixture(@[wrongPlace, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    let turn = provider.sendPrompt(session, "initial")
+    check waitFor(provider.sendPrompt(session, "do not send")).error.code == "prompt-pending"
+    check peer.sent.len == 3
+    peer.enqueue("""{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}""")
+    require waitFor(turn).isOk
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
+  test "advertised steering joins the running turn and suppresses an early echo":
+    let (provider, peer) = fixture(@[initWithSteering, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    let turn = provider.sendPrompt(session, "initial")
+    let steering = provider.sendPrompt(session, "change direction")
+    check not turn.finished()
+    check not steering.finished()
+    let wire = parseJson(peer.sent[^1])
+    check wire["method"].getStr() == "_session/steering"
+    check wire["params"]["sessionId"].getStr() == "session"
+    check wire["params"]["prompt"][0]["text"].getStr() == "change direction"
+    check wire["params"]["_meta"]["steering"]["idleBehavior"].getStr() == "promptRequired"
+    check waitFor(provider.sendPrompt(session, "third")).error.code == "prompt-pending"
+    peer.enqueue(update("user_message_chunk", %*{"content": {"type": "text", "text": "change "}}))
+    peer.enqueue(update("user_message_chunk", %*{"content": {"type": "text", "text": "direction"}}))
+    peer.enqueue("""{"jsonrpc":"2.0","id":4,"result":{"outcome":"injected"}}""")
+    require waitFor(steering).isOk
+    check not turn.finished()
+    var snapshot = waitFor(provider.loadSession(session)).value
+    require snapshot.messages.len == 2
+    check snapshot.messages[1].blocks[0].text == "change direction"
+    check snapshot.activity == ChatActivityActive
+    peer.enqueue(update("agent_message_chunk", %*{"content": {"type": "text", "text": "adjusted"}}))
+    peer.enqueue("""{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}""")
+    require waitFor(turn).isOk
+    snapshot = waitFor(provider.loadSession(session)).value
+    require snapshot.messages.len == 3
+    check snapshot.messages[^1].blocks[0].text == "adjusted"
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
+  test "late steering echoes do not duplicate submitted messages":
+    let (provider, peer) = fixture(@[initWithSteering, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    let turn = provider.sendPrompt(session, "initial")
+    let steering = provider.sendPrompt(session, "extra input")
+    peer.enqueue("""{"jsonrpc":"2.0","id":4,"result":{"outcome":"injected"}}""")
+    require waitFor(steering).isOk
+    peer.enqueue(update("agent_message_chunk", %*{"content": {"type": "text", "text": "thinking"}}))
+    peer.enqueue(update("user_message_chunk", %*{"content": {"type": "text", "text": "extra "}}))
+    peer.enqueue(update("user_message_chunk", %*{"content": {"type": "text", "text": "input"}}))
+    peer.enqueue("""{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}""")
+    require waitFor(turn).isOk
+    let snapshot = waitFor(provider.loadSession(session)).value
+    require snapshot.messages.len == 3
+    check snapshot.messages[1].blocks[0].text == "extra input"
+    check snapshot.messages[2].blocks[0].text == "thinking"
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
+  test "idle steering fallback starts an owned prompt after the original turn":
+    let (provider, peer) = fixture(@[initWithSteering, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    let turn = provider.sendPrompt(session, "initial")
+    let steering = provider.sendPrompt(session, "follow up")
+    peer.enqueue("""{"jsonrpc":"2.0","id":4,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}""")
+    provider.tick()
+    check not steering.finished()
+    check peer.sent.len == 4
+    peer.enqueue("""{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}""")
+    require waitFor(turn).isOk
+    provider.tick()
+    require peer.sent.len == 5
+    check parseJson(peer.sent[^1])["method"].getStr() == "session/prompt"
+    peer.enqueue("""{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}""")
+    require waitFor(steering).isOk
+    let snapshot = waitFor(provider.loadSession(session)).value
+    require snapshot.messages.len == 2
+    check snapshot.messages[1].blocks[0].text == "follow up"
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
+  test "steering rejection is visible without ending the active turn":
+    let (provider, peer) = fixture(@[initWithSteering, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    let turn = provider.sendPrompt(session, "initial")
+    let steering = provider.sendPrompt(session, "not accepted")
+    peer.enqueue("""{"jsonrpc":"2.0","id":4,"error":{"code":-32602,"message":"rejected"}}""")
+    check waitFor(steering).error.code == "rpc-error"
+    check not turn.finished()
+    check waitFor(provider.loadSession(session)).value.messages.len == 1
+    peer.enqueue("""{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}""")
+    require waitFor(turn).isOk
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
+  test "steering timeout reports an uncertain delivery without interrupting the turn":
+    let (provider, peer) = fixture(@[initWithSteering, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    let turn = provider.sendPrompt(session, "initial")
+    provider.timeoutSeconds = 0.02
+    let result = waitFor(provider.sendPrompt(session, "change direction"))
+    check result.error.code == "timeout"
+    check result.error.message.contains("may have received")
+    check not turn.finished()
+    peer.enqueue("""{"jsonrpc":"2.0","id":4,"result":{"outcome":"injected"}}""")
+    peer.enqueue("""{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}""")
+    require waitFor(turn).isOk
+    check peer.sent.len == 4
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
+  test "cancelling prevents a steering fallback from starting another turn":
+    let (provider, peer) = fixture(@[initWithSteering, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    let turn = provider.sendPrompt(session, "initial")
+    let steering = provider.sendPrompt(session, "follow up")
+    peer.enqueue("""{"jsonrpc":"2.0","id":4,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}""")
+    provider.tick()
+    require waitFor(provider.cancelTurn(session)).isOk
+    peer.enqueue("""{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}""")
+    require waitFor(turn).isOk
+    check waitFor(steering).error.code == "cancelled"
+    check peer.sent.len == 5
+    check parseJson(peer.sent[^1])["method"].getStr() == "session/cancel"
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
+  test "legacy detached fallback is reported and never retried":
+    let (provider, peer) = fixture(@[initWithSteering, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    let turn = provider.sendPrompt(session, "initial")
+    let steering = provider.sendPrompt(session, "follow up")
+    peer.enqueue("""{"jsonrpc":"2.0","id":4,"result":{"outcome":"startedNewTurn"}}""")
+    check waitFor(steering).error.code == "untracked-turn"
+    check peer.sent.len == 4
+    check waitFor(provider.loadSession(session)).value.messages[^1].blocks[0].text == "follow up"
+    peer.enqueue("""{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}""")
+    require waitFor(turn).isOk
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
+suite "ACP request-scoped forms":
+  test "initialization waits for a form without blocking the reader or timing out":
+    let (provider, peer) = fixture(@[])
+    provider.timeoutSeconds = 0.1
+    var updates: seq[AgentChatUpdate]
+    discard provider.onConnectionUpdate.subscribe(proc(update: AgentChatUpdate) =
+      {.cast(gcsafe).}: updates.add update)
+    let page = provider.listSessions("", 50)
+    peer.enqueue($requestForm(%1, 1))
+    provider.tick()
+    require updates.len == 1
+    let form = updates[0].message
+    check form.blocks[0].title.contains(provider.source)
+    waitFor sleepAsync(250)
+    check not page.finished()
+    check parseJson(peer.sent[0])["params"]["clientCapabilities"]["elicitation"]["form"] == %*{}
+    check waitFor(provider.respondToConnectionInteractionImpl(provider, form.id, form.blocks[0].id,
+      ChatInteractionResponse(formValues: %*{"name": "x"}))).error.code == "invalid-response"
+    require waitFor(provider.respondToConnectionInteractionImpl(provider, form.id, form.blocks[0].id,
+      ChatInteractionResponse(formValues: %*{"name": "Nev", "includeTests": false}))).isOk
+    let reply = parseJson(peer.sent[^1])
+    check reply["id"].getInt() == 1
+    check reply["result"]["action"].getStr() == "accept"
+    check reply["result"]["content"]["includeTests"].getBool() == false
+    check updates[^1].kind == ChatMessageRemoved
+    peer.enqueue(initOk)
+    provider.tick()
+    peer.enqueue("""{"jsonrpc":"2.0","id":2,"result":{"sessions":[]}}""")
+    require waitFor(page).isOk
+    provider.shutdownImpl(provider)
+
+  test "only the owning request timeout pauses while multiple forms are pending":
+    let (provider, peer) = fixture(@[initOk])
+    require waitFor(provider.ensureInitialized()).isOk
+    provider.timeoutSeconds = 0.12
+    var updates: seq[AgentChatUpdate]
+    discard provider.onConnectionUpdate.subscribe(proc(update: AgentChatUpdate) =
+      {.cast(gcsafe).}: updates.add update)
+    let first = provider.request("first", %*{})
+    let second = provider.request("second", %*{})
+    peer.enqueue($requestForm(%"a", 2))
+    peer.enqueue($requestForm(%"b", 2))
+    provider.tick()
+    require updates.len == 2
+    waitFor sleepAsync(200)
+    check not first.finished()
+    check second.finished()
+    check second.read().error.code == "timeout"
+    let a = updates[0].message
+    let b = updates[1].message
+    require waitFor(provider.respondToConnectionInteractionImpl(provider, a.id, a.blocks[0].id,
+      ChatInteractionResponse(rejected: true))).isOk
+    waitFor sleepAsync(160)
+    check not first.finished()
+    require waitFor(provider.respondToConnectionInteractionImpl(provider, b.id, b.blocks[0].id,
+      ChatInteractionResponse(cancelled: true))).isOk
+    peer.enqueue("""{"jsonrpc":"2.0","id":2,"result":{"ok":true}}""")
+    require waitFor(first).isOk
+    provider.shutdownImpl(provider)
+
+  test "completion invalidates a queued response and cancels outstanding forms once":
+    let (provider, peer) = fixture(@[initOk])
+    require waitFor(provider.ensureInitialized()).isOk
+    var updates: seq[AgentChatUpdate]
+    discard provider.onConnectionUpdate.subscribe(proc(update: AgentChatUpdate) =
+      {.cast(gcsafe).}: updates.add update)
+    let pending = provider.request("operation", %*{})
+    peer.enqueue($requestForm(%"form", 2))
+    provider.tick()
+    require updates.len == 1
+    let form = updates[0].message
+    peer.blockNext = true
+    let blocker = provider.sendMessage(%*{"jsonrpc": "2.0", "method": "test/block"})
+    let decision = provider.respondToConnectionInteractionImpl(provider, form.id, form.blocks[0].id,
+      ChatInteractionResponse(formValues: %*{"name": "Nev"}))
+    peer.enqueue("""{"jsonrpc":"2.0","id":2,"result":{}}""")
+    provider.tick()
+    require pending.finished()
+    peer.blocked.complete()
+    require waitFor(blocker).isOk
+    check waitFor(decision).error.code == "cancelled"
+    provider.tick()
+    var replies = 0
+    for data in peer.sent:
+      let wire = parseJson(data)
+      if wire{"id"} == %"form":
+        inc replies
+        check wire["result"]["action"].getStr() == "cancel"
+    check replies == 1
+    check updates[^1].kind == ChatMessageRemoved
+    provider.shutdownImpl(provider)
+
+  test "unknown scope and agent cancellation do not affect other pending requests":
+    let (provider, peer) = fixture(@[initOk])
+    require waitFor(provider.ensureInitialized()).isOk
+    let first = provider.request("first", %*{})
+    let second = provider.request("second", %*{})
+    peer.enqueue($requestForm(%"unknown", 999))
+    peer.enqueue($requestForm(%"form", 2))
+    provider.tick()
+    check parseJson(peer.sent[^1])["error"]["code"].getInt() == -32602
+    peer.enqueue("""{"jsonrpc":"2.0","method":"$/cancel_request","params":{"id":"form"}}""")
+    provider.tick()
+    check parseJson(peer.sent[^1])["error"]["code"].getInt() == -32800
+    check not first.finished()
+    check not second.finished()
+    peer.enqueue("""{"jsonrpc":"2.0","id":2,"result":{}}""")
+    peer.enqueue("""{"jsonrpc":"2.0","id":3,"result":{}}""")
+    require waitFor(first).isOk
+    require waitFor(second).isOk
+    provider.shutdownImpl(provider)
+
+  test "connection forms are removed on disconnect and session requests cannot use request scope":
+    let (provider, peer) = fixture(@[initWithLoad, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    var updates: seq[AgentChatUpdate]
+    discard provider.onConnectionUpdate.subscribe(proc(update: AgentChatUpdate) =
+      {.cast(gcsafe).}: updates.add update)
+    let prompt = provider.sendPrompt(session, "test")
+    peer.enqueue($requestForm(%"wrong-scope", 3))
+    provider.tick()
+    check parseJson(peer.sent[^1])["error"]["code"].getInt() == -32602
+    let pending = provider.request("connection", %*{})
+    peer.enqueue($requestForm(%"connection", 4))
+    provider.tick()
+    require updates.len == 1
+    provider.disconnect()
+    check updates[^1].kind == ChatMessageRemoved
+    check updates[^1].messageId == updates[0].message.id
+    check waitFor(prompt).isErr
+    check waitFor(pending).isErr
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
+suite "ACP session form handling":
+  test "session forms during loading are actionable and pause the load timeout":
+    let (provider, peer) = fixture(@[initWithLoad])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.timeoutSeconds = 0.1
+    provider.attachSessionImpl(provider, session)
+    var updates: seq[AgentChatUpdate]
+    discard provider.onUpdate.subscribe(proc(update: AgentChatUpdate) =
+      {.cast(gcsafe).}: updates.add update)
+    let loading = provider.loadSession(session)
+    peer.enqueue($formRequest(%"during-load"))
+    provider.tick()
+    require updates.len == 1
+    let item = updates[0].message
+    waitFor sleepAsync(250)
+    check not loading.finished()
+    require waitFor(provider.respondToInteraction(session, item.id, item.blocks[0].id,
+      ChatInteractionResponse(rejected: true))).isOk
+    check parseJson(peer.sent[^1])["result"]["action"].getStr() == "decline"
+    peer.enqueue("""{"jsonrpc":"2.0","id":2,"result":{}}""")
+    let loaded = waitFor(loading)
+    require loaded.isOk
+    check loaded.value.messages.len == 0
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
+  test "forms share snapshots with permissions and validate before responding":
+    let (provider, peer) = fixture(@[initWithLoad, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    let prompt = provider.sendPrompt(session, "test")
+    peer.enqueue(permissionRequest(%"permission"))
+    provider.tick()
+    require waitFor(provider.receiveSessionForm(formRequest(%42))).isOk
+    peer.enqueue(update("agent_message_chunk", %*{"content": {"type": "text", "text": "working"}}))
+    provider.tick()
+    let messages = waitFor(provider.loadSession(session)).value.messages
+    require messages.len == 4
+    check messages[^2].blocks[0].isForm == false
+    let form = messages[^1]
+    check form.blocks[0].isForm and form.blocks[0].overlay
+    check form.blocks[0].title.contains(provider.source)
+    let blockId = form.blocks[0].id
+    check waitFor(provider.respondToInteraction(session, form.id, blockId,
+      ChatInteractionResponse(formValues: %*{"name": "x"}))).error.code == "invalid-response"
+    check waitFor(provider.respondToInteraction(session, form.id, blockId,
+      ChatInteractionResponse(cancelled: true, rejected: true))).error.code == "invalid-response"
+    require waitFor(provider.respondToInteraction(session, form.id, blockId,
+      ChatInteractionResponse(formValues: %*{"name": "Nev", "includeTests": false}))).isOk
+    let reply = parseJson(peer.sent[^1])
+    check reply["id"].getInt() == 42
+    check reply["result"]["action"].getStr() == "accept"
+    check reply["result"]["content"] == %*{"name": "Nev", "includeTests": false}
+    check waitFor(provider.respondToInteraction(session, form.id, blockId,
+      ChatInteractionResponse(rejected: true))).error.code == "unknown-permission"
+    check waitFor(provider.loadSession(session)).value.messages[^1].id == messages[^2].id
+    require waitFor(provider.cancelTurn(session)).isOk
+    peer.enqueue("""{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}""")
+    require waitFor(prompt).isOk
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
+  test "decline, user cancellation and malformed requests use distinct replies":
+    let (provider, peer) = fixture(@[initWithLoad, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    for rejected in [true, false]:
+      let id = if rejected: "declined" else: "dismissed"
+      require waitFor(provider.receiveSessionForm(formRequest(%id))).isOk
+      let item = waitFor(provider.loadSession(session)).value.messages[^1]
+      require waitFor(provider.respondToInteraction(session, item.id, item.blocks[0].id,
+        ChatInteractionResponse(rejected: rejected, cancelled: not rejected))).isOk
+      let reply = parseJson(peer.sent[^1])
+      check reply["id"].getStr() == id
+      check reply["result"]["action"].getStr() == (if rejected: "decline" else: "cancel")
+    let malformed = formRequest(%"invalid")
+    malformed["params"]["requestedSchema"]["properties"]["name"]["pattern"] = %"a+"
+    require waitFor(provider.receiveSessionForm(malformed)).isOk
+    check parseJson(peer.sent[^1])["error"]["code"].getInt() == -32602
+    require waitFor(provider.receiveSessionForm(formRequest(%"unknown", "other"))).isOk
+    check parseJson(peer.sent[^1])["error"]["code"].getInt() == -32002
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
+  test "agent and turn cancellation remove forms without affecting another session":
+    let (provider, peer) = fixture(@[initWithLoad, """{"jsonrpc":"2.0","id":2,"result":{}}""",
+      """{"jsonrpc":"2.0","id":3,"result":{}}"""])
+    let first = AgentChatSessionRef(sessionId: "first", location: firstCwd)
+    let second = AgentChatSessionRef(sessionId: "second", location: secondCwd)
+    provider.attachSessionImpl(provider, first)
+    provider.attachSessionImpl(provider, second)
+    require waitFor(provider.loadSession(first)).isOk
+    require waitFor(provider.loadSession(second)).isOk
+    let prompt = provider.sendPrompt(first, "test")
+    require waitFor(provider.receiveSessionForm(formRequest(%"agent", "first"))).isOk
+    require waitFor(provider.receiveSessionForm(formRequest(%"turn", "first"))).isOk
+    require waitFor(provider.receiveSessionForm(formRequest(%"other", "second"))).isOk
+    peer.enqueue("""{"jsonrpc":"2.0","method":"$/cancel_request","params":{"id":"agent"}}""")
+    provider.tick()
+    check parseJson(peer.sent[^1])["error"]["code"].getInt() == -32800
+    require waitFor(provider.cancelTurn(first)).isOk
+    check parseJson(peer.sent[^1])["result"]["action"].getStr() == "cancel"
+    check waitFor(provider.loadSession(second)).value.messages.len == 1
+    peer.enqueue("""{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled"}}""")
+    require waitFor(prompt).isOk
+    let item = waitFor(provider.loadSession(second)).value.messages[0]
+    require waitFor(provider.respondToInteraction(second, item.id, item.blocks[0].id,
+      ChatInteractionResponse(rejected: true))).isOk
+    provider.detachSessionImpl(provider, first)
+    provider.detachSessionImpl(provider, second)
+    provider.shutdownImpl(provider)
+
+  test "detach invalidates queued submissions and cancels all forms":
+    let (provider, peer) = fixture(@[initWithLoad, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    require waitFor(provider.receiveSessionForm(formRequest(%"one"))).isOk
+    require waitFor(provider.receiveSessionForm(formRequest(%"two"))).isOk
+    let items = waitFor(provider.loadSession(session)).value.messages
+    peer.blockNext = true
+    let blocker = provider.sendMessage(%*{"jsonrpc": "2.0", "method": "test/block"})
+    let response = provider.respondToInteraction(session, items[1].id, items[1].blocks[0].id,
+      ChatInteractionResponse(formValues: %*{"name": "Nev"}))
+    provider.detachSessionImpl(provider, session)
+    provider.attachSessionImpl(provider, session)
+    peer.blocked.complete()
+    require waitFor(blocker).isOk
+    check waitFor(response).error.code == "cancelled"
+    provider.tick()
+    check waitFor(provider.loadSession(session)).value.messages.len == 0
+    var cancelled = 0
+    for line in peer.sent:
+      let wire = parseJson(line)
+      if wire{"result", "action"} != nil:
+        check wire["result"]["action"].getStr() == "cancel"
+        inc cancelled
+    check cancelled == 2
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
+  test "agent cancellation invalidates a queued form response":
+    let (provider, peer) = fixture(@[initWithLoad, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    require waitFor(provider.receiveSessionForm(formRequest(%"form"))).isOk
+    let item = waitFor(provider.loadSession(session)).value.messages[0]
+    peer.blockNext = true
+    let blocker = provider.sendMessage(%*{"jsonrpc": "2.0", "method": "test/block"})
+    let response = provider.respondToInteraction(session, item.id, item.blocks[0].id,
+      ChatInteractionResponse(formValues: %*{"name": "Nev"}))
+    peer.enqueue("""{"jsonrpc":"2.0","method":"$/cancel_request","params":{"id":"form"}}""")
+    provider.tick()
+    peer.blocked.complete()
+    require waitFor(blocker).isOk
+    check waitFor(response).error.code == "cancelled"
+    provider.tick()
+    check parseJson(peer.sent[^1])["error"]["code"].getInt() == -32800
+    check waitFor(provider.loadSession(session)).value.messages.len == 0
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
+  test "duplicate IDs and disconnect leave no actionable form":
+    let (provider, peer) = fixture(@[initWithLoad, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    var updates: seq[AgentChatUpdate]
+    discard provider.onUpdate.subscribe(proc(update: AgentChatUpdate) =
+      {.cast(gcsafe).}: updates.add update)
+    require waitFor(provider.receiveSessionForm(formRequest(%7))).isOk
+    let item = waitFor(provider.loadSession(session)).value.messages[0]
+    check waitFor(provider.receiveSessionForm(formRequest(%7))).error.code == "invalid-response"
+    provider.aliveImpl = proc(self: AcpProvider): bool = false
+    provider.tick()
+    check updates.anyIt(it.kind == ChatMessageRemoved and it.messageId == item.id)
+    check waitFor(provider.respondToInteraction(session, item.id, item.blocks[0].id,
+      ChatInteractionResponse(rejected: true))).error.code == "disconnected"
+    provider.detachSessionImpl(provider, session)
     provider.shutdownImpl(provider)
 
 suite "ACP cancellation and permissions":
@@ -1003,6 +1756,8 @@ suite "ACP cancellation and permissions":
     let blockId = interaction.blocks[0].id
     check waitFor(provider.respondToInteraction(session, interaction.id, blockId,
       ChatInteractionResponse(choiceId: "unknown"))).error.code == "invalid-response"
+    check waitFor(provider.respondToInteraction(session, interaction.id, blockId,
+      ChatInteractionResponse(choiceId: "deny", formValues: %*{}))).error.code == "invalid-response"
     check peer.sent.len == 3
     provider.detachSessionImpl(provider, session)
     require waitFor(provider.respondToInteraction(session, interaction.id, blockId,
@@ -1064,9 +1819,11 @@ suite "ACP cancellation and permissions":
     provider.attachSessionImpl(provider, second)
     require waitFor(provider.loadSession(first)).isOk
     require waitFor(provider.loadSession(second)).isOk
+    peer.blockNext = true
     let running = provider.sendPrompt(first, "one")
     let queued = provider.sendPrompt(second, "two")
     require waitFor(provider.cancelTurn(second)).isOk
+    peer.blocked.complete()
     require waitFor(queued).isOk
     check peer.sent.len == 4
     peer.enqueue("""{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}""")
@@ -1191,3 +1948,75 @@ suite "ACP cancellation and permissions":
     check waitFor(prompt).error.code == "disconnected"
     provider.detachSessionImpl(provider, session)
     provider.shutdownImpl(provider)
+
+if getEnv("NEV_ACP_LIVE_SMOKE") == "1":
+  suite "ACP live smoke":
+    test "two sessions overlap, cancel, and handle a permission":
+      let cwd = getEnv("NEV_ACP_SMOKE_CWD")
+      require cwd.len > 0 and cwd.isAbsolute and dirExists(cwd)
+      let provider = newAcpProvider(AcpProviderConfig(instanceId: "live-smoke",
+        source: "Live smoke", command: getEnv("NEV_COPILOT_CLI_PATH", "copilot"),
+        args: @["--acp", "--stdio"]))
+      defer: provider.shutdownImpl(provider)
+      let firstCreated = waitFor(provider.createSession(cwd))
+      require firstCreated.isOk
+      let secondCreated = waitFor(provider.createSession(cwd))
+      require secondCreated.isOk
+      let first = AgentChatSessionRef(sessionId: firstCreated.value.id, location: cwd)
+      let second = AgentChatSessionRef(sessionId: secondCreated.value.id, location: cwd)
+      provider.attachSessionImpl(provider, first)
+      provider.attachSessionImpl(provider, second)
+      let one = provider.sendPrompt(first, "Write the numbers from 1 through 1000.")
+      let two = provider.sendPrompt(second,
+        "Use your shell tool to run echo NEV_ACP_SMOKE without changing files, then report the result.")
+      var firstProgressWhileBoth = false
+      var secondProgressWhileBoth = false
+      discard provider.onUpdate.subscribe(proc(update: AgentChatUpdate) =
+        {.cast(gcsafe).}:
+          if not one.finished() and not two.finished() and
+              update.kind in {ChatMessageInserted, ChatMessageUpdated} and
+              update.message.role in {Assistant, System}:
+            if update.sessionId == first.sessionId:
+              firstProgressWhileBoth = true
+            elif update.sessionId == second.sessionId:
+              secondProgressWhileBoth = true)
+      check not one.finished() and not two.finished()
+      let started = epochTime()
+      var cancelled = false
+      var permissionSeen = false
+      while epochTime() - started < 90 and (not one.finished() or not two.finished()):
+        if not cancelled and epochTime() - started >= 6 and not one.finished():
+          let result = waitFor(provider.cancelTurn(first))
+          cancelled = result.isOk
+        let state = provider.snapshots.getOrDefault(second.sessionId)
+        if state != nil and state.permissions.len > 0 and not permissionSeen:
+          permissionSeen = true
+          let permission = state.permissions[0]
+          for choice in permission.message.blocks[0].choices:
+            if choice.label.startsWith("Reject"):
+              let result = waitFor(provider.respondToInteraction(second, permission.message.id,
+                permission.message.blocks[0].id, ChatInteractionResponse(choiceId: choice.id)))
+              check result.isOk
+              break
+        try:
+          waitFor sleepAsync(50)
+        except CancelledError:
+          raiseAssert("Live smoke wait was cancelled")
+      echo "Live smoke: cancel sent=", cancelled, ", permission received=", permissionSeen,
+        ", first completed=", one.finished(), ", second completed=", two.finished(),
+        ", first progress while both pending=", firstProgressWhileBoth,
+        ", second progress while both pending=", secondProgressWhileBoth
+      check cancelled
+      check permissionSeen
+      check one.finished()
+      check two.finished()
+      if one.finished():
+        let outcome = waitFor(one)
+        if outcome.isErr:
+          echo "First prompt error: ", outcome.error.code, " ", outcome.error.message
+        check outcome.isOk
+      if two.finished():
+        let outcome = waitFor(two)
+        if outcome.isErr:
+          echo "Second prompt error: ", outcome.error.code, " ", outcome.error.message
+        check outcome.isOk

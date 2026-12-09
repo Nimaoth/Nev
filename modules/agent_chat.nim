@@ -75,6 +75,7 @@ type
     requiresStart*, autoStart*, started*: bool
     isStartedImpl*: proc(self: AgentChatProvider): bool {.gcsafe, raises: [].}
     onUpdate*: Event[AgentChatUpdate]
+    onConnectionUpdate*: Event[AgentChatUpdate]
     listSessionsImpl*: proc(self: AgentChatProvider, cursor: string, limit: int):
       Future[Result[AgentChatSessionPage, AgentChatError]] {.gcsafe, raises: [].}
     createSessionImpl*: proc(self: AgentChatProvider, location: string):
@@ -89,6 +90,9 @@ type
       session: AgentChatSessionRef, messageId, blockId: string,
       response: ChatInteractionResponse): Future[Result[void, AgentChatError]]
       {.gcsafe, raises: [].}
+    respondToConnectionInteractionImpl*: proc(self: AgentChatProvider,
+      messageId, blockId: string, response: ChatInteractionResponse):
+      Future[Result[void, AgentChatError]] {.gcsafe, raises: [].}
     setModelImpl*: proc(self: AgentChatProvider, session: AgentChatSessionRef,
       modelId: string): Future[Result[void, AgentChatError]] {.gcsafe, raises: [].}
     forkSessionImpl*: proc(self: AgentChatProvider, session: AgentChatSessionRef,
@@ -126,11 +130,17 @@ type
     snapshotLoading: bool
     lastRevision: uint64
     queuedUpdates: seq[AgentChatUpdate]
+    earlyInteractions: Table[string, bool]
 
   SessionCreation = ref object
     view: ChatHistoryView
     provider: AgentChatProvider
     active: bool
+
+  ConnectionInteraction = object
+    provider: AgentChatProvider
+    originalId: string
+    message: ChatMessage
 
   AgentChatService = ref object of DynamicService
     providers: seq[AgentChatProvider]
@@ -141,6 +151,11 @@ type
     nextRefreshGeneration: uint64
     pendingRestores: Table[int32, ChatHistoryView]
     restoreListener: Id
+    views: seq[ChatHistoryView]
+    interactionView: ChatHistoryView
+    connectionInteractions: seq[ConnectionInteraction]
+    connectionSubscriptions: Table[string, Id]
+    nextConnectionInteractionId: uint64
 
 {.push modrtl, gcsafe, raises: [].}
 proc agentChatRegisterProvider(provider: AgentChatProvider): bool
@@ -208,6 +223,9 @@ proc respondToInteraction*(provider: AgentChatProvider,
 proc publishUpdate*(provider: AgentChatProvider, update: AgentChatUpdate) =
   provider.onUpdate.invoke(update)
 
+proc publishConnectionUpdate*(provider: AgentChatProvider, update: AgentChatUpdate) =
+  provider.onConnectionUpdate.invoke(update)
+
 proc registerProvider*(provider: AgentChatProvider): bool =
   agentChatRegisterProvider(provider)
 
@@ -241,6 +259,81 @@ when implModule:
     for provider in self.providers:
       if provider.instanceId == instanceId:
         return provider
+
+  proc syncConnectionInteractions(self: AgentChatService) =
+    let layout = getService(LayoutService)
+    if self.interactionView != nil and layout.isSome and
+        not layout.get.isViewVisible(self.interactionView):
+      self.interactionView.setConnectionInteractions(@[])
+      self.interactionView = nil
+      for view in self.views:
+        view.markDirty()
+    if self.interactionView == nil:
+      return
+    var messages: seq[ChatMessage]
+    for interaction in self.connectionInteractions:
+      messages.add interaction.message
+    self.interactionView.setConnectionInteractions(messages)
+
+  proc setupChatView(self: AgentChatService, view: ChatHistoryView)
+
+  proc connectionViewRendered(self: AgentChatService, view: ChatHistoryView) =
+    if view notin self.views:
+      self.setupChatView(view)
+    if self.interactionView != nil and self.interactionView != view:
+      let layout = getService(LayoutService)
+      if layout.isSome and not layout.get.isViewVisible(self.interactionView):
+        self.interactionView.setConnectionInteractions(@[])
+        self.interactionView = nil
+    if self.interactionView == nil:
+      self.interactionView = view
+      self.syncConnectionInteractions()
+
+  proc receiveConnectionUpdate(self: AgentChatService, provider: AgentChatProvider,
+      update: AgentChatUpdate) =
+    case update.kind
+    of ChatMessageInserted:
+      for item in self.connectionInteractions:
+        if item.provider == provider and item.originalId == update.message.id:
+          log lvlError, "Duplicate connection interaction: ", update.message.id
+          return
+      inc self.nextConnectionInteractionId
+      var message = update.message
+      let originalId = message.id
+      message.id = "connection-interaction-" & $self.nextConnectionInteractionId
+      self.connectionInteractions.add ConnectionInteraction(provider: provider,
+        originalId: originalId, message: message)
+    of ChatMessageRemoved:
+      for index, item in self.connectionInteractions:
+        if item.provider == provider and item.originalId == update.messageId:
+          self.connectionInteractions.delete(index)
+          self.syncConnectionInteractions()
+          return
+      return
+    else:
+      log lvlError, "Unsupported connection interaction update"
+      return
+    self.syncConnectionInteractions()
+
+  proc respondToConnectionAsync(self: AgentChatService, view: ChatHistoryView,
+      messageId, blockId: string, response: ChatInteractionResponse) {.async: (raises: []).} =
+    for item in self.connectionInteractions:
+      if item.message.id == messageId:
+        if item.provider.respondToConnectionInteractionImpl == nil:
+          view.setPresentationStatus(ChatFailed, "Connection interaction is not supported.")
+          return
+        let provider = item.provider
+        var outcome: Result[void, AgentChatError]
+        try:
+          outcome = await provider.respondToConnectionInteractionImpl(provider,
+            item.originalId, blockId, response)
+        except CatchableError as error:
+          outcome = Result[void, AgentChatError].err(
+            AgentChatError(code: "provider-exception", message: error.msg))
+        if outcome.isErr and self.interactionView == view:
+          view.setPresentationStatus(ChatFailed, outcome.error.message)
+        return
+    log lvlWarn, "Connection interaction is no longer pending: ", messageId
 
   proc encodePart(value: string): string =
     $value.len & ":" & value
@@ -475,6 +568,13 @@ when implModule:
     if not binding.active or update.sessionId != binding.session.sessionId:
       return
     if not binding.snapshotReady:
+      if update.kind == ChatMessageInserted and update.message.blocks.len > 0 and
+          update.message.blocks[0].kind == Interaction and update.message.blocks[0].overlay:
+        if binding.view.insertMessage(update.message):
+          binding.earlyInteractions[update.message.id] = true
+      elif update.kind == ChatMessageRemoved and binding.earlyInteractions.hasKey(update.messageId):
+        discard binding.view.removeMessage(update.messageId)
+        binding.earlyInteractions.del(update.messageId)
       binding.queuedUpdates.add update
       if not binding.snapshotLoading:
         binding.snapshotLoading = true
@@ -521,6 +621,7 @@ when implModule:
     else:
       binding.view.setMessages(snapshot.messages)
     binding.lastRevision = snapshot.revision
+    binding.earlyInteractions.clear()
     binding.snapshotReady = true
     binding.view.setPresentationStatus(ChatReady, snapshot.status)
     binding.view.setActivity(snapshot.activity)
@@ -664,7 +765,16 @@ when implModule:
     for binding in self.bindings:
       if binding.view == view and binding.active:
         return
+    if view notin self.views:
+      self.views.add view
     view.managedByAgentChat = true
+    view.onRendered = proc(v: ChatHistoryView) {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        self.connectionViewRendered(v)
+    view.onConnectionInteractionResponded = proc(v: ChatHistoryView,
+        messageId, blockId: string, response: ChatInteractionResponse) {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        asyncSpawn self.respondToConnectionAsync(v, messageId, blockId, response)
     view.setCancelAvailable(false)
     self.setPromptSubmission(view, false)
     view.setPresentationStatus(ChatDisconnected, "Choose a session to begin.")
@@ -727,7 +837,13 @@ when implModule:
             break
     view.closeImpl = proc(base: View) {.gcsafe, raises: [].} =
       {.cast(gcsafe).}:
-        self.unbindView(base.ChatHistoryView)
+        let closed = base.ChatHistoryView
+        self.unbindView(closed)
+        self.views.keepItIf(it != closed)
+        if self.interactionView == closed:
+          self.interactionView = nil
+          for candidate in self.views:
+            candidate.markDirty()
     if view.sessionIdentity.providerId.len == 0:
       view.showSessionList()
     else:
@@ -856,7 +972,12 @@ when implModule:
       log lvlError, "Duplicate agent chat provider instance ID: ", provider.instanceId
       return false
     provider.onUpdate = initEvent[AgentChatUpdate]()
+    provider.onConnectionUpdate = initEvent[AgentChatUpdate]()
     self.providers.add provider
+    self.connectionSubscriptions[provider.instanceId] =
+      provider.onConnectionUpdate.subscribe(proc(update: AgentChatUpdate) =
+        {.cast(gcsafe).}:
+          self.receiveConnectionUpdate(provider, update))
     var lists: seq[ChatHistoryView]
     for state in self.sessionLists.values:
       lists.add state.view
@@ -891,6 +1012,11 @@ when implModule:
         inc index
     if provider.shutdownImpl != nil:
       provider.shutdownImpl(provider)
+    if self.connectionSubscriptions.hasKey(instanceId):
+      provider.onConnectionUpdate.unsubscribe(self.connectionSubscriptions[instanceId])
+      self.connectionSubscriptions.del(instanceId)
+    self.connectionInteractions.keepItIf(it.provider != provider)
+    self.syncConnectionInteractions()
     self.providers.keepItIf(it != provider)
     var lists: seq[ChatHistoryView]
     for state in self.sessionLists.values:
@@ -1018,6 +1144,9 @@ when implModule:
         for provider in gAgentChatService.providers:
           if provider.shutdownImpl != nil:
             provider.shutdownImpl(provider)
+          if gAgentChatService.connectionSubscriptions.hasKey(provider.instanceId):
+            provider.onConnectionUpdate.unsubscribe(
+              gAgentChatService.connectionSubscriptions[provider.instanceId])
         for binding in gAgentChatService.bindings:
           binding.active = false
           binding.provider.onUpdate.unsubscribe(binding.subscription)

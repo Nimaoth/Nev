@@ -1,5 +1,5 @@
 #use agent_chat chat_history
-import std/[os, random, tables, times]
+import std/[json, options, os, random, strutils, tables, times]
 import results
 import agent_chat, chat_history
 import misc/custom_async
@@ -27,6 +27,7 @@ type
     streamOffset: int
     lastChunkAt: float
     queuedStreams: seq[DemoStream]
+    pendingInteractions: seq[string]
 
   DemoChatProvider = ref object of AgentChatProvider
     conversation: DemoConversation
@@ -34,8 +35,8 @@ type
     nextSessionId: int
     rng: Rand
 
-const
-  thinkingExamples = [
+proc thinkingExamples(): array[5, ChatBlock] =
+  [
     ChatBlock(kind: Text, title: "Considering the request", isThinking: true,
       text: "Breaking the request into smaller pieces and deciding what to show next."),
     ChatBlock(kind: Output, title: "Planning the response", isThinking: true,
@@ -47,6 +48,7 @@ const
     ChatBlock(kind: Output, title: "Reviewing the result", isThinking: true,
       text: "Demo review:\n  [ok] Clear structure\n  [ok] Useful examples\n  [ok] Ready to summarize")
   ]
+const
   markdownExamples = [
     """# A small Markdown tour
 
@@ -143,7 +145,8 @@ proc publishMessage(provider: DemoChatProvider, conversation: DemoConversation, 
     message: message))
 
 proc activity(conversation: DemoConversation): ChatActivity =
-  if conversation.activeStream.messageId.len > 0 or conversation.queuedStreams.len > 0:
+  if conversation.activeStream.messageId.len > 0 or conversation.queuedStreams.len > 0 or
+      conversation.pendingInteractions.len > 0:
     ChatActivityActive
   else:
     ChatActivityIdle
@@ -258,6 +261,52 @@ proc loadSession(provider: AgentChatProvider,
   ready(AgentChatSnapshot(messages: cloneMessages(conversation.messages),
     revision: conversation.revision, activity: conversation.activity))
 
+proc addDemoInteraction(provider: DemoChatProvider, conversation: DemoConversation, form: bool) =
+  let id = conversation.nextIdentity("demo-interaction-")
+  var content = ChatBlock(id: id & "-block", kind: Interaction, overlay: true,
+    allowReject: true, allowCancel: true)
+  if form:
+    content.isForm = true
+    content.title = "Demo Agent: form"
+    content.text = "Choose how the demo should proceed. No work will be performed."
+    content.formFields = @[
+      ChatFormField(id: "name", label: "Project name", kind: FormText,
+        required: true, minLength: some(1), defaultValue: %"Example"),
+      ChatFormField(id: "strategy", label: "Strategy", kind: FormSelect, required: true,
+        choices: @[ChatInteractionChoice(id: "small", label: "Small changes"),
+          ChatInteractionChoice(id: "broad", label: "Broader changes")]),
+      ChatFormField(id: "tests", label: "Include tests", kind: FormBoolean,
+        required: true, defaultValue: %true),
+      ChatFormField(id: "iterations", label: "Iterations", kind: FormInteger,
+        minimum: some(1.0), maximum: some(10.0)),
+      ChatFormField(id: "confidence", label: "Confidence", kind: FormNumber,
+        minimum: some(0.0), maximum: some(1.0), defaultValue: %0.75),
+      ChatFormField(id: "topics", label: "Topics", kind: FormMultiSelect,
+        choices: @[ChatInteractionChoice(id: "ui", label: "UI"),
+          ChatInteractionChoice(id: "docs", label: "Documentation")])]
+  else:
+    content.title = "Demo Agent: permission"
+    content.text = "Allow the simulated operation? Nothing will be executed."
+    content.allowReject = false
+    content.choices = @[ChatInteractionChoice(id: "allow", label: "Allow once"),
+      ChatInteractionChoice(id: "deny", label: "Reject")]
+  conversation.pendingInteractions.add id
+  provider.publishMessage(conversation, ChatMessage(id: id, role: System,
+    author: "Demo Agent", blocks: @[content]))
+
+proc removeDemoInteraction(provider: DemoChatProvider, conversation: DemoConversation, id: string) =
+  for index, pending in conversation.pendingInteractions:
+    if pending == id:
+      conversation.pendingInteractions.delete(index)
+      break
+  for index, message in conversation.messages:
+    if message.id == id:
+      conversation.messages.delete(index)
+      inc conversation.revision
+      provider.publishUpdate(AgentChatUpdate(sessionId: conversation.conversationId,
+        revision: conversation.revision, kind: ChatMessageRemoved, messageId: id))
+      break
+
 proc sendPrompt(provider: AgentChatProvider, session: AgentChatSessionRef,
     prompt: string): AgentChatFuture[void] =
   let demo = provider.DemoChatProvider
@@ -268,6 +317,18 @@ proc sendPrompt(provider: AgentChatProvider, session: AgentChatSessionRef,
   let messageId = conversation.nextIdentity("demo-user-")
   demo.publishMessage(conversation, ChatMessage(id: messageId, role: User, author: "You",
     blocks: @[ChatBlock(id: messageId & "-text", kind: Text, text: prompt)]))
+  let command = prompt.strip().toLowerAscii()
+  if command in ["/form", "/permission", "/interactions"]:
+    let wasIdle = conversation.activity == ChatActivityIdle
+    if command in ["/form", "/interactions"]:
+      demo.addDemoInteraction(conversation, true)
+    if command in ["/permission", "/interactions"]:
+      demo.addDemoInteraction(conversation, false)
+    if wasIdle:
+      demo.publishActivity(conversation, ChatActivityActive)
+    demo.publishStatus(conversation, "Demo is waiting for a response.")
+    return readyVoid()
+  let thinkingExamples = thinkingExamples()
   for i in 0 ..< demo.rng.rand(2 .. 6):
     let content = thinkingExamples[demo.rng.rand(thinkingExamples.high)]
     demo.queueAssistant(content.text, conversation, content,
@@ -288,9 +349,56 @@ proc cancelTurn(provider: AgentChatProvider,
   conversation.activeStream = DemoStream()
   conversation.streamOffset = 0
   conversation.queuedStreams.setLen(0)
+  while conversation.pendingInteractions.len > 0:
+    demo.removeDemoInteraction(conversation, conversation.pendingInteractions[0])
   if wasActive:
     demo.publishActivity(conversation, ChatActivityIdle)
   demo.publishStatus(conversation, "Demo turn cancelled.")
+  readyVoid()
+
+proc respondToInteraction(provider: AgentChatProvider, session: AgentChatSessionRef,
+    messageId, blockId: string, response: ChatInteractionResponse): AgentChatFuture[void] =
+  let demo = provider.DemoChatProvider
+  let conversation = demo.findConversation(session)
+  if conversation == nil:
+    return toFuture(Result[void, AgentChatError].err(
+      AgentChatError(code: "not-found", message: "Demo session not found.")))
+  var content: ChatBlock
+  var found = false
+  if messageId in conversation.pendingInteractions:
+    for message in conversation.messages:
+      if message.id == messageId:
+        for item in message.blocks:
+          if item.id == blockId:
+            content = item
+            found = true
+            break
+  if not found:
+    return toFuture(Result[void, AgentChatError].err(
+      AgentChatError(code: "unknown-interaction", message: "Demo request is no longer available.")))
+  var valid = false
+  if response.rejected or response.cancelled:
+    valid = response.rejected != response.cancelled and response.formValues == nil and
+      response.choiceId.len == 0 and response.freeform.len == 0
+  elif content.isForm:
+    valid = response.formValues != nil and response.choiceId.len == 0 and
+      response.freeform.len == 0 and validateChatForm(content.formFields, response.formValues).len == 0
+  else:
+    valid = response.formValues == nil and response.freeform.len == 0
+    var foundChoice = false
+    for choice in content.choices:
+      if choice.id == response.choiceId:
+        foundChoice = true
+    valid = valid and foundChoice
+  if not valid:
+    return toFuture(Result[void, AgentChatError].err(
+      AgentChatError(code: "invalid-response", message: "Invalid demo interaction response.")))
+  demo.removeDemoInteraction(conversation, messageId)
+  if conversation.activity == ChatActivityIdle:
+    demo.publishActivity(conversation, ChatActivityIdle)
+  demo.publishStatus(conversation,
+    if conversation.pendingInteractions.len > 0: "Demo is waiting for a response."
+    else: "Demo response received.")
   readyVoid()
 
 proc attachSession(provider: AgentChatProvider, session: AgentChatSessionRef) =
@@ -314,7 +422,7 @@ proc tickConversation(demo: DemoChatProvider, conversation: DemoConversation,
 
   demo.startNextStream(conversation, now)
   if conversation.activeStream.messageId.len == 0 and
-      now >= conversation.nextAutonomousUpdate:
+      conversation.pendingInteractions.len == 0 and now >= conversation.nextAutonomousUpdate:
     demo.queueAssistant(
       "Live update: the demo provider is still connected and can stream changes.", conversation)
     conversation.nextAutonomousUpdate = now + 12.0
@@ -375,13 +483,15 @@ when implModule:
       instanceId: "nev-demo",
       source: "Demo",
       available: true,
-      capabilities: {ListSessions, CreateSession, LoadSession, SendPrompt, CancelTurn},
+      capabilities: {ListSessions, CreateSession, LoadSession, SendPrompt, CancelTurn,
+        RespondToInteraction},
       conversation: conversation,
       listSessionsImpl: listSessions,
       createSessionImpl: createSession,
       loadSessionImpl: loadSession,
       sendPromptImpl: sendPrompt,
       cancelTurnImpl: cancelTurn,
+      respondToInteractionImpl: respondToInteraction,
       attachSessionImpl: attachSession,
       detachSessionImpl: detachSession,
       tickImpl: tick,

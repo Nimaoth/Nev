@@ -70,6 +70,72 @@ proc interactiveProvider(): tuple[provider: AgentChatProvider,
   (provider, cancelled, answers)
 
 suite "Agent chat capability routing":
+  test "connection forms go to the first rendered view and their owning provider":
+    let service = AgentChatService()
+    let firstProvider = newAgentChatProvider("one", "First")
+    let secondProvider = newAgentChatProvider("two", "Second")
+    let answers = new(seq[string])
+    for provider in [firstProvider, secondProvider]:
+      provider.respondToConnectionInteractionImpl = proc(p: AgentChatProvider,
+          messageId, blockId: string, response: ChatInteractionResponse): AgentChatFuture[void] =
+        {.cast(gcsafe).}:
+          answers[].add p.instanceId & ":" & messageId & ":" & blockId
+        toFuture(Result[void, AgentChatError].ok())
+      require service.registerProviderImpl(provider)
+    let firstView = ChatHistoryView.new()
+    let secondView = ChatHistoryView.new()
+    service.setupChatView(firstView)
+    service.setupChatView(secondView)
+    let message = ChatMessage(id: "same", role: System,
+      blocks: @[ChatBlock(id: "form", kind: Interaction, isForm: true, overlay: true)])
+    firstProvider.publishConnectionUpdate(AgentChatUpdate(kind: ChatMessageInserted, message: message))
+    secondProvider.publishConnectionUpdate(AgentChatUpdate(kind: ChatMessageInserted, message: message))
+    check service.interactionView == nil
+    require service.connectionInteractions.len == 2
+    check service.connectionInteractions[0].message.id != service.connectionInteractions[1].message.id
+    secondView.onRendered(secondView)
+    firstView.onRendered(firstView)
+    check service.interactionView == secondView
+    secondView.onConnectionInteractionResponded(secondView,
+      service.connectionInteractions[1].message.id, "form", ChatInteractionResponse(rejected: true))
+    check answers[] == @["two:same:form"]
+    secondProvider.publishConnectionUpdate(AgentChatUpdate(kind: ChatMessageRemoved, messageId: "same"))
+    require service.connectionInteractions.len == 1
+    check service.connectionInteractions[0].provider == firstProvider
+    secondView.close()
+    check service.interactionView == nil
+    firstView.onRendered(firstView)
+    check service.interactionView == firstView
+    firstView.onConnectionInteractionResponded(firstView,
+      service.connectionInteractions[0].message.id, "form", ChatInteractionResponse(cancelled: true))
+    check answers[] == @["two:same:form", "one:same:form"]
+    firstView.close()
+
+  test "a copied managed view can become the first rendered interaction view":
+    let service = AgentChatService()
+    let provider = newAgentChatProvider("fixture", "Fixture")
+    let answers = new(seq[string])
+    provider.respondToConnectionInteractionImpl = proc(p: AgentChatProvider,
+        messageId, blockId: string, response: ChatInteractionResponse): AgentChatFuture[void] =
+      {.cast(gcsafe).}: answers[].add messageId
+      toFuture(Result[void, AgentChatError].ok())
+    require service.registerProviderImpl(provider)
+    let original = ChatHistoryView.new()
+    service.setupChatView(original)
+    let copied = original.copy().ChatHistoryView
+    provider.publishConnectionUpdate(AgentChatUpdate(kind: ChatMessageInserted,
+      message: ChatMessage(id: "form", role: System,
+        blocks: @[ChatBlock(id: "input", kind: Interaction, isForm: true, overlay: true)])))
+    copied.onRendered(copied)
+    check service.interactionView == copied
+    check copied in service.views
+    copied.onConnectionInteractionResponded(copied,
+      service.connectionInteractions[0].message.id, "input", ChatInteractionResponse(rejected: true))
+    check answers[] == @["form"]
+    copied.close()
+    check service.interactionView == nil
+    original.close()
+
   test "session view starts automatic providers and manually starts only the selected provider":
     let automatic = newAgentChatProvider("auto", "Automatic")
     let manual = newAgentChatProvider("manual", "Manual")
@@ -457,6 +523,83 @@ suite "Agent chat capability routing":
     require service.bindings.len == 1
     check service.bindings[0].lastRevision == 2
     check second.onPromptSubmitted == nil
+    service.unbindView(second)
+
+  test "session forms are actionable before their loading snapshot completes":
+    let fixture = pendingProvider()
+    let answers = new(int)
+    fixture.provider.respondToInteractionImpl = proc(provider: AgentChatProvider,
+        session: AgentChatSessionRef, messageId, blockId: string,
+        response: ChatInteractionResponse): AgentChatFuture[void] =
+      {.cast(gcsafe).}: inc answers[]
+      toFuture(Result[void, AgentChatError].ok())
+    let service = AgentChatService(providers: @[fixture.provider])
+    let history = ChatHistoryView.new()
+    service.setupChatView(history)
+    service.openSession(history, AgentChatSessionRef(providerId: "pending", sessionId: "session"))
+    fixture.provider.publishUpdate(AgentChatUpdate(sessionId: "session", revision: 1,
+      kind: ChatMessageInserted, message: ChatMessage(id: "form", role: System,
+        blocks: @[ChatBlock(id: "block", kind: Interaction, isForm: true, overlay: true)])))
+    check service.bindings[0].earlyInteractions.hasKey("form")
+    history.onInteractionResponded(history, "form", "block", ChatInteractionResponse(rejected: true))
+    check answers[] == 1
+    fixture.provider.publishUpdate(AgentChatUpdate(sessionId: "session", revision: 2,
+      kind: ChatMessageRemoved, messageId: "form"))
+    check not service.bindings[0].earlyInteractions.hasKey("form")
+    fixture.snapshot.complete(Result[AgentChatSnapshot, AgentChatError].ok(
+      AgentChatSnapshot(revision: 2)))
+    try:
+      waitFor sleepAsync(20)
+    except CancelledError:
+      raiseAssert("Test wait was cancelled")
+    check service.bindings[0].snapshotReady
+    check service.bindings[0].lastRevision == 2
+    history.close()
+
+  test "different session views submit and receive updates independently":
+    let provider = newAgentChatProvider("concurrent", "Concurrent fixture")
+    provider.capabilities = {LoadSession, SendPrompt}
+    provider.loadSessionImpl = emptySnapshot
+    let sent = new(seq[tuple[session, prompt: string]])
+    let firstPending = newFuture[Result[void, AgentChatError]]()
+    let secondPending = newFuture[Result[void, AgentChatError]]()
+    provider.sendPromptImpl = proc(provider: AgentChatProvider, session: AgentChatSessionRef,
+        prompt: string): AgentChatFuture[void] =
+      {.cast(gcsafe).}:
+        sent[].add (session.sessionId, prompt)
+        if session.sessionId == "first": firstPending else: secondPending
+    let service = AgentChatService(providers: @[provider])
+    let first = ChatHistoryView.new()
+    let second = ChatHistoryView.new()
+    service.openSession(first, AgentChatSessionRef(providerId: "concurrent", sessionId: "first"))
+    service.openSession(second, AgentChatSessionRef(providerId: "concurrent", sessionId: "second"))
+    require first.onPromptSubmitted != nil
+    require second.onPromptSubmitted != nil
+    first.onPromptSubmitted(first, "one")
+    second.onPromptSubmitted(second, "two")
+    check sent[] == @[("first", "one"), ("second", "two")]
+    provider.publishUpdate(AgentChatUpdate(sessionId: "second", revision: 1,
+      kind: ChatMessageInserted, message: ChatMessage(id: "m", role: Assistant,
+        blocks: @[ChatBlock(id: "b", kind: Text, text: "answer")])))
+    provider.publishUpdate(AgentChatUpdate(sessionId: "first", revision: 1,
+      kind: ChatActivityUpdated, activity: ChatActivityActive))
+    provider.publishUpdate(AgentChatUpdate(sessionId: "second", revision: 2,
+      kind: ChatStatusUpdated, presentationStatus: ChatReady, status: "Responding"))
+    check service.bindings[0].lastRevision == 1
+    check service.bindings[1].lastRevision == 2
+    firstPending.complete(Result[void, AgentChatError].err(
+      AgentChatError(code: "disconnected", message: "First disconnected")))
+    secondPending.complete(Result[void, AgentChatError].ok())
+    try:
+      waitFor sleepAsync(20)
+    except CancelledError:
+      raiseAssert("Test wait was cancelled")
+    check first.onPromptSubmitted == nil
+    check second.onPromptSubmitted != nil
+    provider.publishUpdate(AgentChatUpdate(sessionId: "second", revision: 3,
+      kind: ChatActivityUpdated, activity: ChatActivityIdle))
+    check service.bindings[1].lastRevision == 3
+    service.unbindView(first)
     service.unbindView(second)
 
   test "cancel and interaction callbacks route to the attached session":

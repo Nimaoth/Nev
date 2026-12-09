@@ -1,5 +1,6 @@
 #use layout command_service text_editor_component input_handler markdown_renderer
-import std/tables
+import std/[json, math, options, strutils, tables]
+from std/unicode import runeLen
 import service, view
 import input_handler/input_handler
 from nuigi import UiBuilder, UiImageId, UiNodeId
@@ -25,12 +26,29 @@ type
   ChatInteractionChoice* = object
     id*: string
     label*: string
+    description*: string
+
+  ChatFormFieldKind* = enum
+    FormText, FormNumber, FormInteger, FormBoolean, FormSelect, FormMultiSelect
+
+  ChatFormField* = object
+    id*, label*, description*: string
+    kind*: ChatFormFieldKind
+    required*: bool
+    choices*: seq[ChatInteractionChoice]
+    defaultValue*: JsonNode
+    minLength*, maxLength*, minItems*, maxItems*: Option[int]
+    minimum*, maximum*: Option[float64]
+
+  ChatFormError* = object
+    fieldId*, message*: string
 
   ChatInteractionResponse* = object
     choiceId*: string
     freeform*: string
     rejected*: bool
     cancelled*: bool
+    formValues*: JsonNode
 
   ChatBlock* = object
     id*: string ## Stable within its message; generated when omitted.
@@ -47,6 +65,8 @@ type
     premultipliedAlpha*: bool
     svgSource*: string ## Optional alternative to a borrowed image.
     choices*: seq[ChatInteractionChoice]
+    isForm*: bool
+    formFields*: seq[ChatFormField]
     allowFreeform*: bool
     allowReject*: bool
     allowCancel*: bool
@@ -129,8 +149,18 @@ type
   ChatStepTiming = object
     startedAt, finishedAt: float64
 
+  ChatFormFieldDraft = object
+    included: bool
+    value: JsonNode
+    text: string
+
+  ChatFormDraft = ref object
+    fields: Table[string, ChatFormFieldDraft]
+    errors: seq[ChatFormError]
+
   ChatHistoryView* = ref object of View
     messages: seq[ChatMessage]
+    connectionInteractions: seq[ChatMessage]
     rows: seq[ChatHistoryRow] ## content: -1 = prompt actions, -2 = run summary.
     thinkingRuns: seq[ChatThinkingRun]
     expandedRuns: Table[string, bool]
@@ -144,6 +174,9 @@ type
     draft: string
     expanded: Table[tuple[message, content: string], bool]
     interactionDrafts: Table[tuple[message, content: string], string]
+    formDrafts: Table[tuple[message, content: string], ChatFormDraft]
+    selectedOverlay: tuple[message, content: string]
+    selectedOverlayIndex: int
     showSessions: bool
     notice: string
     nextContentId: uint64
@@ -177,19 +210,127 @@ type
     onModelSelected*: ChatModelSelected
     modelMenuOpen: bool
     onInteractionResponded*: ChatInteractionResponded
+    onConnectionInteractionResponded*: ChatInteractionResponded
+    onRendered*: proc(view: ChatHistoryView) {.gcsafe, raises: [].}
     onForkRequested*: ChatPromptAction
     onRestoreCheckpointRequested*: ChatPromptAction
     selectionReference: string
     inputHandler: EventHandler
     promptNodeId: UiNodeId
+    interactionInputNodes: seq[UiNodeId]
+    interactionInputSessionList: bool
 
   ChatPromptAction* = proc(view: ChatHistoryView, messageIndex: int,
     message: ChatMessage) {.gcsafe, raises: [].}
     ## Called at the boundary immediately before the selected user prompt.
 
+proc compareIntegerToFloat(value: BiggestInt, bound: float64): int =
+  let rounded = value.float64
+  if rounded < bound:
+    return -1
+  if rounded > bound:
+    return 1
+  if bound >= 9223372036854775808.0:
+    return -1
+  if bound <= -9223372036854775808.0:
+    return if value == BiggestInt.low: 0 else: 1
+  let exactBound = BiggestInt(bound)
+  cmp(value, exactBound)
+
+proc validateChatForm*(fields: seq[ChatFormField], values: JsonNode): seq[ChatFormError] =
+  if values == nil or values.kind != JObject:
+    return @[ChatFormError(message: "Expected form values.")]
+  for field in fields:
+    let value = values{field.id}
+    var error = ""
+    if value == nil:
+      if field.required:
+        error = "This field is required."
+    else:
+      case field.kind
+      of FormText:
+        if value.kind != JString:
+          error = "Enter text."
+        else:
+          let length = value.getStr().runeLen
+          if field.minLength.isSome and length < field.minLength.get:
+            error = "Text is too short."
+          elif field.maxLength.isSome and length > field.maxLength.get:
+            error = "Text is too long."
+      of FormNumber, FormInteger:
+        if (field.kind == FormInteger and value.kind != JInt) or
+            (field.kind == FormNumber and value.kind notin {JInt, JFloat}):
+          error = if field.kind == FormInteger: "Enter a whole number." else: "Enter a number."
+        else:
+          let number = if value.kind == JInt: value.getBiggestInt().float64 else: value.getFloat()
+          if classify(number) in {fcNan, fcInf, fcNegInf}:
+            error = "Enter a finite number."
+          elif (field.minimum.isSome and classify(field.minimum.get) in {fcNan, fcInf, fcNegInf}) or
+              (field.maximum.isSome and classify(field.maximum.get) in {fcNan, fcInf, fcNegInf}):
+            error = "The numeric bounds are invalid."
+          elif field.minimum.isSome and
+              (if field.kind == FormInteger:
+                compareIntegerToFloat(value.getBiggestInt(), field.minimum.get) < 0
+              else: number < field.minimum.get):
+            error = "Value is below the minimum."
+          elif field.maximum.isSome and
+              (if field.kind == FormInteger:
+                compareIntegerToFloat(value.getBiggestInt(), field.maximum.get) > 0
+              else: number > field.maximum.get):
+            error = "Value is above the maximum."
+      of FormBoolean:
+        if value.kind != JBool:
+          error = "Choose yes or no."
+      of FormSelect:
+        var found = false
+        if value.kind == JString:
+          for choice in field.choices:
+            if choice.id == value.getStr():
+              found = true
+              break
+        if not found:
+          error = "Choose an available option."
+        else:
+          let length = value.getStr().runeLen
+          if field.minLength.isSome and length < field.minLength.get:
+            error = "Text is too short."
+          elif field.maxLength.isSome and length > field.maxLength.get:
+            error = "Text is too long."
+      of FormMultiSelect:
+        if value.kind != JArray:
+          error = "Choose available options."
+        else:
+          var seen = initTable[string, bool]()
+          for item in value:
+            var found = false
+            if item.kind == JString and not seen.hasKey(item.getStr()):
+              for choice in field.choices:
+                if choice.id == item.getStr():
+                  found = true
+                  seen[item.getStr()] = true
+                  break
+            if not found:
+              error = "Choose available options without duplicates."
+              break
+          if error.len == 0 and field.minItems.isSome and value.len < field.minItems.get:
+            error = "Choose more options."
+          elif error.len == 0 and field.maxItems.isSome and value.len > field.maxItems.get:
+            error = "Choose fewer options."
+    if error.len > 0:
+      result.add ChatFormError(fieldId: field.id, message: error)
+  for id, _ in values:
+    var found = false
+    for field in fields:
+      if field.id == id:
+        found = true
+        break
+    if not found:
+      result.add ChatFormError(fieldId: id, message: "Unknown field.")
+
 {.push rtl.}
 proc chatHistoryNew(): ChatHistoryView
 proc chatHistorySetMessages(self: ChatHistoryView, messages: seq[ChatMessage])
+proc chatHistorySetConnectionInteractions(self: ChatHistoryView, messages: seq[ChatMessage])
 proc chatHistorySyncMessages(self: ChatHistoryView, messages: seq[ChatMessage])
 proc chatHistoryAppendMessage(self: ChatHistoryView, message: ChatMessage)
 proc chatHistoryInsertMessage(self: ChatHistoryView, message: ChatMessage,
@@ -224,6 +365,9 @@ proc new*(_: typedesc[ChatHistoryView]): ChatHistoryView =
 proc setMessages*(self: ChatHistoryView, messages: seq[ChatMessage]) =
   ## Replaces the history and scrolls to the latest content.
   chatHistorySetMessages(self, messages)
+
+proc setConnectionInteractions*(self: ChatHistoryView, messages: seq[ChatMessage]) =
+  chatHistorySetConnectionInteractions(self, messages)
 
 proc syncMessages*(self: ChatHistoryView, messages: seq[ChatMessage]) =
   ## Applies a snapshot, following the end or retaining the visible stable row anchor.
@@ -562,15 +706,19 @@ when implModule:
     self.collectRows()
     var activeExpansion = initTable[tuple[message, content: string], bool]()
     var activeDrafts = initTable[tuple[message, content: string], string]()
-    for message in self.messages:
+    var activeFormDrafts = initTable[tuple[message, content: string], ChatFormDraft]()
+    for message in self.messages & self.connectionInteractions:
       for content in message.blocks:
         let key = (message.id, content.id)
         if self.expanded.hasKey(key):
           activeExpansion[key] = self.expanded[key]
         if self.interactionDrafts.hasKey(key):
           activeDrafts[key] = self.interactionDrafts[key]
+        if self.formDrafts.hasKey(key) and content.isForm:
+          activeFormDrafts[key] = self.formDrafts[key]
     self.expanded = activeExpansion
     self.interactionDrafts = activeDrafts
+    self.formDrafts = activeFormDrafts
     if self.list != nil:
       self.list.clearMeasuredHeights()
       var target = min(max(anchor.position.itemIndex, 0), max(0, self.rows.high))
@@ -622,7 +770,19 @@ when implModule:
     self.runTimings.clear()
     self.expandedRuns.clear()
     self.thinkingRuns.setLen(0)
-    self.interactionDrafts.clear()
+    var interactionDrafts = initTable[tuple[message, content: string], string]()
+    var formDrafts = initTable[tuple[message, content: string], ChatFormDraft]()
+    for message in self.connectionInteractions:
+      for content in message.blocks:
+        let key = (message.id, content.id)
+        if self.interactionDrafts.hasKey(key):
+          interactionDrafts[key] = self.interactionDrafts[key]
+        if self.formDrafts.hasKey(key):
+          formDrafts[key] = self.formDrafts[key]
+    self.interactionDrafts = interactionDrafts
+    self.formDrafts = formDrafts
+    self.selectedOverlay = ("", "")
+    self.selectedOverlayIndex = 0
     self.restoreViewport = false
     self.collectRows()
     if self.list != nil:
@@ -630,6 +790,20 @@ when implModule:
       self.list.scrollByY(0)
       self.list.setViewportPosition(0, 0)
     self.revealLatest = true
+    self.markDirty()
+
+  proc chatHistorySetConnectionInteractions(self: ChatHistoryView, messages: seq[ChatMessage]) =
+    for message in self.connectionInteractions:
+      var retained = false
+      for replacement in messages:
+        if replacement.id == message.id:
+          retained = true
+          break
+      if not retained:
+        for content in message.blocks:
+          self.interactionDrafts.del((message.id, content.id))
+          self.formDrafts.del((message.id, content.id))
+    self.connectionInteractions = messages
     self.markDirty()
 
   proc chatHistorySyncMessages(self: ChatHistoryView, messages: seq[ChatMessage]) =
@@ -831,6 +1005,15 @@ when implModule:
 
   proc requestInteractionResponse(self: ChatHistoryView, messageId, blockId: string,
       response: ChatInteractionResponse) =
+    for message in self.connectionInteractions:
+      if message.id == messageId:
+        for content in message.blocks:
+          if content.id == blockId:
+            if self.onConnectionInteractionResponded == nil:
+              log lvlError, "Cannot respond to connection interaction without a provider callback"
+            else:
+              self.onConnectionInteractionResponded(self, messageId, blockId, response)
+            return
     if self.onInteractionResponded == nil:
       log lvlError, "Cannot respond to chat interaction without a provider callback"
       return
@@ -875,12 +1058,123 @@ when implModule:
           .text("[Image unavailable: " & content.text & "]")
     b.chatText(content.text, UiStyleIndexMutedText)
 
+  proc formDraft(self: ChatHistoryView, messageId: string, content: ChatBlock): ChatFormDraft =
+    let key = (messageId, content.id)
+    if self.formDrafts.hasKey(key):
+      return self.formDrafts[key]
+    result = ChatFormDraft()
+    for field in content.formFields:
+      var state = ChatFormFieldDraft(included: field.required or field.defaultValue != nil,
+        value: field.defaultValue)
+      if field.defaultValue != nil:
+        if field.defaultValue.kind == JsonNodeKind.JString:
+          state.text = field.defaultValue.getStr()
+        elif field.defaultValue.kind in {JsonNodeKind.JInt, JsonNodeKind.JFloat}:
+          state.text = $field.defaultValue
+      elif field.kind == FormMultiSelect:
+        state.value = newJArray()
+      result.fields[field.id] = state
+    self.formDrafts[key] = result
+
+  proc formValues(content: ChatBlock, draft: ChatFormDraft): JsonNode =
+    result = newJObject()
+    for field in content.formFields:
+      let state = draft.fields.getOrDefault(field.id)
+      if not state.included:
+        continue
+      case field.kind
+      of FormText:
+        result[field.id] = %state.text
+      of FormInteger:
+        try:
+          result[field.id] = %parseBiggestInt(state.text)
+        except ValueError:
+          result[field.id] = %state.text
+      of FormNumber:
+        try:
+          let number = parseFloat(state.text)
+          if classify(number) in {fcNan, fcInf, fcNegInf}:
+            result[field.id] = %state.text
+          else:
+            result[field.id] = %number
+        except ValueError:
+          result[field.id] = %state.text
+      else:
+        if state.value != nil:
+          result[field.id] = state.value
+
+  proc renderForm(self: ChatHistoryView, b: var UiBuilder,
+      messageId: string, content: ChatBlock) =
+    let draft = self.formDraft(messageId, content)
+    b.chatText("Do not enter passwords, tokens, or other credentials.", UiStyleIndexMutedText)
+    for field in content.formFields:
+      b.pushId(field.id)
+      var state = draft.fields.getOrDefault(field.id)
+      let label = (if field.label.len > 0: field.label else: field.id) &
+        (if field.required: " *" else: "")
+      b.chatText(label, bold = true)
+      if field.description.len > 0:
+        b.chatText(field.description, UiStyleIndexMutedText)
+      if not field.required:
+        if b.checkbox("Include " & label, state.included):
+          draft.errors.setLen(0)
+      if state.included:
+        case field.kind
+        of FormText, FormNumber, FormInteger:
+          let before = state.text
+          let fieldIndex = b.nodes.len
+          discard b.textField(state.text, label)
+          self.interactionInputNodes.add b.nodes[fieldIndex].id
+          if before != state.text:
+            draft.errors.setLen(0)
+        of FormBoolean:
+          for answer in [true, false]:
+            let selected = state.value != nil and state.value.kind == JsonNodeKind.JBool and
+              state.value.getBool() == answer
+            let title = (if selected: "[x] " else: "[ ] ") & (if answer: "Yes" else: "No")
+            if b.button(title):
+              state.value = %answer
+              draft.errors.setLen(0)
+        of FormSelect, FormMultiSelect:
+          for choice in field.choices:
+            var selected = false
+            if state.value != nil:
+              if field.kind == FormSelect and state.value.kind == JsonNodeKind.JString:
+                selected = state.value.getStr() == choice.id
+              elif field.kind == FormMultiSelect and state.value.kind == JsonNodeKind.JArray:
+                for item in state.value:
+                  if item.kind == JsonNodeKind.JString and item.getStr() == choice.id:
+                    selected = true
+                    break
+            b.pushId(choice.id)
+            if b.button((if selected: "[x] " else: "[ ] ") & choice.label):
+              if field.kind == FormSelect:
+                state.value = %choice.id
+              else:
+                var values = newJArray()
+                if state.value != nil and state.value.kind == JsonNodeKind.JArray:
+                  for item in state.value:
+                    if item.kind == JsonNodeKind.JString and item.getStr() != choice.id:
+                      values.add item
+                if not selected:
+                  values.add %choice.id
+                state.value = values
+              draft.errors.setLen(0)
+            if choice.description.len > 0:
+              b.chatText(choice.description, UiStyleIndexMutedText)
+            b.popId()
+      draft.fields[field.id] = state
+      for error in draft.errors:
+        if error.fieldId == field.id:
+          b.chatText(error.message, UiStyleIndexErrorText)
+      b.popId()
+
   proc renderInteractionActions(self: ChatHistoryView, b: var UiBuilder,
       messageId: string, content: ChatBlock) =
     b.node("chat-interaction-actions"):
       discard b.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow)
         .flexWrap(FlexWrap).backendGap(4, 0)
-      if self.onInteractionResponded == nil:
+      if self.onInteractionResponded == nil and self.onConnectionInteractionResponded == nil:
         b.chatText("No interaction handler is attached.", UiStyleIndexMutedText)
         for choice in content.choices:
           b.chatText(choice.label, UiStyleIndexMutedText)
@@ -891,6 +1185,17 @@ when implModule:
         if content.allowCancel:
           b.chatText("Cancellation is available.", UiStyleIndexMutedText)
       else:
+        if content.isForm and b.button("Submit"):
+          let draft = self.formDraft(messageId, content)
+          let values = content.formValues(draft)
+          draft.errors = validateChatForm(content.formFields, values)
+          if draft.errors.len == 0:
+            let blockId = content.id
+            let response = ChatInteractionResponse(formValues: values)
+            b.enqueueNextFrame(proc() =
+              self.requestInteractionResponse(messageId, blockId, response))
+          else:
+            self.markDirty()
         for index, choice in content.choices:
           b.pushId(index.uint64)
           if b.button(choice.label):
@@ -902,14 +1207,16 @@ when implModule:
         if content.allowFreeform:
           let key = (messageId, content.id)
           var answer = self.interactionDrafts.getOrDefault(key)
+          let fieldIndex = b.nodes.len
           let submitted = b.textField(answer, "Your answer...")
+          self.interactionInputNodes.add b.nodes[fieldIndex].id
           self.interactionDrafts[key] = answer
           if (b.button("Submit answer") or submitted) and answer.strip.len > 0:
             let blockId = content.id
             let response = ChatInteractionResponse(freeform: answer)
             b.enqueueNextFrame(proc() =
               self.requestInteractionResponse(messageId, blockId, response))
-        if content.allowReject and b.button("Reject"):
+        if content.allowReject and b.button(if content.isForm: "Decline" else: "Reject"):
           let blockId = content.id
           let response = ChatInteractionResponse(rejected: true)
           b.enqueueNextFrame(proc() =
@@ -920,8 +1227,41 @@ when implModule:
           b.enqueueNextFrame(proc() =
             self.requestInteractionResponse(messageId, blockId, response))
 
+  proc overlayInteractions(self: ChatHistoryView): seq[tuple[message, content: string]] =
+    let messages = if self.showSessions: self.connectionInteractions
+      else: self.messages & self.connectionInteractions
+    for message in messages:
+      for content in message.blocks:
+        if content.kind == Interaction and content.overlay:
+          result.add (message.id, content.id)
+
+  proc selectedOverlayPosition(self: ChatHistoryView,
+      interactions: seq[tuple[message, content: string]]): int =
+    if interactions.len == 0:
+      self.selectedOverlay = ("", "")
+      self.selectedOverlayIndex = 0
+      return -1
+    result = min(self.selectedOverlayIndex, interactions.high)
+    for index, key in interactions:
+      if key == self.selectedOverlay:
+        result = index
+        break
+    self.selectedOverlayIndex = result
+    self.selectedOverlay = interactions[result]
+
+  proc cycleOverlay(self: ChatHistoryView, direction: int) =
+    let interactions = self.overlayInteractions()
+    let current = self.selectedOverlayPosition(interactions)
+    if current < 0:
+      return
+    let next = (current + direction + interactions.len) mod interactions.len
+    self.selectedOverlayIndex = next
+    self.selectedOverlay = interactions[next]
+    self.markDirty()
+
   proc renderInteraction(self: ChatHistoryView, b: var UiBuilder,
-      messageId: string, content: ChatBlock, pinned = false) =
+      messageId: string, content: ChatBlock, pinned = false,
+      overlayIndex = 0, overlayCount = 1) =
     b.node("chat-interaction"):
       discard b.fillX().fillBackground().styleIndex(UiStyleIndexHeader)
         .backendPadding(4, 0).backendGap(4, 0)
@@ -932,18 +1272,48 @@ when implModule:
         discard b.fitY()
       b.node("chat-interaction-header"):
         discard b.fillX().fitY().flex(0, 0)
-        b.chatText(if content.title.len > 0: content.title else: "Request",
-          UiStyleIndexHeadingText, bold = true)
+        if pinned and overlayCount > 1:
+          discard b.flexLayout().flexDirection(FlexDirectionRow)
+            .alignItems(FlexAlignCenter).backendGap(4, 0)
+          b.node:
+            discard b.fitY().flex(1, 1, 0)
+            b.chatText(if content.title.len > 0: content.title else: "Request",
+              UiStyleIndexHeadingText, bold = true)
+          let previousIndex = b.nodes.len
+          if b.button("<"):
+            b.enqueueNextFrame(proc() = self.cycleOverlay(-1))
+          b.withParent(previousIndex):
+            discard b.semanticLabel("Previous request")
+          b.node:
+            discard b.fit().flex(0, 0).textStyleIndex(int(UiStyleIndexMutedText))
+              .text($(overlayIndex + 1) & "/" & $overlayCount)
+          let nextIndex = b.nodes.len
+          if b.button(">"):
+            b.enqueueNextFrame(proc() = self.cycleOverlay(1))
+          b.withParent(nextIndex):
+            discard b.semanticLabel("Next request")
+        else:
+          discard b.textStyleIndex(int(UiStyleIndexHeadingText)).wrapText()
+            .textFlags({UiTextFlag.Bold})
+            .text(if content.title.len > 0: content.title else: "Request")
       b.node("chat-interaction-details"):
         discard b.fillX()
         if pinned:
           discard b.fillY().flex(1, 1, 0).minHeight(0).maskChildren()
           b.scrollBox:
             discard b.fillX().fitY()
-            b.chatText(content.text)
+            b.layoutVertical("chat-interaction-content"):
+              discard b.fillX().fitY().backendGap(4, 0)
+              b.chatText(content.text)
+              if content.isForm:
+                self.renderForm(b, messageId, content)
         else:
           discard b.fitY().flex(0, 0)
-          b.chatText(content.text)
+          b.layoutVertical("chat-interaction-content"):
+            discard b.fillX().fitY().backendGap(4, 0)
+            b.chatText(content.text)
+            if content.isForm:
+              self.renderForm(b, messageId, content)
       b.node:
         discard b.fillX().fitY().flex(0, 0)
         self.renderInteractionActions(b, messageId, content)
@@ -1205,6 +1575,13 @@ when implModule:
       result.expanded[key] = expanded
     for key, draft in self.interactionDrafts:
       result.interactionDrafts[key] = draft
+    for key, draft in self.formDrafts:
+      let copy = ChatFormDraft(errors: draft.errors)
+      for fieldId, value in draft.fields:
+        copy.fields[fieldId] = value
+      result.formDrafts[key] = copy
+    result.selectedOverlay = self.selectedOverlay
+    result.selectedOverlayIndex = self.selectedOverlayIndex
     result.draft = self.draft
     result.sessions = self.sessions
     result.sessionErrors = self.sessionErrors
@@ -1230,6 +1607,7 @@ when implModule:
     result.onCancelRequested = self.onCancelRequested
     result.onModelSelected = self.onModelSelected
     result.onInteractionResponded = self.onInteractionResponded
+    result.onRendered = self.onRendered
     result.onForkRequested = self.onForkRequested
     result.onRestoreCheckpointRequested = self.onRestoreCheckpointRequested
     result.thinkingRuns = self.thinkingRuns
@@ -1376,12 +1754,21 @@ when implModule:
     if parent >= 0:
       b.frame.nodes[nodeIndex].pos.y = max(0.0'f32,
         b.frame.nodes[parent].size.y - b.frame.nodes[nodeIndex].size.y)
-    for message in self.messages:
+    let interactions = self.overlayInteractions()
+    let selected = self.selectedOverlayPosition(interactions)
+    if selected < 0:
+      return
+    let selectedKey = interactions[selected]
+    let messages = if self.showSessions: self.connectionInteractions
+      else: self.messages & self.connectionInteractions
+    for message in messages:
       for content in message.blocks:
-        if content.kind == Interaction and content.overlay:
+        if (message.id, content.id) == selectedKey and
+            content.kind == Interaction and content.overlay:
           b.pushId(message.id)
           b.pushId(content.id)
-          self.renderInteraction(b, message.id, content, pinned = true)
+          self.renderInteraction(b, message.id, content, pinned = true,
+            overlayIndex = selected, overlayCount = interactions.len)
           b.popId()
           b.popId()
           return
@@ -1415,6 +1802,8 @@ when implModule:
 
   proc buildChatContent(self: ChatHistoryView, b: var UiBuilder) =
     prof("chatHistory.buildContent")
+    self.interactionInputNodes.setLen(0)
+    self.interactionInputSessionList = false
     b.node("chat-history-body"):
       discard b.fill().flexLayout().flexDirection(FlexDirectionColumn).backendGap(4)
       var interactionOverlay = -1
@@ -1439,16 +1828,14 @@ when implModule:
           b.debugName("chat-latest-overlay")
           discard b.anchors(0, 0, 1, 1).finishAnchors().noHover()
           discard b.deferBuild(buildLatestOverlay, cast[int](self))
-        for message in self.messages:
-          for content in message.blocks:
-            if interactionOverlay < 0 and content.kind == Interaction and content.overlay:
-              b.node("chat-interaction-overlay"):
-                interactionOverlay = b.currentNodeIndex
-                discard b.anchors(0, 0, 1, 1)
-                  .maxHeight(if b.backendType == UiBackendType.Terminal: 8 else: 200)
-                  .finishAnchors()
-                  .fillBackground().styleIndex(UiStyleIndexHeader).backendPadding(0)
-                  .maskChildren()
+        if self.overlayInteractions().len > 0:
+          b.node("chat-interaction-overlay"):
+            interactionOverlay = b.currentNodeIndex
+            discard b.anchors(0, 0, 1, 1)
+              .maxHeight(if b.backendType == UiBackendType.Terminal: 8 else: 200)
+              .finishAnchors()
+              .fillBackground().styleIndex(UiStyleIndexHeader).backendPadding(0)
+              .maskChildren()
       b.layoutVertical("chat-composer"):
         self.chatInputPanel(b)
         discard b.backendGap(4).backendPadding(8, 0)
@@ -1663,6 +2050,8 @@ when implModule:
           b.enqueueNextFrame(proc() = callback(self, true))
 
   proc buildSessionList(self: ChatHistoryView, b: var UiBuilder) =
+    self.interactionInputNodes.setLen(0)
+    self.interactionInputSessionList = true
     if not self.sessionListRequested and self.onSessionsRequested != nil:
       self.sessionListRequested = true
       let callback = self.onSessionsRequested
@@ -1676,6 +2065,13 @@ when implModule:
           discard b.anchorsX(0, 1).offsetsX(0, -scrollbarWidth).finishAnchors()
             .fitY().backendGap(4, 0)
           self.buildSessionEntries(b)
+      if self.overlayInteractions().len > 0:
+        b.node("chat-interaction-overlay"):
+          discard b.anchors(0, 0, 1, 1)
+            .maxHeight(if b.backendType == UiBackendType.Terminal: 8 else: 200)
+            .finishAnchors().fillBackground().styleIndex(UiStyleIndexHeader)
+            .backendPadding(0).maskChildren()
+          discard b.deferBuild(buildInteractionOverlay, cast[int](self))
 
   proc buildChatHeader(self: ChatHistoryView, b: var UiBuilder) =
     discard b.flexLayout().flexDirection(FlexDirectionRow).alignItems(FlexAlignCenter)
@@ -1698,6 +2094,9 @@ when implModule:
 
   proc renderChatHistory(self: ChatHistoryView, b: var UiBuilder) =
     self.resetDirty()
+    self.interactionInputNodes.setLen(0)
+    if self.onRendered != nil:
+      self.onRendered(self)
     let layout = getServiceChecked(LayoutService)
     b.viewPanel("chat-history", self.active, true,
         getServiceChecked(ConfigService).runtime,
@@ -1752,8 +2151,10 @@ when implModule:
         inject: Table[string, EventHandler]): seq[EventHandler] =
       let history = self.ChatHistoryView
       let platform = getServiceChecked(PlatformService).platform
-      if history.showSessions or history.promptNodeId == noneNodeId() or
-          platform.nui.focusedNode != history.promptNodeId:
+      if platform.nui.focusedNode == noneNodeId() or
+          ((history.showSessions or platform.nui.focusedNode != history.promptNodeId) and
+            (history.showSessions != history.interactionInputSessionList or
+              platform.nui.focusedNode notin history.interactionInputNodes)):
         return @[]
       if history.inputHandler == nil:
         let settings = ConfigStore.new("chat-history-input", "", settings = %%*{
