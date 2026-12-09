@@ -30,6 +30,7 @@ when implModule:
   import nimsumtree/[rope]
   import misc/[util, custom_logger, custom_async, arena, array_view, event]
   import treesitter/[treesitter, treesitter_types]
+  import nuigi/debug/profiler
   import text/syntax_map
   import vfs, vfs_service, platform
   import theme, chroma
@@ -180,6 +181,7 @@ when implModule:
     return i
 
   proc collectTable(node: TSNode, text: string): MarkdownTable =
+    prof("markdown.collectTable")
     result.endByte = node.endByte
     for i in 0 ..< node.namedChildCount:
       let row = node.namedChild(i)
@@ -265,6 +267,7 @@ when implModule:
 
   proc styleLink(node: TSNode, text: string, references: HashSet[string],
       styles: var seq[uint8]) =
+    prof("markdown.styleLink")
     var parent = node.parent
     while not parent.isNull:
       if parent.nodeType in ["image", "code_span"]:
@@ -295,6 +298,7 @@ when implModule:
 
   proc collectStyles(e: Entry, snapshot: SyntaxMapSnapshot,
       inlineQuery: Option[TSQuery], blockQuery: TSQuery) =
+    prof("markdown.collectStyles")
     var hasMarkdown = false
     for layer in snapshot.layers:
       if layer.language == "markdown" and layer.depth == 0 and not layer.tree.isNil:
@@ -523,6 +527,7 @@ when implModule:
         self.externalEntries.del key
 
   proc getExternalEntry(self: MarkdownRenderer, text: string, syntaxMap: SyntaxMap): Entry =
+    prof("markdown.getExternalEntry")
     inc self.tick
     let key = cast[int](syntaxMap)
     var e = self.externalEntries.getOrDefault(key)
@@ -550,6 +555,7 @@ when implModule:
     return e
 
   proc getEntry(self: MarkdownRenderer, text: string): Entry =
+    prof("markdown.getEntry")
     inc self.tick
     self.entries.withValue(text, existing):
       existing[].lastUsed = self.tick
@@ -566,6 +572,7 @@ when implModule:
 
   proc wordsInRange(text: string, styles: seq[uint8], first, last: int,
       unescapePipes = false, images = initTable[int, ImageLink]()): seq[Word] =
+    prof("markdown.wordsInRange")
     var word: Word
     var runText = ""
     var runFlags = 0'u8
@@ -622,6 +629,7 @@ when implModule:
       codeBlocks = initTable[int, MarkdownCode](), quoteDepths = initTable[int, int](),
       firstByte = 0, lastByte = -1, quoteDepth = 0,
       images = initTable[int, ImageLink]()): seq[MdBlock] =
+    prof("markdown.splitBlocks")
     var current: seq[Word]
     var currentInfo = LineInfo()
 
@@ -764,6 +772,7 @@ when implModule:
       discard b.text(run.text)
 
   proc renderWords(b: var UiBuilder, words: seq[Word], scale = 1.0'f32, bold = false) =
+    prof("markdown.renderWords")
     for word in words:
       if word.len == 1:
         b.renderRun(word[0], scale, bold)
@@ -800,6 +809,7 @@ when implModule:
               b.renderWords(words, bold = rowIndex == 0)
 
   proc codeLines(text: string, code: MarkdownCode, styles: seq[uint8] = @[]): seq[CellRange] =
+    prof("markdown.codeLines")
     var first = code.content.first
     while first < code.content.last:
       var last = text.find('\n', first)
@@ -832,6 +842,7 @@ when implModule:
 
   proc renderCode(b: var UiBuilder, text: string, code: MarkdownCode,
       syntaxMap: SyntaxMap, syntaxTheme: Theme, styles: seq[uint8]) =
+    prof("markdown.renderCode")
     var arena = initArena(128 * 1024)
     var highlighter = Highlighter.none
     if syntaxMap != nil and syntaxTheme != nil:
@@ -888,6 +899,7 @@ when implModule:
 
   proc renderBlocks(b: var UiBuilder, blocks: seq[MdBlock], text: string,
       syntaxMap: SyntaxMap, syntaxTheme: Theme, styles: seq[uint8]) =
+    prof("markdown.renderBlocks")
     b.layoutVertical("markdown"):
       discard b.fillX().fitY().gap(8)
       for blk in blocks:
@@ -935,6 +947,7 @@ when implModule:
               b.renderWords(blk.words)
 
   proc renderEntry(self: MarkdownRenderer, b: var UiBuilder, entry: Entry, basePath: string) =
+    prof("markdown.renderEntry")
     var syntaxTheme: Theme
     if self.services != nil:
       if self.services.getService(ThemeService).getSome(themes):
@@ -949,6 +962,7 @@ when implModule:
       entry.codeBlocks, entry.quoteDepths, images = entry.images), entry.text, entry.syntaxMap, syntaxTheme, entry.styles)
 
   proc renderMarkdown*(b: var UiBuilder, text: string, basePath = "") =
+    prof("markdown.renderMarkdown")
     var renderer: MarkdownRenderer
     {.cast(gcsafe).}:
       renderer = gRenderer
@@ -963,6 +977,7 @@ when implModule:
     renderer.renderEntry(b, entry, basePath)
 
   proc renderMarkdownWithSyntaxMap*(b: var UiBuilder, text: string, syntaxMap: SyntaxMap, basePath = "") =
+    prof("markdown.renderMarkdownWithSyntaxMap")
     var renderer: MarkdownRenderer
     {.cast(gcsafe).}:
       renderer = gRenderer

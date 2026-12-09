@@ -304,6 +304,7 @@ proc setUsage*(self: ChatHistoryView, usage: ChatUsage) =
 when implModule:
   import std/[json, options, sets, strutils, tables, times]
   import misc/[custom_logger, id, jsonex, myjsonutils]
+  import nuigi/debug/profiler
   import layout/[layout, layouts], command_service, config_provider, platform, view_panel
   import document, document_editor, text_editor_component
   import markdown_renderer
@@ -388,6 +389,7 @@ when implModule:
         self.list.viewportHeight + 1
 
   proc collectRows(self: ChatHistoryView) =
+    prof("chatHistory.collectRows")
     let now = epochTime()
     var stepTimings = initTable[tuple[message, content: string], ChatStepTiming]()
     var runTimings = initTable[string, ChatStepTiming]()
@@ -488,6 +490,7 @@ when implModule:
     self.runTimings = runTimings
 
   proc newContentId(self: ChatHistoryView, prefix: string): string =
+    prof("chatHistory.newContentId")
     while true:
       inc self.nextContentId
       result = prefix & $self.nextContentId
@@ -507,6 +510,7 @@ when implModule:
 
   proc normalizeMessage(self: ChatHistoryView, message: var ChatMessage,
       exceptIndex = -1) =
+    prof("chatHistory.normalizeMessage")
     var usedMessages = initHashSet[string]()
     for index, existing in self.messages:
       if index != exceptIndex:
@@ -554,6 +558,7 @@ when implModule:
         result.identity = self.rowIdentity(result.position.itemIndex)
 
   proc rebuildRows(self: ChatHistoryView, anchor: ChatViewportAnchor) =
+    prof("chatHistory.rebuildRows")
     self.collectRows()
     var activeExpansion = initTable[tuple[message, content: string], bool]()
     var activeDrafts = initTable[tuple[message, content: string], string]()
@@ -593,18 +598,21 @@ when implModule:
     self.markDirty()
 
   proc findMessage(self: ChatHistoryView, messageId: string): int =
+    prof("chatHistory.findMessage")
     for index, message in self.messages:
       if message.id == messageId:
         return index
     -1
 
   proc findBlock(message: ChatMessage, blockId: string): int =
+    prof("chatHistory.findBlock")
     for index, content in message.blocks:
       if content.id == blockId:
         return index
     -1
 
   proc chatHistorySetMessages(self: ChatHistoryView, messages: seq[ChatMessage]) =
+    prof("chatHistory.setMessages")
     self.messages = messages
     for index in 0 ..< self.messages.len:
       self.normalizeMessage(self.messages[index], index)
@@ -625,6 +633,7 @@ when implModule:
     self.markDirty()
 
   proc chatHistorySyncMessages(self: ChatHistoryView, messages: seq[ChatMessage]) =
+    prof("chatHistory.syncMessages")
     let anchor = self.captureViewport()
     self.messages = messages
     for index in 0 ..< self.messages.len:
@@ -632,6 +641,7 @@ when implModule:
     self.rebuildRows(anchor)
 
   proc chatHistoryAppendMessage(self: ChatHistoryView, message: ChatMessage) =
+    prof("chatHistory.appendMessage")
     let anchor = self.captureViewport()
     var message = message
     self.normalizeMessage(message)
@@ -640,6 +650,7 @@ when implModule:
 
   proc chatHistoryInsertMessage(self: ChatHistoryView, message: ChatMessage,
       beforeId: string): bool =
+    prof("chatHistory.insertMessage")
     var index = self.messages.len
     if beforeId.len > 0:
       index = self.findMessage(beforeId)
@@ -655,6 +666,7 @@ when implModule:
 
   proc chatHistoryUpdateMessage(self: ChatHistoryView, messageId: string,
       message: ChatMessage): bool =
+    prof("chatHistory.updateMessage")
     let index = self.findMessage(messageId)
     if index < 0:
       log lvlError, "Cannot update unknown chat message ID: ", messageId
@@ -668,6 +680,7 @@ when implModule:
     true
 
   proc chatHistoryRemoveMessage(self: ChatHistoryView, messageId: string): bool =
+    prof("chatHistory.removeMessage")
     let index = self.findMessage(messageId)
     if index < 0:
       log lvlError, "Cannot remove unknown chat message ID: ", messageId
@@ -679,6 +692,7 @@ when implModule:
 
   proc chatHistoryInsertBlock(self: ChatHistoryView, messageId: string,
       content: ChatBlock, beforeId: string): bool =
+    prof("chatHistory.insertBlock")
     let messageIndex = self.findMessage(messageId)
     if messageIndex < 0:
       log lvlError, "Cannot insert block into unknown chat message ID: ", messageId
@@ -705,6 +719,7 @@ when implModule:
 
   proc chatHistoryUpdateBlock(self: ChatHistoryView, messageId, blockId: string,
       content: ChatBlock): bool =
+    prof("chatHistory.updateBlock")
     let messageIndex = self.findMessage(messageId)
     if messageIndex < 0:
       log lvlError, "Cannot update block in unknown chat message ID: ", messageId
@@ -721,6 +736,7 @@ when implModule:
     true
 
   proc chatHistoryRemoveBlock(self: ChatHistoryView, messageId, blockId: string): bool =
+    prof("chatHistory.removeBlock")
     let messageIndex = self.findMessage(messageId)
     if messageIndex < 0:
       log lvlError, "Cannot remove block from unknown chat message ID: ", messageId
@@ -1025,6 +1041,7 @@ when implModule:
 
   proc renderChatBlock(self: ChatHistoryView, b: var UiBuilder,
       message: ChatMessage, content: ChatBlock, step = false) =
+    prof("chatHistory.renderBlock")
     var status = content.stepStatus
     let timing = self.stepTimings.getOrDefault((message.id, content.id))
     if status == StepPending and timing.finishedAt > 0:
@@ -1111,6 +1128,7 @@ when implModule:
 
   proc renderChatRow(b: var UiBuilder, index, userData: int)
       {.nimcall, gcsafe, raises: [].} =
+    prof("chatHistory.renderRow")
     let self = cast[ChatHistoryView](userData)
     let row = self.rows[index]
     let message = self.messages[row.message]
@@ -1180,6 +1198,7 @@ when implModule:
         b.popId()
 
   proc copyChat(self: ChatHistoryView): ChatHistoryView =
+    prof("chatHistory.copyChat")
     result = ChatHistoryView.new()
     result.setMessages(self.messages)
     for key, expanded in self.expanded:
@@ -1395,6 +1414,7 @@ when implModule:
       .fillBackground().backgroundColor(background).backendPadding(12, 1)
 
   proc buildChatContent(self: ChatHistoryView, b: var UiBuilder) =
+    prof("chatHistory.buildContent")
     b.node("chat-history-body"):
       discard b.fill().flexLayout().flexDirection(FlexDirectionColumn).backendGap(4)
       var interactionOverlay = -1
@@ -1522,6 +1542,7 @@ when implModule:
       discard b.focusHighlight()
 
   proc buildSessionEntries(self: ChatHistoryView, b: var UiBuilder) =
+    prof("chatHistory.buildSessionEntries")
     b.chatText("Sessions", UiStyleIndexHeadingText, bold = true)
     if self.onSessionProviderStartRequested != nil:
       for provider in self.stoppedSessionProviders:

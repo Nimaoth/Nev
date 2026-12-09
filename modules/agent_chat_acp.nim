@@ -4,6 +4,7 @@ import results
 import agent_chat, chat_history, config_provider, service, event_service
 import misc/jsonex as jsonex
 import misc/[async_process, connection, custom_async, event, id]
+import nuigi/debug/profiler
 
 const currentSourcePath2 = currentSourcePath()
 include module_base
@@ -93,6 +94,7 @@ proc acpError[T](code, message: string): Result[T, AgentChatError] =
 
 proc parseAcpProviderConfigs(data: jsonex.JsonNodeEx):
     Result[seq[AcpProviderConfig], AgentChatError] =
+  prof("agentChatAcp.parseProviderConfigs")
   if data == nil or data.kind != jsonex.JsonexNodeKind.JObject:
     return acpError[seq[AcpProviderConfig]]("invalid-config",
       "agent-chat.acp.providers must be an object keyed by provider ID.")
@@ -139,12 +141,14 @@ proc stringField(node: JsonNode, key: string): string =
     ""
 
 proc parseAcpJson(text: string): Result[JsonNode, AgentChatError] =
+  prof("agentChatAcp.parseJson")
   try:
     Result[JsonNode, AgentChatError].ok(parseJson(text))
   except CatchableError:
     acpError[JsonNode]("invalid-json", "Copilot ACP returned invalid JSON.")
 
 proc parseAcpSessions(data: JsonNode): Result[AgentChatSessionPage, AgentChatError] =
+  prof("agentChatAcp.parseSessions")
   if data == nil or data.kind != JObject or data{"sessions"} == nil or
       data["sessions"].kind != JArray:
     return acpError[AgentChatSessionPage]("invalid-response", "ACP returned an invalid session list.")
@@ -205,6 +209,7 @@ proc contentText(content: JsonNode): string =
     "[Unsupported content: " & content.stringField("type") & "]"
 
 proc toolDetails(state: JsonNode): string =
+  prof("agentChatAcp.toolDetails")
   var parts: seq[string]
   let input = state{"rawInput"}
   if input != nil and input.kind != JNull:
@@ -238,6 +243,7 @@ proc toolDetails(state: JsonNode): string =
   parts.join("\n\n")
 
 proc currentModelName(data: JsonNode): string =
+  prof("agentChatAcp.currentModelName")
   if data == nil or data.kind != JObject:
     return ""
   let models = data{"models"}
@@ -264,6 +270,7 @@ proc currentModelName(data: JsonNode): string =
   ""
 
 proc applyModels(replay: AcpReplay, data: JsonNode) =
+  prof("agentChatAcp.applyModels")
   let name = currentModelName(data)
   if name.len == 0:
     return
@@ -306,6 +313,7 @@ proc applyModels(replay: AcpReplay, data: JsonNode) =
     replay.usage.models = unique
 
 proc applyReplay(replay: AcpReplay, params: JsonNode): Result[void, AgentChatError] =
+  prof("agentChatAcp.applyReplay")
   if params == nil or params.kind != JObject or params.stringField("sessionId") != replay.sessionId or
       params{"update"} == nil or params["update"].kind != JObject:
     return acpError[void]("invalid-response", "ACP returned an invalid session update during replay.")
@@ -511,6 +519,7 @@ when implModule:
 
   proc handleUpdate(self: AcpProvider, params: JsonNode, replay: AcpReplay):
       Result[void, AgentChatError] =
+    prof("agentChatAcp.handleUpdate")
     if params == nil or params.kind != JObject or params.stringField("sessionId").len == 0:
       return acpError[void]("invalid-response", "ACP returned an invalid session update.")
     let sessionId = params.stringField("sessionId")
@@ -607,6 +616,7 @@ when implModule:
       presentationStatus: presentationStatus))
 
   proc currentSnapshot(state: AcpReplay): AgentChatSnapshot =
+    prof("agentChatAcp.currentSnapshot")
     var messages = state.messages
     for permission in state.permissions:
       messages.add permission.message
@@ -836,6 +846,7 @@ when implModule:
         self.disconnect("Copilot ACP connection closed.")
 
   proc tickAcp(provider: AgentChatProvider) =
+    prof("agentChatAcp.tickAcp")
     let self = AcpProvider(provider)
     if not self.initialized or self.busy:
       return

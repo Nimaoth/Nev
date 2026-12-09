@@ -222,6 +222,7 @@ proc createSession*(view: ChatHistoryView, providerId, location: string) =
 
 when implModule:
   import std/[os, sequtils, strutils]
+  import nuigi/debug/profiler
   import command_service
   import event_service
   import workspace
@@ -261,6 +262,7 @@ when implModule:
         return true
 
   proc updateSessionList(self: AgentChatService, state: SessionRefresh) =
+    prof("agentChat.updateSessionList")
     if not self.hasSessionList(state):
       return
     var errors: seq[ChatSessionSourceError]
@@ -294,6 +296,7 @@ when implModule:
 
   proc completeSessionPage(self: AgentChatService, state: SessionRefresh,
       provider: AgentChatProvider, result: Result[AgentChatSessionPage, AgentChatError]) =
+    prof("agentChat.completeSessionPage")
     if not self.hasSessionList(state):
       return
     state.pending = max(0, state.pending - 1)
@@ -340,6 +343,7 @@ when implModule:
 
   proc refreshSessions(self: AgentChatService, view: ChatHistoryView,
       loadMore: bool) =
+    prof("agentChat.refreshSessions")
     if view == nil:
       return
     var state = self.sessionLists.getOrDefault(view.id2)
@@ -407,6 +411,7 @@ when implModule:
         inc index
 
   proc applyUpdate(binding: SessionBinding, update: AgentChatUpdate): bool =
+    prof("agentChat.applyUpdate")
     case update.kind
     of ChatMessageInserted:
       binding.view.insertMessage(update.message, update.beforeMessageId)
@@ -446,6 +451,7 @@ when implModule:
       message: ChatMessage): Future[void] {.async: (raises: []).}
 
   proc drainUpdates(self: AgentChatService, binding: SessionBinding) =
+    prof("agentChat.drainUpdates")
     binding.queuedUpdates.sort(proc(a, b: AgentChatUpdate): int =
       cmp(a.revision, b.revision))
     let queued = move(binding.queuedUpdates)
@@ -465,6 +471,7 @@ when implModule:
 
   proc receiveUpdate(self: AgentChatService, binding: SessionBinding,
       update: AgentChatUpdate) =
+    prof("agentChat.receiveUpdate")
     if not binding.active or update.sessionId != binding.session.sessionId:
       return
     if not binding.snapshotReady:
@@ -527,6 +534,7 @@ when implModule:
 
   proc openSession(self: AgentChatService, view: ChatHistoryView,
       session: AgentChatSessionRef) =
+    prof("agentChat.openSession")
     let provider = self.findProvider(session.providerId)
     if provider == nil or not provider.available:
       view.setPresentationStatus(ChatDisconnected, "The session provider is unavailable.")
@@ -569,6 +577,7 @@ when implModule:
     asyncSpawn self.requestSnapshot(binding, false)
 
   proc restorePendingSessions(self: AgentChatService, provider: AgentChatProvider) =
+    prof("agentChat.restorePendingSessions")
     if not provider.available or
         (provider.requiresStart and not provider.started and not provider.autoStart):
       return
