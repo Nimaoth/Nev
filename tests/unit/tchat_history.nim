@@ -63,6 +63,68 @@ proc composerSvg(context: pointer, source: string, width, height: int): UiSvgIma
   UiSvgImage(imageId: UiImageId(91), uv1: nuiMath.vec2(1, 1))
 
 suite "Chat history":
+  test "control arrows navigate attempted prompts and restore the unfinished draft":
+    var b = newBuilder(measureChatText)
+    let history = ChatHistoryView.new()
+    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: string) =
+      view.setPresentationStatus(ChatFailed, "Send failed")
+    history.draft = "first"
+    history.submitPrompt(b)
+    history.draft = "second\nline"
+    history.submitPrompt(b)
+    b.historyFrame(history)
+    check history.presentationStatus == ChatFailed
+    check history.promptHistory.prompts == @["first", "second\nline"]
+    history.draft = "unfinished\nprompt"
+    b.historyFrame(history)
+    require b.requestFocus(history.promptNodeId)
+    let up = UiInputSnapshot(modsDown: {ModControl}, keysPressed: {KeyUp})
+    let down = UiInputSnapshot(modsDown: {ModControl}, keysPressed: {KeyDown})
+    b.historyFrame(history, input = up)
+    check history.draft == "second\nline"
+    check history.promptStorage.cursorPos == history.draft.len
+    b.historyFrame(history, input = up)
+    check history.draft == "first"
+    b.historyFrame(history, input = up)
+    check history.draft == "first"
+    b.historyFrame(history, input = down)
+    check history.draft == "second\nline"
+    b.historyFrame(history, input = down)
+    check history.draft == "unfinished\nprompt"
+    check history.promptHistory.prompts == @["first", "second\nline"]
+    b.historyFrame(history, input = down)
+    check history.draft == "unfinished\nprompt"
+    b.clearFocus()
+    b.historyFrame(history, input = up)
+    check history.draft == "unfinished\nprompt"
+
+  test "prompt history switches preserve drafts and copied views share entries":
+    var b = newBuilder(measureChatText)
+    let history = ChatHistoryView.new()
+    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: string) = discard
+    history.draft = "one"
+    history.submitPrompt(b)
+    let copied = history.copyChat()
+    copied.draft = "two"
+    copied.submitPrompt(b)
+    check history.promptHistory.prompts == @["one", "two"]
+    history.draft = "unfinished"
+    history.navigatePromptHistory(true)
+    check history.draft == "two"
+    copied.draft = "three"
+    copied.submitPrompt(b)
+    history.navigatePromptHistory(false)
+    check history.draft == "unfinished"
+    history.navigatePromptHistory(true)
+    check history.draft == "three"
+    let other = ChatPromptHistory(prompts: @["other"])
+    history.setPromptHistory(other)
+    check history.draft == "unfinished"
+    history.navigatePromptHistory(true)
+    check history.draft == "other"
+    history.navigatePromptHistory(false)
+    check history.draft == "unfinished"
+
   test "focused prompt and form inputs block global keybindings":
     let previousServices = gServices
     gServices = Services()
@@ -1673,7 +1735,7 @@ suite "Chat history":
         check scrolled
 
   test "overlay decision buttons dispatch the selected request":
-    for label in ["Allow once", "Reject"]:
+    for label in ["Allow once", "Always allow", "Reject"]:
       var b = newBuilder(measureChatText)
       let history = ChatHistoryView.new()
       var received = ChatInteractionResponse()
@@ -1686,7 +1748,12 @@ suite "Chat history":
       history.setMessages(@[ChatMessage(id: "pending", role: System,
         blocks: @[ChatBlock(id: "request", kind: Interaction, overlay: true,
           title: "Permission", text: repeat("Run tool?\n", 40), allowReject: true,
-          choices: @[ChatInteractionChoice(id: "once", label: "Allow once")])])])
+          choices: @[ChatInteractionChoice(id: "once", label: "Allow once"),
+            ChatInteractionChoice(id: "always", label: "Always allow")])])])
+      b.historyFrame(history)
+      b.historyFrame(history)
+      b.flushNextFrameActions()
+      check receivedIds == ("", "")
       b.historyFrame(history)
       var buttonIndex = -1
       for index, node in b.frame.nodes:
@@ -1705,6 +1772,8 @@ suite "Chat history":
       check receivedIds == ("pending", "request")
       if label == "Reject":
         check received.rejected
+      elif label == "Always allow":
+        check received.choiceId == "always"
       else:
         check received.choiceId == "once"
 

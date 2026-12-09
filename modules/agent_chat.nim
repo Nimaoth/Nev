@@ -1,5 +1,5 @@
-#use chat_history layout command_service event_service workspace
-import std/[algorithm, options, tables]
+#use chat_history layout command_service event_service workspace session
+import std/[algorithm, json, options, tables]
 import results
 import service, view, chat_history
 import misc/[custom_async, custom_logger, event, id]
@@ -150,6 +150,7 @@ type
     defaultLocation: string
     nextRefreshGeneration: uint64
     pendingRestores: Table[int32, ChatHistoryView]
+    promptHistories: Table[string, ChatPromptHistory]
     restoreListener: Id
     views: seq[ChatHistoryView]
     interactionView: ChatHistoryView
@@ -243,6 +244,7 @@ when implModule:
   import nuigi/debug/profiler
   import command_service
   import event_service
+  import session
   import workspace
   import misc/[custom_logger]
   import layout/[layout, layouts]
@@ -341,6 +343,58 @@ when implModule:
   proc sessionEntryId(session: AgentChatSessionRef): string =
     session.providerId.encodePart() & session.sessionId.encodePart() &
       session.location.encodePart() & session.context.encodePart()
+
+  proc promptHistory(self: AgentChatService, session: AgentChatSessionRef): ChatPromptHistory =
+    let key = session.sessionEntryId()
+    result = self.promptHistories.getOrDefault(key)
+    if result == nil:
+      result = ChatPromptHistory()
+      self.promptHistories[key] = result
+
+  proc savePromptHistories(self: AgentChatService): JsonNode =
+    result = newJObject()
+    for key, history in self.promptHistories:
+      if history.prompts.len > 0:
+        result[key] = %history.prompts
+
+  proc restorePromptHistories(self: AgentChatService, data: JsonNode) =
+    self.promptHistories.clear()
+    if data == nil:
+      return
+    if data.kind != JObject:
+      log lvlError, "Invalid saved agent chat prompt history"
+      return
+    for key, values in data:
+      if values.kind != JArray:
+        log lvlError, "Invalid saved prompt history for session ", key
+        continue
+      var prompts: seq[string]
+      var valid = true
+      for value in values:
+        if value.kind != JString:
+          valid = false
+          break
+        prompts.add value.getStr()
+      if valid:
+        self.promptHistories[key] = ChatPromptHistory(prompts: prompts)
+      else:
+        log lvlError, "Invalid saved prompt history for session ", key
+
+  proc registerPromptHistorySessionHandlers(self: AgentChatService,
+      events: EventService, sessions: SessionService) =
+    events.listen(self.restoreListener, "session/save",
+      proc(event, data: string) =
+        sessions.setSessionData("plugins.agentChat.promptHistories", self.savePromptHistories()))
+    events.listen(self.restoreListener, "session/restored",
+      proc(event, data: string) =
+        self.restorePromptHistories(sessions.getSessionData(
+          "plugins.agentChat.promptHistories", nil))
+        for view in self.views:
+          let identity = view.sessionIdentity
+          if identity.providerId.len > 0 and identity.sessionId.len > 0:
+            view.setPromptHistory(self.promptHistory(AgentChatSessionRef(
+              providerId: identity.providerId, sessionId: identity.sessionId,
+              location: identity.location, context: identity.context))))
 
   proc hasSessionList(self: AgentChatService, state: SessionRefresh): bool =
     state != nil and state.active and
@@ -643,6 +697,7 @@ when implModule:
       return
     self.unbindView(view)
     view.managedByAgentChat = true
+    view.setPromptHistory(self.promptHistory(session))
     view.sessionIdentity = ChatSessionIdentity(providerId: session.providerId,
       sessionId: session.sessionId, location: session.location, context: session.context,
       providerName: provider.source, sessionName: session.title)
@@ -848,6 +903,9 @@ when implModule:
       view.showSessionList()
     else:
       let saved = view.sessionIdentity
+      view.setPromptHistory(self.promptHistory(AgentChatSessionRef(
+        providerId: saved.providerId, sessionId: saved.sessionId,
+        location: saved.location, context: saved.context)))
       let provider = self.findProvider(saved.providerId)
       if provider == nil or not provider.available or
           (provider.requiresStart and not provider.started and not provider.autoStart):
@@ -1124,6 +1182,8 @@ when implModule:
             currentWorkspace.get.getWorkspacePath() else: ""
           for state in self.sessionLists.values:
             self.updateSessionList(state))
+    self.registerPromptHistorySessionHandlers(getServiceChecked(EventService),
+      getServiceChecked(SessionService))
     getServiceChecked(EventService).listen(self.restoreListener, "session/restored",
       proc(event, data: string) =
         let currentWorkspace = getService(Workspace)

@@ -6,7 +6,7 @@ import input_handler/input_handler
 from nuigi import UiBuilder, UiImageId, UiNodeId
 from nuigi/widgets/anchored_virtuallist import UiAnchoredVirtualListStorage, UiListViewportPosition
 from nuigi/widgets/textfield import TextBoxEnterBehavior, TextBoxResult,
-  TextBoxFillX, TextBoxFitY, TextBoxWrap
+  TextBoxFillX, TextBoxFitY, TextBoxWrap, TextBoxStorage
 
 const currentSourcePath2 = currentSourcePath()
 include module_base
@@ -118,6 +118,9 @@ type
     providerId*, sessionId*, location*, context*: string
     providerName*, sessionName*: string
 
+  ChatPromptHistory* = ref object
+    prompts*: seq[string]
+
   ChatPromptSubmitted* = proc(view: ChatHistoryView, prompt: string)
     {.gcsafe, raises: [].}
 
@@ -172,6 +175,11 @@ type
     restoreViewport: bool
     savedViewport: UiListViewportPosition
     draft: string
+    promptHistory: ChatPromptHistory
+    historyEntries: seq[string]
+    historyIndex: int
+    historyDraft: string
+    promptStorage: TextBoxStorage
     expanded: Table[tuple[message, content: string], bool]
     interactionDrafts: Table[tuple[message, content: string], string]
     formDrafts: Table[tuple[message, content: string], ChatFormDraft]
@@ -356,6 +364,7 @@ proc chatHistorySetSessionProviders(self: ChatHistoryView, providers: seq[ChatSe
   defaultLocation: string)
 proc chatHistorySetStoppedSessionProviders(self: ChatHistoryView, providers: seq[ChatSessionProvider])
 proc chatHistorySetSessionCreationStatus(self: ChatHistoryView, creating: bool, error: string)
+proc chatHistorySetPromptHistory(self: ChatHistoryView, history: ChatPromptHistory)
 {.pop.}
 
 proc new*(_: typedesc[ChatHistoryView]): ChatHistoryView =
@@ -444,6 +453,9 @@ proc setActivity*(self: ChatHistoryView, activity: ChatActivity) =
 proc setUsage*(self: ChatHistoryView, usage: ChatUsage) =
   ## Sets context and credit usage shown below the composer.
   chatHistorySetUsage(self, usage)
+
+proc setPromptHistory*(self: ChatHistoryView, history: ChatPromptHistory) =
+  chatHistorySetPromptHistory(self, history)
 
 when implModule:
   import std/[json, options, sets, strutils, tables, times]
@@ -1586,6 +1598,10 @@ when implModule:
     result.selectedOverlay = self.selectedOverlay
     result.selectedOverlayIndex = self.selectedOverlayIndex
     result.draft = self.draft
+    result.promptHistory = self.promptHistory
+    result.historyEntries = self.historyEntries
+    result.historyIndex = self.historyIndex
+    result.historyDraft = self.historyDraft
     result.sessions = self.sessions
     result.sessionErrors = self.sessionErrors
     result.sessionsLoading = self.sessionsLoading
@@ -1623,12 +1639,51 @@ when implModule:
       result.restoreViewport = true
       result.revealLatest = false
 
+  proc chatHistorySetPromptHistory(self: ChatHistoryView, history: ChatPromptHistory) =
+    if self.promptHistory == history:
+      return
+    if self.historyEntries.len > 0:
+      self.draft = self.historyDraft
+    self.promptHistory = history
+    self.historyEntries.setLen(0)
+    self.historyDraft.setLen(0)
+    self.historyIndex = 0
+    self.markDirty()
+
+  proc navigatePromptHistory(self: ChatHistoryView, older: bool) =
+    if self.promptHistory == nil:
+      return
+    if self.historyEntries.len == 0:
+      if not older or self.promptHistory.prompts.len == 0:
+        return
+      self.historyEntries = self.promptHistory.prompts
+      self.historyIndex = self.historyEntries.len
+      self.historyDraft = self.draft
+    if older:
+      self.historyIndex = max(0, self.historyIndex - 1)
+    else:
+      self.historyIndex = min(self.historyEntries.len, self.historyIndex + 1)
+    if self.historyIndex == self.historyEntries.len:
+      self.draft = self.historyDraft
+      self.historyEntries.setLen(0)
+      self.historyDraft.setLen(0)
+    else:
+      self.draft = self.historyEntries[self.historyIndex]
+    if self.promptStorage != nil:
+      self.promptStorage.cursorPos = self.draft.len
+      self.promptStorage.selectionActive = false
+    self.markDirty()
+
   proc submitPrompt(self: ChatHistoryView, b: var UiBuilder) =
     let value = self.draft.strip
     if value.len == 0:
       return
     if self.onPromptSubmitted != nil:
       let callback = self.onPromptSubmitted
+      if self.promptHistory != nil:
+        self.promptHistory.prompts.add value
+      self.historyEntries.setLen(0)
+      self.historyDraft.setLen(0)
       self.draft.setLen(0)
       self.markDirty()
       b.enqueueNextFrame(proc() = callback(self, value))
@@ -1850,11 +1905,25 @@ when implModule:
           var submitted = false
           b.node:
             discard b.fitY().flex(1, 1, 0)
+            let input = b.frameCtx.input
+            let navigate = b.focusedNode == self.promptNodeId and
+              self.promptNodeId != noneNodeId() and ModControl in input.modsDown and
+              (KeyUp in input.keysPressed or KeyUp in input.keysRepeated or
+                KeyDown in input.keysPressed or KeyDown in input.keysRepeated)
+            if navigate:
+              self.navigatePromptHistory(KeyUp in input.keysPressed or KeyUp in input.keysRepeated)
+              b.frameCtx.input.keysPressed.excl KeyUp
+              b.frameCtx.input.keysPressed.excl KeyDown
+              b.frameCtx.input.keysRepeated.excl KeyUp
+              b.frameCtx.input.keysRepeated.excl KeyDown
             let fieldIndex = b.nodes.len
             submitted = b.textBox(self.draft, "Send a prompt...",
               flags = {TextBoxWrap, TextBoxFillX, TextBoxFitY},
               enterBehavior = TextBoxEnterBehavior.Submit) == TextBoxResult.Submitted
             self.promptNodeId = b.nodes[fieldIndex].id
+            self.promptStorage = b.getOrCreateTextBoxStorage(b.nodes[fieldIndex].addr)
+            if navigate:
+              b.frameCtx.input = input
             b.withParent(fieldIndex):
               discard b.fitX(false).fillX().maskChildren()
           const sendSvg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">" &
@@ -2149,6 +2218,7 @@ when implModule:
 
   proc chatHistoryNew(): ChatHistoryView =
     result = ChatHistoryView()
+    result.promptHistory = ChatPromptHistory()
     result.initView()
     result.getEventHandlersImpl = proc(self: View,
         inject: Table[string, EventHandler]): seq[EventHandler] =

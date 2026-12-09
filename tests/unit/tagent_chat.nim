@@ -70,6 +70,57 @@ proc interactiveProvider(): tuple[provider: AgentChatProvider,
   (provider, cancelled, answers)
 
 suite "Agent chat capability routing":
+  test "Nev session saves and restores prompt histories":
+    let previousServices = gServices
+    gServices = Services()
+    defer: gServices = previousServices
+    let events = EventService()
+    let sessions = SessionService(sessionData: newJObject())
+    gServices.addService(events)
+    gServices.addService(sessions)
+    gServices.waitForServices()
+    let service = AgentChatService(restoreListener: newId())
+    service.registerPromptHistorySessionHandlers(events, sessions)
+    let identity = AgentChatSessionRef(providerId: "provider", sessionId: "session")
+    service.promptHistory(identity).prompts.add "failed attempt"
+    let saved = sessions.saveSession()
+    service.promptHistory(identity).prompts.add "later"
+    sessions.restoreSession(saved)
+    check service.promptHistory(identity).prompts == @["failed attempt"]
+    sessions.restoreSession(newJObject())
+    check service.promptHistory(identity).prompts.len == 0
+
+  test "prompt histories are shared by exact session and survive session state":
+    let service = AgentChatService()
+    let fixture = recordingProvider()
+    require service.registerProviderImpl(fixture.provider)
+    let first = AgentChatSessionRef(providerId: "fixture", sessionId: "one",
+      location: "workspace", context: "project")
+    let second = AgentChatSessionRef(providerId: "fixture", sessionId: "two",
+      location: "workspace", context: "project")
+    let otherContext = AgentChatSessionRef(providerId: "fixture", sessionId: "one",
+      location: "workspace", context: "other")
+    let firstView = ChatHistoryView.new()
+    let secondView = ChatHistoryView.new()
+    service.openSession(firstView, first)
+    service.openSession(secondView, first)
+    let shared = service.promptHistory(first)
+    shared.prompts.add "attempted prompt"
+    check service.promptHistory(first) == shared
+    service.openSession(firstView, second)
+    service.promptHistory(second).prompts.add "different prompt"
+    check service.promptHistory(otherContext).prompts.len == 0
+    service.openSession(firstView, first)
+    check service.promptHistory(first).prompts == @["attempted prompt"]
+    let saved = service.savePromptHistories()
+    let restored = AgentChatService()
+    restored.restorePromptHistories(saved)
+    check restored.promptHistory(first).prompts == @["attempted prompt"]
+    check restored.promptHistory(second).prompts == @["different prompt"]
+    check restored.promptHistory(otherContext).prompts.len == 0
+    restored.restorePromptHistories(nil)
+    check restored.promptHistory(first).prompts.len == 0
+
   test "connection forms go to the first rendered view and their owning provider":
     let service = AgentChatService()
     let firstProvider = newAgentChatProvider("one", "First")

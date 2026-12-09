@@ -1,7 +1,7 @@
-#use agent_chat chat_history event_service
+#use agent_chat chat_history event_service toast
 import std/[json, math, monotimes, options, os, strutils, tables, times]
 import results
-import agent_chat, chat_history, config_provider, service, event_service
+import agent_chat, chat_history, config_provider, service, event_service, toast
 import misc/jsonex as jsonex
 import misc/[async_process, connection, custom_async, event, id]
 import nuigi/debug/profiler
@@ -20,6 +20,7 @@ type
     startImpl: proc(self: AcpProvider): Result[void, AgentChatError] {.gcsafe, raises: [].}
     aliveImpl: proc(self: AcpProvider): bool {.gcsafe, raises: [].}
     closeImpl: proc(self: AcpProvider) {.gcsafe, raises: [].}
+    permissionToastImpl: proc(self: AcpProvider, message: string) {.gcsafe, raises: [].}
     initialized: bool
     supportsList: bool
     supportsLoad: bool
@@ -73,6 +74,9 @@ type
     message: ChatMessage
     responding: bool
     cancelled: bool
+    automatic: bool
+    summary: string
+    localChoices: Table[string, tuple[optionId: string, key: JsonNode]]
 
   AcpRequestTiming = ref object
     pauseStarted: MonoTime
@@ -106,6 +110,7 @@ type
     cancelRequested: bool
     cancelEpoch: uint64
     permissions: seq[AcpPermission]
+    allowedPermissions: seq[JsonNode]
     echoPrompt: string
     echoText: string
     echoUpdates: seq[JsonNode]
@@ -429,6 +434,36 @@ proc toolDetails(state: JsonNode): string =
     parts.add "Output:\n" & output.pretty()
   parts.join("\n\n")
 
+proc permissionKey(params, details, options: JsonNode, choiceIndex: int): JsonNode =
+  let input = details{"rawInput"}
+  if input == nil or input.kind == JNull or
+      (input.kind in {JsonNodeKind.JObject, JsonNodeKind.JArray} and input.len == 0) or
+      (input.kind == JString and input.getStr().len == 0):
+    return nil
+  result = newJObject()
+  for key, value in params:
+    if key notin ["sessionId", "toolCall", "options"]:
+      result[key] = value
+  let operation = newJObject()
+  for key, value in details:
+    if key != "toolCallId":
+      operation[key] = value
+  result["toolCall"] = operation
+  let normalized = newJArray()
+  for option in options:
+    let item = newJObject()
+    for key, value in option:
+      if key != "optionId":
+        item[key] = value
+    normalized.add item
+  result["options"] = normalized
+  result["choiceIndex"] = %choiceIndex
+
+proc firstVisiblePermission(state: AcpReplay): string =
+  for permission in state.permissions:
+    if not permission.automatic:
+      return permission.message.id
+
 proc currentModelName(data: JsonNode): string =
   prof("agentChatAcp.currentModelName")
   if data == nil or data.kind != JObject:
@@ -694,6 +729,8 @@ when implModule:
     self.requestSessions.clear()
     for session in self.replays.values:
       for interaction in session.permissions:
+        if interaction.automatic:
+          continue
         inc session.revision
         self.publishUpdate(AgentChatUpdate(sessionId: session.sessionId,
           revision: session.revision, kind: ChatMessageRemoved, messageId: interaction.message.id))
@@ -706,6 +743,8 @@ when implModule:
       self.needsRestore = true
     for session in self.snapshots.values:
       for permission in session.permissions:
+        if permission.automatic:
+          continue
         inc session.revision
         self.publishUpdate(AgentChatUpdate(sessionId: session.sessionId,
           revision: session.revision, kind: ChatMessageRemoved, messageId: permission.message.id))
@@ -832,7 +871,7 @@ when implModule:
       inc state.revision
       self.publishUpdate(AgentChatUpdate(sessionId: sessionId, revision: state.revision,
         kind: ChatMessageInserted, message: state.messages[index],
-        beforeMessageId: if state.permissions.len > 0: state.permissions[0].message.id else: ""))
+        beforeMessageId: state.firstVisiblePermission()))
     elif index >= 0 and (state.messages[index].blocks[0].text != oldText or
         state.messages[index].blocks[0].stepStatus != oldStatus or
         state.messages[index].blocks[0].title != oldTitle):
@@ -876,7 +915,8 @@ when implModule:
     prof("agentChatAcp.currentSnapshot")
     var messages = state.messages
     for permission in state.permissions:
-      messages.add permission.message
+      if not permission.automatic:
+        messages.add permission.message
     AgentChatSnapshot(messages: messages, revision: state.revision, title: state.title,
       activity: state.activity, status: genericAcpMessage(state.status), usage: state.usage)
 
@@ -957,6 +997,8 @@ when implModule:
       if item == permission:
         state.permissions.delete(i)
         break
+    if permission.automatic:
+      return
     inc state.revision
     self.publishUpdate(AgentChatUpdate(sessionId: state.sessionId, revision: state.revision,
       kind: ChatMessageRemoved, messageId: permission.message.id))
@@ -1010,6 +1052,10 @@ when implModule:
         return sent
     return Result[void, AgentChatError].ok()
 
+  proc respondAcpPermission(provider: AgentChatProvider, session: AgentChatSessionRef,
+      messageId, blockId: string, response: ChatInteractionResponse):
+      Future[Result[void, AgentChatError]] {.async: (raises: []).}
+
   proc receivePermission(self: AcpProvider, request: JsonNode):
       Future[Result[void, AgentChatError]] {.async: (raises: []).} =
     let id = request["id"]
@@ -1021,9 +1067,11 @@ when implModule:
       tool != nil and tool.kind == JObject and tool.stringField("toolCallId").len > 0 and
       options != nil and options.kind == JArray and options.len > 0
     var choices: seq[ChatInteractionChoice]
+    var allowIndices: seq[int]
+    var hasAllowAlways = false
     var seen = initTable[string, bool]()
     if valid:
-      for option in options:
+      for index, option in options.elems:
         let optionId = option.stringField("optionId")
         let name = option.stringField("name")
         let kind = option.stringField("kind")
@@ -1033,11 +1081,16 @@ when implModule:
           of "reject_once": "Reject once"
           of "reject_always": "Reject always"
           else: ""
-        if optionId.len == 0 or name.len == 0 or label.len == 0 or seen.hasKey(optionId):
+        if optionId.len == 0 or label.len == 0 or seen.hasKey(optionId) or
+            (option.hasKey("name") and option["name"].kind != JString):
           valid = false
           break
         seen[optionId] = true
-        choices.add ChatInteractionChoice(id: optionId, label: label & ": " & name)
+        choices.add ChatInteractionChoice(id: optionId, label: if name.len > 0: name else: label)
+        if kind == "allow_once":
+          allowIndices.add index
+        elif kind == "allow_always":
+          hasAllowAlways = true
     let state = self.snapshots.getOrDefault(sessionId)
     if not valid:
       return await self.sendMessage(%*{"jsonrpc": "2.0", "id": id,
@@ -1060,6 +1113,26 @@ when implModule:
     for key, value in tool:
       if value.kind != JNull:
         details[key] = value
+    var localChoices: Table[string, tuple[optionId: string, key: JsonNode]]
+    var automaticOption = ""
+    if not hasAllowAlways:
+      for index in allowIndices:
+        let key = permissionKey(params, details, options, index)
+        if key == nil:
+          continue
+        let option = options[index]
+        var localId = "__nev_allow_always_" & $index
+        while seen.hasKey(localId):
+          localId.add "_"
+        seen[localId] = true
+        localChoices[localId] = (option.stringField("optionId"), key)
+        var localLabel = "Allow always (this session)"
+        if allowIndices.len > 1:
+          let name = option.stringField("name")
+          localLabel.add ": " & (if name.len > 0: name else: option.stringField("optionId"))
+        choices.add ChatInteractionChoice(id: localId, label: localLabel)
+        if key in state.allowedPermissions and automaticOption.len == 0:
+          automaticOption = option.stringField("optionId")
     var text = "Tool call: " & toolId
     let kind = details.stringField("kind")
     if kind.len > 0:
@@ -1075,12 +1148,23 @@ when implModule:
     inc self.nextPermissionId
     let messageId = "acp-permission-" & $self.nextPermissionId
     let permission = AcpPermission(requestId: id, key: $id, sessionId: sessionId, sessionState: state,
+      localChoices: localChoices,
+      summary: if title.len > 0: title elif kind.len > 0: kind else: toolId,
+      automatic: automaticOption.len > 0 and self.sessionAttachments.getOrDefault(sessionId) > 0,
       message: ChatMessage(id: messageId, role: System, author: "Agent",
         blocks: @[ChatBlock(id: messageId & "-choice", kind: Interaction,
           title: "Permission requested" & (if kind.len > 0: ": " & kind else: ""),
           text: text, choices: choices, overlay: true)]))
     self.permissions[permission.key] = permission
     state.permissions.add permission
+    if permission.automatic:
+      let session = AgentChatSessionRef(sessionId: sessionId, location: state.location)
+      self.permissionToastImpl(self, "Automatically allowed: " & permission.summary)
+      let sent = await respondAcpPermission(self, session, messageId, messageId & "-choice",
+        ChatInteractionResponse(choiceId: automaticOption))
+      if sent.isErr and sent.error.code notin ["cancelled", "unknown-permission"]:
+        return sent
+      return Result[void, AgentChatError].ok()
     inc state.revision
     self.publishUpdate(AgentChatUpdate(sessionId: sessionId, revision: state.revision,
       kind: ChatMessageInserted, message: permission.message))
@@ -1755,7 +1839,7 @@ when implModule:
         inc state.revision
         self.publishUpdate(AgentChatUpdate(sessionId: session.sessionId,
           revision: state.revision, kind: ChatMessageInserted, message: state.messages[^1],
-          beforeMessageId: if state.permissions.len > 0: state.permissions[0].message.id else: ""))
+          beforeMessageId: state.firstVisiblePermission()))
         echo.confirmed = true
         if echo.matched and state.steeringEcho == echo:
           state.steeringEcho = nil
@@ -1911,6 +1995,7 @@ when implModule:
       return acpError[void]("unknown-permission", "This Copilot permission request is no longer pending.")
     let content = permission.message.blocks[0]
     var reply: JsonNode
+    var rememberedKey: JsonNode
     if content.isForm:
       let form = formResponse(permission, response)
       if form.isErr:
@@ -1927,7 +2012,12 @@ when implModule:
           break
       if not valid:
         return acpError[void]("invalid-response", "Choose one of the offered Copilot permission options.")
-      reply = permissionResult(permission.requestId, response.choiceId)
+      var optionId = response.choiceId
+      if permission.localChoices.hasKey(optionId):
+        let local = permission.localChoices[optionId]
+        optionId = local.optionId
+        rememberedKey = local.key
+      reply = permissionResult(permission.requestId, optionId)
     if permission.responding:
       return acpError[void]("permission-pending", "A response to this permission request is already being sent.")
     permission.responding = true
@@ -1942,6 +2032,11 @@ when implModule:
           return acpError[void]("cancelled", sent.error.message)
         self.disconnect(sent.error.message)
         return sent
+      if not permission.automatic and rememberedKey != nil and
+          rememberedKey notin state.allowedPermissions:
+        state.allowedPermissions.add rememberedKey.copy()
+      if permission.automatic:
+        self.permissionToastImpl(self, "Automatically allowed: " & permission.summary)
       self.removePermission(permission)
       return Result[void, AgentChatError].ok()
     finally:
@@ -2040,6 +2135,8 @@ when implModule:
       isStartedImpl: proc(provider: AgentChatProvider): bool = AcpProvider(provider).initialized,
       timeoutSeconds: 30,
       startImpl: startProcess, aliveImpl: processAlive, closeImpl: closeProcess,
+      permissionToastImpl: proc(self: AcpProvider, message: string) =
+        getServiceChecked(ToastService).showToast(self.source, message, "info"),
       listSessionsImpl: proc(provider: AgentChatProvider, cursor: string,
           limit: int): AgentChatFuture[AgentChatSessionPage] =
         listAcpSessions(provider, cursor, limit),

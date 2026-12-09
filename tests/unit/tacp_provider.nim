@@ -69,6 +69,7 @@ type FakeConnection = ref object of Connection
   blockNext: bool
   blocked: Future[void]
   closedInput: bool
+  permissionToasts: seq[string]
 
 method send(self: FakeConnection, data: string): Future[void] =
   if self.closedInput:
@@ -113,6 +114,8 @@ proc fixture(replies: seq[string], config: AcpProviderConfig):
     Result[void, AgentChatError].ok()
   provider.aliveImpl = proc(self: AcpProvider): bool = true
   provider.closeImpl = proc(self: AcpProvider) = self.connection = nil
+  provider.permissionToastImpl = proc(self: AcpProvider, message: string) =
+    peer.permissionToasts.add message
   (provider, peer)
 
 proc fixture(replies: seq[string]): tuple[provider: AcpProvider, peer: FakeConnection] =
@@ -1750,7 +1753,10 @@ suite "ACP cancellation and permissions":
     check interaction.blocks[0].title == "Permission requested: execute"
     check interaction.blocks[0].text.contains("execute")
     check interaction.blocks[0].text.contains("echo example")
-    check interaction.blocks[0].choices[2].label.contains("Allow always")
+    check interaction.blocks[0].choices.len == 3
+    check interaction.blocks[0].choices[0].label == "Allow this command"
+    check interaction.blocks[0].choices[1].label == "Reject this command"
+    check interaction.blocks[0].choices[2].label == "Remember"
     check updates.anyIt(it.kind == ChatMessageInserted and
       it.message.role == Assistant and it.beforeMessageId == interaction.id)
     let blockId = interaction.blocks[0].id
@@ -1770,6 +1776,265 @@ suite "ACP cancellation and permissions":
       ChatInteractionResponse(choiceId: "allow"))).error.code == "unknown-permission"
     check waitFor(provider.loadSession(session)).value.messages.len == 2
     peer.enqueue("""{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}""")
+    require waitFor(prompt).isOk
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
+  test "permission labels fall back to their kind when the name is empty":
+    let (provider, peer) = fixture(@[initWithLoad, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    let prompt = provider.sendPrompt(session, "test")
+    let request = parseJson(permissionRequest(%"permission"))
+    request["params"]["options"].elems.delete(2)
+    request["params"]["options"][0]["name"] = %""
+    request["params"]["options"][1].delete("name")
+    peer.enqueue($request)
+    provider.tick()
+    let choices = waitFor(provider.loadSession(session)).value.messages[^1].blocks[0].choices
+    require choices.len == 3
+    check choices[0].label == "Allow once"
+    check choices[1].label == "Reject once"
+    check choices[2].label == "Allow always (this session)"
+    require waitFor(provider.cancelTurn(session)).isOk
+    peer.enqueue("""{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}""")
+    require waitFor(prompt).isOk
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
+  test "local always approval matches exact requests only within the session":
+    let (provider, peer) = fixture(@[initWithLoad,
+      """{"jsonrpc":"2.0","id":2,"result":{}}""",
+      """{"jsonrpc":"2.0","id":3,"result":{}}"""])
+    let first = AgentChatSessionRef(sessionId: "first", location: firstCwd)
+    let second = AgentChatSessionRef(sessionId: "second", location: secondCwd)
+    provider.attachSessionImpl(provider, first)
+    provider.attachSessionImpl(provider, second)
+    require waitFor(provider.loadSession(first)).isOk
+    require waitFor(provider.loadSession(second)).isOk
+    let one = provider.sendPrompt(first, "one")
+    let two = provider.sendPrompt(second, "two")
+    let original = parseJson(permissionRequest(%"first", "first"))
+    original["params"]["options"].elems.delete(2)
+    peer.enqueue($original)
+    provider.tick()
+    check provider.snapshots[first.sessionId].allowedPermissions.len == 0
+    check not peer.sent.anyIt(parseJson(it){"result", "outcome"} != nil)
+    check peer.permissionToasts.len == 0
+    let item = waitFor(provider.loadSession(first)).value.messages[^1]
+    require item.blocks[0].choices.len == 3
+    let localId = item.blocks[0].choices[^1].id
+    check item.blocks[0].choices[^1].label.contains("this session")
+    require waitFor(provider.respondToInteraction(first, item.id, item.blocks[0].id,
+      ChatInteractionResponse(choiceId: localId))).isOk
+    check parseJson(peer.sent[^1])["result"]["outcome"]["optionId"].getStr() == "allow"
+    check peer.permissionToasts.len == 0
+
+    let repeat = parseJson($original)
+    repeat["id"] = %"repeat"
+    repeat["params"]["toolCall"]["toolCallId"] = %"different-tool"
+    repeat["params"]["options"][0]["optionId"] = %"new-allow-id"
+    peer.blockNext = true
+    peer.enqueue($repeat)
+    provider.tick()
+    require peer.blocked != nil
+    check peer.permissionToasts.len == 0
+    peer.blocked.complete()
+    provider.tick()
+    let reply = parseJson(peer.sent[^1])
+    check reply["id"].getStr() == "repeat"
+    check reply["result"]["outcome"]["optionId"].getStr() == "new-allow-id"
+    check peer.permissionToasts == @["Automatically allowed: Run a command"]
+    check waitFor(provider.loadSession(first)).value.messages.len == 1
+
+    let changed = parseJson($repeat)
+    changed["id"] = %"changed"
+    changed["params"]["toolCall"]["rawInput"]["command"] = %"echo different"
+    peer.enqueue($changed)
+    let other = parseJson($repeat)
+    other["id"] = %"other"
+    other["params"]["sessionId"] = %"second"
+    peer.enqueue($other)
+    provider.tick()
+    check waitFor(provider.loadSession(first)).value.messages.len == 2
+    check waitFor(provider.loadSession(second)).value.messages.len == 2
+    require waitFor(provider.cancelTurn(first)).isOk
+    require waitFor(provider.cancelTurn(second)).isOk
+    peer.enqueue("""{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled"}}""")
+    peer.enqueue("""{"jsonrpc":"2.0","id":5,"result":{"stopReason":"cancelled"}}""")
+    require waitFor(one).isOk
+    require waitFor(two).isOk
+    provider.detachSessionImpl(provider, first)
+    provider.detachSessionImpl(provider, second)
+    provider.shutdownImpl(provider)
+
+  test "allow once does not enable automatic approval for the next identical request":
+    let (provider, peer) = fixture(@[initWithLoad, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    let prompt = provider.sendPrompt(session, "test")
+    let request = parseJson(permissionRequest(%"first"))
+    request["params"]["options"].elems.delete(2)
+    peer.enqueue($request)
+    provider.tick()
+    let item = waitFor(provider.loadSession(session)).value.messages[^1]
+    require waitFor(provider.respondToInteraction(session, item.id, item.blocks[0].id,
+      ChatInteractionResponse(choiceId: "allow"))).isOk
+    let sentCount = peer.sent.len
+    request["id"] = %"second"
+    peer.enqueue($request)
+    provider.tick()
+    check peer.sent.len == sentCount
+    check provider.snapshots[session.sessionId].allowedPermissions.len == 0
+    check waitFor(provider.loadSession(session)).value.messages[^1].blocks[0].kind == Interaction
+    check peer.permissionToasts.len == 0
+    require waitFor(provider.cancelTurn(session)).isOk
+    peer.enqueue("""{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}""")
+    require waitFor(prompt).isOk
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
+  test "a local always decision is remembered only after its response succeeds":
+    let (provider, peer) = fixture(@[initWithLoad, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    let prompt = provider.sendPrompt(session, "test")
+    let request = parseJson(permissionRequest(%"first"))
+    request["params"]["options"].elems.delete(2)
+    peer.enqueue($request)
+    provider.tick()
+    let item = waitFor(provider.loadSession(session)).value.messages[^1]
+    peer.blockNext = true
+    let decision = provider.respondToInteraction(session, item.id, item.blocks[0].id,
+      ChatInteractionResponse(choiceId: item.blocks[0].choices[^1].id))
+    require peer.blocked != nil
+    check not decision.finished()
+    check provider.snapshots[session.sessionId].allowedPermissions.len == 0
+    request["id"] = %"during-write"
+    peer.enqueue($request)
+    provider.tick()
+    check provider.snapshots[session.sessionId].permissions.len == 2
+    check provider.snapshots[session.sessionId].permissions.allIt(not it.automatic)
+    peer.blocked.complete()
+    require waitFor(decision).isOk
+    check provider.snapshots[session.sessionId].allowedPermissions.len == 1
+    check peer.permissionToasts.len == 0
+    require waitFor(provider.cancelTurn(session)).isOk
+    peer.enqueue("""{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}""")
+    require waitFor(prompt).isOk
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
+  test "local approval is unavailable without identifiable input":
+    let (provider, peer) = fixture(@[initWithLoad, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    let prompt = provider.sendPrompt(session, "test")
+    let request = parseJson(permissionRequest(%"permission"))
+    request["params"]["options"].elems.delete(2)
+    request["params"]["toolCall"].delete("rawInput")
+    peer.enqueue($request)
+    provider.tick()
+    let item = waitFor(provider.loadSession(session)).value.messages[^1]
+    check item.blocks[0].choices.len == 2
+    require waitFor(provider.cancelTurn(session)).isOk
+    peer.enqueue("""{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}""")
+    require waitFor(prompt).isOk
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
+  test "local option IDs do not collide with agent choices":
+    let (provider, peer) = fixture(@[initWithLoad, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    let prompt = provider.sendPrompt(session, "test")
+    let request = parseJson(permissionRequest(%"first"))
+    request["params"]["options"].elems.delete(2)
+    request["params"]["options"][1]["optionId"] = %"__nev_allow_always_0"
+    request["params"]["toolCall"]["rawInput"] = %"echo example"
+    peer.enqueue($request)
+    provider.tick()
+    let item = waitFor(provider.loadSession(session)).value.messages[^1]
+    let choices = item.blocks[0].choices
+    require choices.len == 3
+    check choices[2].id != choices[1].id
+    require waitFor(provider.respondToInteraction(session, item.id, item.blocks[0].id,
+      ChatInteractionResponse(choiceId: choices[2].id))).isOk
+    check parseJson(peer.sent[^1])["result"]["outcome"]["optionId"].getStr() == "allow"
+    peer.enqueue("""{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}""")
+    require waitFor(prompt).isOk
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
+  test "cancellation prevents a queued automatic approval":
+    let (provider, peer) = fixture(@[initWithLoad, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    let prompt = provider.sendPrompt(session, "test")
+    let request = parseJson(permissionRequest(%"first"))
+    request["params"]["options"].elems.delete(2)
+    peer.enqueue($request)
+    provider.tick()
+    let item = waitFor(provider.loadSession(session)).value.messages[^1]
+    require waitFor(provider.respondToInteraction(session, item.id, item.blocks[0].id,
+      ChatInteractionResponse(choiceId: item.blocks[0].choices[^1].id))).isOk
+    peer.blockNext = true
+    let blocker = provider.sendMessage(%*{"jsonrpc": "2.0", "method": "test/block"})
+    require peer.blocked != nil
+    request["id"] = %"automatic"
+    peer.enqueue($request)
+    provider.tick()
+    let cancelling = provider.cancelTurn(session)
+    peer.blocked.complete()
+    require waitFor(blocker).isOk
+    require waitFor(cancelling).isOk
+    var found = false
+    for line in peer.sent:
+      let wire = parseJson(line)
+      if wire{"id"} != nil and wire["id"].kind == JString and wire["id"].getStr() == "automatic":
+        found = true
+        check wire["result"]["outcome"]["outcome"].getStr() == "cancelled"
+    check found
+    check peer.permissionToasts.len == 0
+    peer.enqueue("""{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}""")
+    require waitFor(prompt).isOk
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
+  test "cancelled local approval is not remembered":
+    let (provider, peer) = fixture(@[initWithLoad, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    let prompt = provider.sendPrompt(session, "test")
+    let request = parseJson(permissionRequest(%"first"))
+    request["params"]["options"].elems.delete(2)
+    peer.enqueue($request)
+    provider.tick()
+    let item = waitFor(provider.loadSession(session)).value.messages[^1]
+    peer.blockNext = true
+    let blocker = provider.sendMessage(%*{"jsonrpc": "2.0", "method": "test/block"})
+    let decision = provider.respondToInteraction(session, item.id, item.blocks[0].id,
+      ChatInteractionResponse(choiceId: item.blocks[0].choices[^1].id))
+    peer.enqueue("""{"jsonrpc":"2.0","method":"$/cancel_request","params":{"id":"first"}}""")
+    provider.tick()
+    peer.blocked.complete()
+    require waitFor(blocker).isOk
+    check waitFor(decision).error.code == "cancelled"
+    provider.tick()
+    request["id"] = %"again"
+    peer.enqueue($request)
+    provider.tick()
+    let again = waitFor(provider.loadSession(session)).value.messages[^1]
+    check again.blocks[0].choices[^1].label.contains("this session")
+    require waitFor(provider.cancelTurn(session)).isOk
+    peer.enqueue("""{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}""")
     require waitFor(prompt).isOk
     provider.detachSessionImpl(provider, session)
     provider.shutdownImpl(provider)
