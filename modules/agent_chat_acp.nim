@@ -47,6 +47,8 @@ type
     attachmentEpochs: Table[string, uint64]
     needsRestore: bool
     snapshots: Table[string, AcpReplay]
+    creatingSessions: int
+    earlyCommands: Table[string, seq[ChatCommand]]
     permissions: Table[string, AcpPermission]
 
   AcpProviderConfig = object
@@ -97,6 +99,7 @@ type
     revision: uint64
     activity: ChatActivity
     usage: ChatUsage
+    commands: seq[ChatCommand]
     modelConfigId: string
     status: string
     sending: bool
@@ -534,6 +537,25 @@ proc applyModels(replay: AcpReplay, data: JsonNode) =
         unique.add option
     replay.usage.models = unique
 
+proc parseCommands(update: JsonNode): Result[seq[ChatCommand], AgentChatError] =
+  let items = update{"availableCommands"}
+  if items == nil or items.kind != JArray:
+    return acpError[seq[ChatCommand]]("invalid-response", "ACP returned invalid available commands.")
+  var commands: seq[ChatCommand]
+  for item in items:
+    if item.kind != JObject or item{"name"} == nil or item["name"].kind != JString or
+        item{"description"} == nil or item["description"].kind != JString:
+      return acpError[seq[ChatCommand]]("invalid-response", "ACP returned an invalid available command.")
+    let input = item{"input"}
+    var hint = ""
+    if input != nil and input.kind != JNull:
+      if input.kind != JObject or input{"hint"} == nil or input["hint"].kind != JString:
+        return acpError[seq[ChatCommand]]("invalid-response", "ACP returned an invalid command input.")
+      hint = input["hint"].getStr()
+    commands.add ChatCommand(name: item["name"].getStr(),
+      description: item["description"].getStr(), inputHint: hint)
+  Result[seq[ChatCommand], AgentChatError].ok(commands)
+
 proc applyReplay(replay: AcpReplay, params: JsonNode): Result[void, AgentChatError] =
   prof("agentChatAcp.applyReplay")
   if params == nil or params.kind != JObject or params.stringField("sessionId") != replay.sessionId or
@@ -634,7 +656,12 @@ proc applyReplay(replay: AcpReplay, params: JsonNode): Result[void, AgentChatErr
       replay.usage.currency = cost.stringField("currency")
   of "config_option_update":
     replay.applyModels(update)
-  of "available_commands_update", "current_mode_update":
+  of "available_commands_update":
+    let parsed = parseCommands(update)
+    if parsed.isErr:
+      return Result[void, AgentChatError].err(parsed.error)
+    replay.commands = parsed.value
+  of "current_mode_update":
     discard
   else:
     if kind.len == 0:
@@ -759,6 +786,7 @@ when implModule:
         revision: session.revision, kind: ChatStatusUpdated,
         presentationStatus: ChatDisconnected, status: message))
     self.snapshots.clear()
+    self.earlyCommands.clear()
     for interaction in self.permissions.values:
       if interaction.originRequestId != 0:
         self.publishConnectionUpdate(AgentChatUpdate(kind: ChatMessageRemoved,
@@ -788,6 +816,14 @@ when implModule:
     if replay != nil and sessionId == replay.sessionId:
       return replay.applyReplay(params)
     if not self.snapshots.hasKey(sessionId):
+      if self.creatingSessions > 0 and params{"update"}.stringField("sessionUpdate") == "available_commands_update":
+        let parsed = parseCommands(params["update"])
+        if parsed.isErr:
+          return Result[void, AgentChatError].err(parsed.error)
+        if self.earlyCommands.hasKey(sessionId) or self.earlyCommands.len < 64:
+          self.earlyCommands[sessionId] = parsed.value
+        else:
+          return acpError[void]("invalid-response", "ACP sent too many unknown session command updates.")
       return Result[void, AgentChatError].ok()
     let state = self.snapshots[sessionId]
     let update = params{"update"}
@@ -837,6 +873,7 @@ when implModule:
             return applied
     let oldSessionTitle = state.title
     let oldUsage = state.usage
+    let oldCommands = state.commands
     let oldCount = state.messages.len
     var index = -1
     case kind
@@ -862,6 +899,10 @@ when implModule:
       inc state.revision
       self.publishUpdate(AgentChatUpdate(sessionId: sessionId, revision: state.revision,
         kind: ChatUsageUpdated, usage: state.usage))
+    if state.commands != oldCommands:
+      inc state.revision
+      self.publishUpdate(AgentChatUpdate(sessionId: sessionId, revision: state.revision,
+        kind: ChatCommandsUpdated, commands: state.commands))
     if state.title != oldSessionTitle:
       inc state.revision
       self.publishUpdate(AgentChatUpdate(sessionId: sessionId, revision: state.revision,
@@ -918,7 +959,8 @@ when implModule:
       if not permission.automatic:
         messages.add permission.message
     AgentChatSnapshot(messages: messages, revision: state.revision, title: state.title,
-      activity: state.activity, status: genericAcpMessage(state.status), usage: state.usage)
+      activity: state.activity, status: genericAcpMessage(state.status), usage: state.usage,
+      commands: state.commands)
 
   proc sendMessage(self: AcpProvider, message: JsonNode,
       allowed: proc(): bool {.gcsafe, raises: [].} = nil,
@@ -1159,7 +1201,6 @@ when implModule:
     state.permissions.add permission
     if permission.automatic:
       let session = AgentChatSessionRef(sessionId: sessionId, location: state.location)
-      self.permissionToastImpl(self, "Automatically allowed: " & permission.summary)
       let sent = await respondAcpPermission(self, session, messageId, messageId & "-choice",
         ChatInteractionResponse(choiceId: automaticOption))
       if sent.isErr and sent.error.code notin ["cancelled", "unknown-permission"]:
@@ -1610,6 +1651,11 @@ when implModule:
     let initialized = await self.ensureInitialized()
     if initialized.isErr:
       return Result[AgentChatSession, AgentChatError].err(initialized.error)
+    inc self.creatingSessions
+    defer:
+      dec self.creatingSessions
+      if self.creatingSessions == 0:
+        self.earlyCommands.clear()
     let response = await self.request("session/new", %*{
       "cwd": location, "mcpServers": []})
     if response.isErr:
@@ -1622,6 +1668,9 @@ when implModule:
       status: "Connected to Copilot ACP.", activity: ChatActivityIdle,
       toolIndices: initTable[string, int](), toolStates: initTable[string, JsonNode]())
     created.applyModels(response.value)
+    if self.earlyCommands.hasKey(id):
+      created.commands = self.earlyCommands[id]
+      self.earlyCommands.del(id)
     self.snapshots[id] = created
     return Result[AgentChatSession, AgentChatError].ok(
       AgentChatSession(id: id, title: id, location: location))

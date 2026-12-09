@@ -63,6 +63,235 @@ proc composerSvg(context: pointer, source: string, width, height: int): UiSvgIma
   UiSvgImage(imageId: UiImageId(91), uv1: nuiMath.vec2(1, 1))
 
 suite "Chat history":
+  test "slash command completion navigates and inserts without submitting":
+    var b = newBuilder(measureChatText)
+    let history = ChatHistoryView.new()
+    var submitted = ""
+    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: string) =
+      {.cast(gcsafe).}: submitted = prompt
+    history.setCommands(@[ChatCommand(name: "plan", description: "Plan work",
+      inputHint: "task"), ChatCommand(name: "ping", description: "Ping")])
+    history.draft = "/p"
+    b.historyFrame(history)
+    require b.requestFocus(history.promptNodeId)
+    b.historyFrame(history)
+    check b.textPresent("Plan work")
+    b.historyFrame(history, input = UiInputSnapshot(keysPressed: {KeyDown}))
+    check history.commandSelection == 1
+    b.historyFrame(history, input = UiInputSnapshot(keysPressed: {KeyTab}))
+    check history.draft == "/ping "
+    check submitted == ""
+    check history.promptStorage.cursorPos == history.draft.len
+    b.historyFrame(history, input = UiInputSnapshot(keysPressed: {KeyEnter}))
+    b.historyFrame(history)
+    check submitted == "/ping"
+    history.draft = "/p"
+    b.historyFrame(history)
+    require b.requestFocus(history.promptNodeId)
+    b.historyFrame(history, input = UiInputSnapshot(keysPressed: {KeyEscape}))
+    check history.matchingCommands().len == 0
+    history.draft = "/pl"
+    b.historyFrame(history)
+    check history.matchingCommands().len == 1
+    history.setCommands(@[])
+    check history.matchingCommands().len == 0
+
+  test "command completion overlays the history above the composer":
+    for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
+      var b = newBuilder(measureChatText)
+      b.backendType = backend
+      if backend == UiBackendType.Terminal:
+        b.defaultText.fontSize = 1
+        for style in b.themeTextStyles.mitems:
+          style.fontSize = 1
+        for style in b.themeStyles.mitems:
+          style.paddingX = 0
+          style.paddingY = 0
+      let history = ChatHistoryView.new()
+      history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: string) = discard
+      history.setCommands(@[ChatCommand(name: "plan", description: "Plan", inputHint: "task")])
+      history.draft = "/"
+      b.historyFrame(history)
+      var overlay = -1
+      var composer = -1
+      var panel = -1
+      var name = -1
+      var description = -1
+      for index, node in b.frame.nodes:
+        if node.debugName == "chat-command-overlay": overlay = index
+        if node.debugName == "chat-composer": composer = index
+        if node.debugName == "chat-command-list": panel = index
+        if b.nodeText(index).text == "/plan  task".uiString: name = index
+        if b.nodeText(index).text == "Plan".uiString: description = index
+      require overlay >= 0 and composer >= 0 and panel >= 0 and name >= 0 and description >= 0
+      let bottom = b.absoluteNodePos(overlay).y + b.frame.nodes[overlay].size.y
+      check bottom <= b.absoluteNodePos(composer).y
+      let panelTop = b.absoluteNodePos(panel).y
+      let panelBottom = panelTop + b.frame.nodes[panel].size.y
+      check panelBottom <= b.absoluteNodePos(composer).y
+      check b.absoluteNodePos(name).y >= panelTop
+      check b.absoluteNodePos(name).y + b.frame.nodes[name].size.y <= panelBottom
+      check b.absoluteNodePos(description).x >=
+        b.absoluteNodePos(name).x + b.frame.nodes[name].size.x
+      check abs((b.absoluteNodePos(description).y + b.frame.nodes[description].size.y / 2) -
+        (b.absoluteNodePos(name).y + b.frame.nodes[name].size.y / 2)) <= 1
+      check panelBottom - (b.absoluteNodePos(name).y + b.frame.nodes[name].size.y) <=
+        b.absoluteNodePos(name).y - panelTop + 1
+      history.setMessages(@[ChatMessage(id: "permission", role: System,
+        blocks: @[ChatBlock(id: "choice", kind: Interaction, overlay: true, title: "Permission")])])
+      b.historyFrame(history)
+      check b.textPresent("Permission")
+      for node in b.frame.nodes:
+        check node.debugName != "chat-command-overlay"
+
+  test "clicking a completion inserts it without submitting":
+    var b = newBuilder(measureChatText)
+    let history = ChatHistoryView.new()
+    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: string) =
+      raiseAssert("Completion must not submit")
+    history.setCommands(@[ChatCommand(name: "plan", description: "Plan", inputHint: "task")])
+    history.draft = "/"
+    b.historyFrame(history)
+    var buttonIndex = -1
+    for index in 0 ..< b.frame.nodes.len:
+      if b.nodeText(index).text == "/plan  task".uiString:
+        buttonIndex = index
+    require buttonIndex >= 0
+    let mouse = b.absoluteNodePos(buttonIndex) + b.frame.nodes[buttonIndex].size * 0.5'f32
+    b.historyFrame(history, input = UiInputSnapshot(mouse: mouse,
+      mousePressed: {MouseLeft}, mouseDown: {MouseLeft}))
+    b.historyFrame(history, input = UiInputSnapshot(mouse: mouse,
+      mouseReleased: {MouseLeft}))
+    b.flushNextFrameActions()
+    check history.draft == "/plan "
+
+  test "command rows stay visible when selection advances":
+    for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
+      var b = newBuilder(measureChatText)
+      b.backendType = backend
+      if backend == UiBackendType.Terminal:
+        b.defaultText.fontSize = 1
+        for style in b.themeTextStyles.mitems:
+          style.fontSize = 1
+        for style in b.themeStyles.mitems:
+          style.paddingX = 0
+          style.paddingY = 0
+      let history = ChatHistoryView.new()
+      history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: string) = discard
+      history.setCommands(@[ChatCommand(name: "one", description: "First"),
+        ChatCommand(name: "two", description: "Second"),
+        ChatCommand(name: "three", description: "Third"),
+        ChatCommand(name: "four", description: "Fourth")])
+      history.draft = "/"
+      b.historyFrame(history)
+      require b.requestFocus(history.promptNodeId)
+      b.historyFrame(history)
+      for i in 0 .. 2:
+        b.historyFrame(history, input = UiInputSnapshot(keysPressed: {KeyDown}))
+      var panel = -1
+      var selected = -1
+      for index, node in b.frame.nodes:
+        if node.debugName == "chat-command-list": panel = index
+        if b.nodeText(index).text == "/four".uiString: selected = index
+      require panel >= 0 and selected >= 0
+      let top = b.absoluteNodePos(panel).y
+      let bottom = top + b.frame.nodes[panel].size.y
+      check b.absoluteNodePos(selected).y >= top
+      check b.absoluteNodePos(selected).y + b.frame.nodes[selected].size.y <= bottom
+
+  test "command rows keep padding and right-align details when selection changes":
+    var b = newBuilder(measureChatText)
+    let history = ChatHistoryView.new()
+    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: string) = discard
+    history.setCommands(@[ChatCommand(name: "first", description: "First detail"),
+      ChatCommand(name: "second", description: "Second detail")])
+    history.draft = "/"
+    b.historyFrame(history)
+    require b.requestFocus(history.promptNodeId)
+    b.historyFrame(history)
+    var nameX, detailRight, otherNameX, otherDetailRight: array[2, float32]
+    for pass in 0 .. 1:
+      for index, node in b.frame.nodes:
+        if b.nodeText(index).text == "/first".uiString:
+          nameX[pass] = b.absoluteNodePos(index).x
+        if b.nodeText(index).text == "First detail".uiString:
+          detailRight[pass] = b.absoluteNodePos(index).x + node.size.x
+        if b.nodeText(index).text == "/second".uiString:
+          otherNameX[pass] = b.absoluteNodePos(index).x
+        if b.nodeText(index).text == "Second detail".uiString:
+          otherDetailRight[pass] = b.absoluteNodePos(index).x + node.size.x
+      if pass == 0:
+        b.historyFrame(history, input = UiInputSnapshot(keysPressed: {KeyDown}))
+    check nameX[0] == nameX[1]
+    check nameX[0] == otherNameX[0]
+    check nameX[1] == otherNameX[1]
+    check detailRight[0] == detailRight[1]
+    check detailRight[0] == otherDetailRight[0]
+    check detailRight[1] == otherDetailRight[1]
+    check detailRight[0] > 350
+
+  test "command list virtualizes and follows keyboard selection":
+    var b = newBuilder(measureChatText)
+    let history = ChatHistoryView.new()
+    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: string) = discard
+    var commands: seq[ChatCommand]
+    for index in 0 ..< 100:
+      commands.add ChatCommand(name: "command" & $index, description: "Description")
+    history.setCommands(commands)
+    history.draft = "/"
+    b.historyFrame(history)
+    require b.requestFocus(history.promptNodeId)
+    b.historyFrame(history)
+    require history.commandList != nil
+    check history.commandList.itemCount == 100
+    var rows = 0
+    for node in b.frame.nodes:
+      if node.debugName == "chat-command-row":
+        inc rows
+    check rows < 30
+    b.historyFrame(history, input = UiInputSnapshot(keysPressed: {KeyUp}))
+    b.historyFrame(history)
+    check history.commandSelection == 99
+    let visible = history.commandList.visibleItemRange()
+    check visible.first <= 99 and visible.last >= 99
+    check b.textPresent("/command99")
+    history.draft = "/command9"
+    b.historyFrame(history)
+    check history.commandSelection == 0
+    check history.commandList.visibleItemRange().first == 0
+    check b.textPresent("/command9")
+
+  test "command list scrolls without forcing the selection back into view":
+    var b = newBuilder(measureChatText)
+    b.backendType = UiBackendType.Terminal
+    b.defaultText.fontSize = 1
+    for style in b.themeTextStyles.mitems:
+      style.fontSize = 1
+    for style in b.themeStyles.mitems:
+      style.paddingX = 0
+      style.paddingY = 0
+    let history = ChatHistoryView.new()
+    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: string) = discard
+    var commands: seq[ChatCommand]
+    for index in 0 ..< 100:
+      commands.add ChatCommand(name: "command" & $index, description: "Description")
+    history.setCommands(commands)
+    history.draft = "/"
+    b.historyFrame(history, height = 40)
+    b.historyFrame(history, height = 40)
+    var viewport = -1
+    for index, node in b.frame.nodes:
+      if node.debugName == "dynamic-virtual-list-viewport":
+        viewport = index
+    require viewport >= 0
+    let mouse = b.absoluteNodePos(viewport) + b.frame.nodes[viewport].size * 0.5'f32
+    b.historyFrame(history, input = UiInputSnapshot(mouse: mouse), height = 40)
+    b.historyFrame(history, input = UiInputSnapshot(mouse: mouse,
+      wheel: nuiMath.vec2(0, -3)), height = 40)
+    b.historyFrame(history, input = UiInputSnapshot(mouse: mouse), height = 40)
+    check history.commandList.visibleItemRange().first > 0
+    check history.commandSelection == 0
+
   test "control arrows navigate attempted prompts and restore the unfinished draft":
     var b = newBuilder(measureChatText)
     let history = ChatHistoryView.new()

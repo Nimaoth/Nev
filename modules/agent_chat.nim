@@ -45,11 +45,12 @@ type
     activity*: ChatActivity
     status*: string
     usage*: ChatUsage
+    commands*: seq[ChatCommand]
 
   AgentChatUpdateKind* = enum
     ChatMessageInserted, ChatMessageUpdated, ChatMessageRemoved,
     ChatBlockInserted, ChatBlockUpdated, ChatBlockRemoved, ChatStatusUpdated,
-    ChatActivityUpdated, ChatSessionTitleUpdated, ChatUsageUpdated
+    ChatActivityUpdated, ChatSessionTitleUpdated, ChatUsageUpdated, ChatCommandsUpdated
 
   AgentChatUpdate* = object
     title*: string
@@ -66,6 +67,7 @@ type
     presentationStatus*: ChatPresentationStatus
     activity*: ChatActivity
     usage*: ChatUsage
+    commands*: seq[ChatCommand]
 
   AgentChatProvider* = ref object of RootObj
     instanceId*: string
@@ -576,12 +578,16 @@ when implModule:
       binding.view.setPresentationStatus(update.presentationStatus, update.status)
       if update.presentationStatus == ChatDisconnected:
         binding.view.onPromptSubmitted = nil
+        binding.view.setCommands(@[])
       true
     of ChatActivityUpdated:
       binding.view.setActivity(update.activity)
       true
     of ChatUsageUpdated:
       binding.view.setUsage(update.usage)
+      true
+    of ChatCommandsUpdated:
+      binding.view.setCommands(update.commands)
       true
     of ChatSessionTitleUpdated:
       binding.view.sessionIdentity.sessionName = update.title
@@ -680,6 +686,7 @@ when implModule:
     binding.view.setPresentationStatus(ChatReady, snapshot.status)
     binding.view.setActivity(snapshot.activity)
     binding.view.setUsage(snapshot.usage)
+    binding.view.setCommands(snapshot.commands)
     self.setPromptSubmission(binding.view,
       SendPrompt in binding.provider.capabilities and binding.provider.sendPromptImpl != nil)
     self.drainUpdates(binding)
@@ -702,6 +709,7 @@ when implModule:
       sessionId: session.sessionId, location: session.location, context: session.context,
       providerName: provider.source, sessionName: session.title)
     view.setMessages(@[])
+    view.setCommands(@[])
     view.setActivity(ChatActivityUnknown)
     view.setCancelAvailable(CancelTurn in provider.capabilities)
     self.setPromptSubmission(view, false)

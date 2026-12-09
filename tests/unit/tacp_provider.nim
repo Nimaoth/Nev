@@ -465,6 +465,19 @@ suite "ACP session listing":
     check peer.sent.len == 2
     provider.detachSessionImpl(provider, reference)
 
+  test "captures commands announced before the creation response":
+    let (provider, _) = fixture(@[initOk,
+      update("available_commands_update", %*{"availableCommands": [
+        {"name": "plan", "description": "Plan work", "input": {"hint": "task"}}]}, "new-session"),
+      """{"jsonrpc":"2.0","id":2,"result":{"sessionId":"new-session"}}"""])
+    require waitFor(agent_chat.createSession(provider, firstCwd)).isOk
+    let snapshot = waitFor provider.loadSession(
+      AgentChatSessionRef(sessionId: "new-session", location: firstCwd))
+    require snapshot.isOk
+    check snapshot.value.commands == @[ChatCommand(name: "plan",
+      description: "Plan work", inputHint: "task")]
+    check snapshot.value.messages.len == 0
+
   test "rejects malformed creation responses":
     let (provider, _) = fixture(@[initOk,
       """{"jsonrpc":"2.0","id":2,"result":{}}"""])
@@ -603,6 +616,36 @@ suite "ACP session listing":
     check provider.process == nil
 
 suite "ACP history replay":
+  test "command lists replay, replace, clear and remain session scoped":
+    let (provider, _) = fixture(@[initWithLoad,
+      update("available_commands_update", %*{"availableCommands": [
+        {"name": "test", "description": "Run tests"}]}),
+      """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let loaded = waitFor provider.loadSession(
+      AgentChatSessionRef(sessionId: "session", location: firstCwd))
+    require loaded.isOk
+    check loaded.value.commands == @[ChatCommand(name: "test", description: "Run tests")]
+    check loaded.value.messages.len == 0
+    provider.snapshots["other"] = AcpReplay(sessionId: "other")
+    var updates: seq[AgentChatUpdate]
+    discard provider.onUpdate.subscribe(proc(update: AgentChatUpdate) =
+      {.cast(gcsafe).}: updates.add update)
+    require provider.handleUpdate(%*{"sessionId": "session", "update": {
+      "sessionUpdate": "available_commands_update", "availableCommands": [
+        {"name": "plan", "description": "Plan", "input": {"hint": "subject"}}]}}, nil).isOk
+    require updates.len == 1
+    check updates[0].kind == ChatCommandsUpdated
+    check updates[0].commands[0].inputHint == "subject"
+    check provider.snapshots["other"].commands.len == 0
+    require provider.handleUpdate(%*{"sessionId": "session", "update": {
+      "sessionUpdate": "available_commands_update", "availableCommands": []}}, nil).isOk
+    check updates.len == 2
+    check provider.snapshots["session"].currentSnapshot().commands.len == 0
+    check provider.handleUpdate(%*{"sessionId": "session", "update": {
+      "sessionUpdate": "available_commands_update", "availableCommands": [
+        {"name": "bad", "description": "Bad", "input": {}}]}}, nil).isErr
+    check updates.len == 2
+
   test "session info titles survive replay and publish live metadata updates":
     let replay = AcpReplay(sessionId: "session")
     let params = %*{"sessionId":"session","update":{
@@ -888,6 +931,20 @@ suite "ACP live updates":
     provider.shutdownImpl(provider)
 
 suite "ACP prompt submission":
+  test "slash commands use the ordinary text prompt":
+    let (provider, peer) = fixture(@[initWithLoad,
+      """{"jsonrpc":"2.0","id":2,"result":{}}""",
+      """{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    require waitFor(provider.sendPrompt(session, "/plan add tests")).isOk
+    let request = parseJson(peer.sent[^1])
+    check request["method"].getStr() == "session/prompt"
+    check request["params"]["prompt"] == %*[{"type": "text", "text": "/plan add tests"}]
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
   test "concurrent sessions route prompts, replay, permissions and cancellation independently":
     let (provider, peer) = fixture(@[initWithLoad,
       """{"jsonrpc":"2.0","id":2,"result":{}}""",

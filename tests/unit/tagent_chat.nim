@@ -576,6 +576,29 @@ suite "Agent chat capability routing":
     check second.onPromptSubmitted == nil
     service.unbindView(second)
 
+  test "command updates queue behind snapshots and stay session scoped":
+    let fixture = pendingProvider()
+    let service = AgentChatService(providers: @[fixture.provider])
+    let first = ChatHistoryView.new()
+    let second = ChatHistoryView.new()
+    service.openSession(first, AgentChatSessionRef(providerId: "pending", sessionId: "first"))
+    service.openSession(second, AgentChatSessionRef(providerId: "pending", sessionId: "second"))
+    fixture.provider.publishUpdate(AgentChatUpdate(sessionId: "first", revision: 1,
+      kind: ChatCommandsUpdated, commands: @[ChatCommand(name: "plan", description: "Plan")]))
+    check service.bindings[0].queuedUpdates.len == 1
+    check service.bindings[1].queuedUpdates.len == 0
+    fixture.snapshot.complete(Result[AgentChatSnapshot, AgentChatError].ok(
+      AgentChatSnapshot(commands: @[ChatCommand(name: "old", description: "Old")])))
+    try:
+      waitFor sleepAsync(20)
+    except CancelledError:
+      raiseAssert("Test wait was cancelled")
+    check service.bindings[0].lastRevision == 1
+    check service.bindings[1].lastRevision == 0
+    check service.bindings[0].snapshotReady
+    service.unbindView(first)
+    service.unbindView(second)
+
   test "session forms are actionable before their loading snapshot completes":
     let fixture = pendingProvider()
     let answers = new(int)

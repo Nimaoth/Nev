@@ -5,6 +5,7 @@ import service, view
 import input_handler/input_handler
 from nuigi import UiBuilder, UiImageId, UiNodeId
 from nuigi/widgets/anchored_virtuallist import UiAnchoredVirtualListStorage, UiListViewportPosition
+from nuigi/widgets/dynamic_virtuallist import UiDynamicVirtualListStorage
 from nuigi/widgets/textfield import TextBoxEnterBehavior, TextBoxResult,
   TextBoxFillX, TextBoxFitY, TextBoxWrap, TextBoxStorage
 
@@ -105,6 +106,9 @@ type
   ChatModelOption* = object
     id*, name*: string
 
+  ChatCommand* = object
+    name*, description*, inputHint*: string
+
   ChatUsage* = object
     contextUsed*, contextSize*: int64 ## Tokens; zero size means unknown.
     hasCost*: bool
@@ -180,6 +184,12 @@ type
     historyIndex: int
     historyDraft: string
     promptStorage: TextBoxStorage
+    commands: seq[ChatCommand]
+    commandSelection: int
+    commandDismissed: bool
+    commandDraft: string
+    commandPromptFocused: bool
+    commandEpoch: uint64
     expanded: Table[tuple[message, content: string], bool]
     interactionDrafts: Table[tuple[message, content: string], string]
     formDrafts: Table[tuple[message, content: string], ChatFormDraft]
@@ -227,6 +237,9 @@ type
     promptNodeId: UiNodeId
     interactionInputNodes: seq[UiNodeId]
     interactionInputSessionList: bool
+    commandMatches: seq[ChatCommand]
+    commandList: UiDynamicVirtualListStorage
+    commandFollowSelection: bool
 
   ChatPromptAction* = proc(view: ChatHistoryView, messageIndex: int,
     message: ChatMessage) {.gcsafe, raises: [].}
@@ -358,6 +371,7 @@ proc chatHistorySetPresentationStatus(self: ChatHistoryView,
 proc chatHistorySetCancelAvailable(self: ChatHistoryView, available: bool)
 proc chatHistorySetActivity(self: ChatHistoryView, activity: ChatActivity)
 proc chatHistorySetUsage(self: ChatHistoryView, usage: ChatUsage)
+proc chatHistorySetCommands(self: ChatHistoryView, commands: seq[ChatCommand])
 proc chatHistoryShowSessionList(self: ChatHistoryView)
 proc chatHistoryShowConversation(self: ChatHistoryView)
 proc chatHistorySetSessionProviders(self: ChatHistoryView, providers: seq[ChatSessionProvider],
@@ -454,6 +468,9 @@ proc setUsage*(self: ChatHistoryView, usage: ChatUsage) =
   ## Sets context and credit usage shown below the composer.
   chatHistorySetUsage(self, usage)
 
+proc setCommands*(self: ChatHistoryView, commands: seq[ChatCommand]) =
+  chatHistorySetCommands(self, commands)
+
 proc setPromptHistory*(self: ChatHistoryView, history: ChatPromptHistory) =
   chatHistorySetPromptHistory(self, history)
 
@@ -472,7 +489,7 @@ when implModule:
   import nuigi/widgets
   import nuigi/layout/flex
   import nuigi/widgets/anchored_virtuallist
-  from nuigi/widgets/dynamic_virtuallist import itemHeight
+  import nuigi/widgets/dynamic_virtuallist
 
   logCategory "chat-history"
 
@@ -969,6 +986,16 @@ when implModule:
     if self.usage == usage:
       return
     self.usage = usage
+    self.markDirty()
+
+  proc chatHistorySetCommands(self: ChatHistoryView, commands: seq[ChatCommand]) =
+    inc self.commandEpoch
+    if self.commands == commands:
+      return
+    self.commands = commands
+    self.commandSelection = 0
+    self.commandDismissed = false
+    self.commandFollowSelection = true
     self.markDirty()
 
   proc chatHistoryShowSessionList(self: ChatHistoryView) =
@@ -1616,6 +1643,7 @@ when implModule:
     result.sessionIdentity = self.sessionIdentity
     result.cancelAvailable = self.cancelAvailable
     result.usage = self.usage
+    result.commands = self.commands
     result.onSessionsRequested = self.onSessionsRequested
     result.onSessionProviderStartRequested = self.onSessionProviderStartRequested
     result.onSessionListClosed = self.onSessionListClosed
@@ -1669,6 +1697,24 @@ when implModule:
       self.historyDraft.setLen(0)
     else:
       self.draft = self.historyEntries[self.historyIndex]
+    if self.promptStorage != nil:
+      self.promptStorage.cursorPos = self.draft.len
+      self.promptStorage.selectionActive = false
+    self.markDirty()
+
+  proc matchingCommands(self: ChatHistoryView): seq[ChatCommand] =
+    if self.commandDismissed or self.draft.len == 0 or self.draft[0] != '/' or
+        self.draft.find({' ', '\t', '\r', '\n'}) >= 0:
+      return
+    let prefix = self.draft[1 .. ^1].toLowerAscii()
+    for command in self.commands:
+      if command.name.len > 0 and command.name.toLowerAscii().startsWith(prefix):
+        result.add command
+
+  proc insertCommand(self: ChatHistoryView, command: ChatCommand) =
+    self.draft = "/" & command.name & " "
+    self.commandDismissed = true
+    self.commandDraft = self.draft
     if self.promptStorage != nil:
       self.promptStorage.cursorPos = self.draft.len
       self.promptStorage.selectionActive = false
@@ -1831,6 +1877,66 @@ when implModule:
           b.popId()
           return
 
+  proc buildCommandRow(b: var UiBuilder, itemIndex, userData: int) =
+    let self = cast[ChatHistoryView](userData)
+    if itemIndex < 0 or itemIndex >= self.commandMatches.len:
+      return
+    let command = self.commandMatches[itemIndex]
+    let label = "/" & command.name &
+      (if command.inputHint.len > 0: "  " & command.inputHint else: "")
+    discard b.fitY()
+    b.node("chat-command-row"):
+      discard b.fillX().fitY().styleIndex(UiStyleIndexMenuItem)
+        .backendPadding(2, 0).flexLayout().flexDirection(FlexDirectionRow)
+        .alignItems(FlexAlignCenter).backendGap(8).noChildHover()
+        .focusable({FocusTabStop, FocusActivatable})
+        .semanticRole(SemanticButton).semanticLabel(label & " " & command.description)
+      if itemIndex == self.commandSelection or b.wasHovered() or b.isFocused():
+        discard b.fillBackground().backgroundColor(
+          b.themeStyle(UiStyleIndexMenuItemHover)[].fillColor)
+      b.node:
+        discard b.fit().flex(0, 0).textStyleIndex(int(UiStyleIndexDefaultText)).text(label)
+      if command.description.len > 0:
+        b.node("chat-command-details"):
+          discard b.fitY().flex(1, 1, 0).maskChildren().flexLayout()
+            .flexDirection(FlexDirectionRow).justifyContent(FlexJustifyEnd)
+          b.node:
+            discard b.fit().flex(0, 1, 0).maskChildren()
+              .textStyleIndex(int(UiStyleIndexMutedText)).text(command.description)
+      if b.wasClicked() or b.wasFocusActivated():
+        discard b.requestFocus(self.promptNodeId)
+        let epoch = self.commandEpoch
+        let draft = self.draft
+        b.enqueueNextFrame(proc() =
+          if self.commandEpoch == epoch and self.draft == draft and
+              self.overlayInteractions().len == 0:
+            self.insertCommand(command))
+
+  proc buildCommandOverlay(b: var UiBuilder, nodeIndex, userData: int) =
+    let self = cast[ChatHistoryView](userData)
+    let parent = b.frame.nodes[nodeIndex].parent
+    if parent >= 0:
+      b.frame.nodes[nodeIndex].pos.y = max(0.0'f32,
+        b.frame.nodes[parent].size.y - b.frame.nodes[nodeIndex].size.y)
+    self.commandMatches = self.matchingCommands()
+    if self.commandMatches.len == 0:
+      return
+    let style = b.themeTextStyle(int(UiStyleIndexDefaultText))
+    let textHeight = if b.backendType == UiBackendType.Terminal: 1.0'f32
+      else: max(1.0'f32, b.getTextArrangement("M", style.fontId, style.fontSize).size.y)
+    let rowHeight = textHeight + (if b.backendType == UiBackendType.Terminal: 0.0'f32 else: 4.0'f32)
+    b.node("chat-command-list"):
+      discard b.anchors(0, 1, 1, 1).pivot(0, 1).finishAnchors().fitY()
+        .maxHeight(b.frame.nodes[nodeIndex].size.y)
+        .fillBackground().styleIndex(UiStyleIndexHeader).backendPadding(8, 0)
+        .maskChildren()
+      if self.commandFollowSelection and self.commandList != nil:
+        if self.commandList.ensureItemVisible(self.commandSelection,
+            self.commandList.viewportHeight, 0):
+          self.commandFollowSelection = false
+      self.commandList = b.dynamicVirtualList(self.commandMatches.len, rowHeight,
+        buildCommandRow, cast[int](self))
+
   proc buildLatestOverlay(b: var UiBuilder, nodeIndex, userData: int) =
     let self = cast[ChatHistoryView](userData)
     if self.revealLatest or self.atLatest():
@@ -1862,9 +1968,15 @@ when implModule:
     prof("chatHistory.buildContent")
     self.interactionInputNodes.setLen(0)
     self.interactionInputSessionList = false
+    if self.commandDraft != self.draft:
+      self.commandDraft = self.draft
+      self.commandSelection = 0
+      self.commandDismissed = false
+      self.commandFollowSelection = true
     b.node("chat-history-body"):
       discard b.fill().flexLayout().flexDirection(FlexDirectionColumn).backendGap(4)
       var interactionOverlay = -1
+      var commandOverlay = -1
       b.node("chat-history-list"):
         discard b.fillX().flex(1, 1, 0).maskChildren()
         let previous = self.list
@@ -1894,6 +2006,14 @@ when implModule:
               .finishAnchors()
               .fillBackground().styleIndex(UiStyleIndexHeader).backendPadding(0)
               .maskChildren()
+        elif self.onPromptSubmitted != nil and self.matchingCommands().len > 0:
+          b.node("chat-command-overlay"):
+            commandOverlay = b.currentNodeIndex
+            discard b.anchors(0, 0, 1, 1)
+              .maxHeight(if b.backendType == UiBackendType.Terminal: 8 else: 200)
+              .finishAnchors()
+              .backendPadding(0)
+              .maskChildren()
       b.layoutVertical("chat-composer"):
         self.chatInputPanel(b)
         discard b.backendGap(4).backendPadding(8, 0)
@@ -1906,6 +2026,37 @@ when implModule:
           b.node:
             discard b.fitY().flex(1, 1, 0)
             let input = b.frameCtx.input
+            let matches = self.matchingCommands()
+            let restoreCommandFocus = self.commandPromptFocused and matches.len > 0 and
+                self.overlayInteractions().len == 0 and input.modsDown == {} and
+                KeyTab in input.keysPressed and b.wasFocusChangedByKeyboard()
+            if restoreCommandFocus:
+              b.focusedNode = self.promptNodeId
+            let commandFocus = b.focusedNode == self.promptNodeId and
+              self.promptNodeId != noneNodeId() and matches.len > 0 and
+              self.overlayInteractions().len == 0 and input.modsDown == {}
+            let commandKey = commandFocus and
+              (KeyUp in input.keysPressed or KeyUp in input.keysRepeated or
+               KeyDown in input.keysPressed or KeyDown in input.keysRepeated or
+               KeyTab in input.keysPressed or KeyEnter in input.keysPressed or
+               KeyEscape in input.keysPressed)
+            if commandKey:
+              if KeyEscape in input.keysPressed:
+                self.commandDismissed = true
+              elif KeyUp in input.keysPressed or KeyUp in input.keysRepeated:
+                self.commandSelection = (self.commandSelection + matches.len - 1) mod matches.len
+              elif KeyDown in input.keysPressed or KeyDown in input.keysRepeated:
+                self.commandSelection = (self.commandSelection + 1) mod matches.len
+              else:
+                self.insertCommand(matches[clamp(self.commandSelection, 0, matches.high)])
+              if KeyUp in input.keysPressed or KeyUp in input.keysRepeated or
+                  KeyDown in input.keysPressed or KeyDown in input.keysRepeated:
+                self.commandFollowSelection = true
+              self.markDirty()
+              for key in [KeyUp, KeyDown, KeyTab, KeyEnter, KeyEscape]:
+                b.frameCtx.input.keysPressed.excl key
+                b.frameCtx.input.keysRepeated.excl key
+              b.frameCtx.input.textInput = ""
             let navigate = b.focusedNode == self.promptNodeId and
               self.promptNodeId != noneNodeId() and ModControl in input.modsDown and
               (KeyUp in input.keysPressed or KeyUp in input.keysRepeated or
@@ -1922,6 +2073,9 @@ when implModule:
               enterBehavior = TextBoxEnterBehavior.Submit) == TextBoxResult.Submitted
             self.promptNodeId = b.nodes[fieldIndex].id
             self.promptStorage = b.getOrCreateTextBoxStorage(b.nodes[fieldIndex].addr)
+            if restoreCommandFocus:
+              discard b.requestFocus(self.promptNodeId)
+            self.commandPromptFocused = b.focusedNode == self.promptNodeId
             if navigate:
               b.frameCtx.input = input
             b.withParent(fieldIndex):
@@ -1983,6 +2137,9 @@ when implModule:
       if interactionOverlay >= 0:
         b.withParent(interactionOverlay):
           discard b.deferBuild(buildInteractionOverlay, cast[int](self))
+      elif commandOverlay >= 0:
+        b.withParent(commandOverlay):
+          discard b.deferBuild(buildCommandOverlay, cast[int](self))
 
   proc chatSessionAction(b: var UiBuilder, label: string): bool =
     b.node:
