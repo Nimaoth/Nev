@@ -193,6 +193,7 @@ type TextDocumentEditor* = ref object of DocumentEditor
   customHeader*: string
 
   markdownPreview*: bool
+  wrapCharWidth*: float32 ## Average character width used to compute the wrap column; 0 uses the platform's monospace width.
   markdownText*: string
   markdownTextRevision*: int = -1
 
@@ -739,13 +740,14 @@ proc preRender*(self: TextDocumentEditor, bounds: Rect) =
 
   let diff = self.diffDocument != nil and self.diffDocument.isInitialized
 
+  let charWidth = if self.wrapCharWidth > 0: self.wrapCharWidth.float else: self.platform.charWidth
   # todo: this should account for the line number width
   let wrapWidth = if self.config.getTextWrapLines():
     let wrapMargin = self.config.getTextWrapMargin()
     let lineNumberWidth = self.lineNumberWidth()
-    var wrapWidth = max(floor((bounds.w - lineNumberWidth) / self.platform.charWidth).int - wrapMargin, 10)
+    var wrapWidth = max(floor((bounds.w - lineNumberWidth) / charWidth).int - wrapMargin, 10)
     if diff:
-      wrapWidth = max(floor((bounds.w / 2 - lineNumberWidth) / self.platform.charWidth).int - wrapMargin, 10)
+      wrapWidth = max(floor((bounds.w / 2 - lineNumberWidth) / charWidth).int - wrapMargin, 10)
     wrapWidth
   else:
     0

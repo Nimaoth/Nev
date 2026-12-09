@@ -173,6 +173,9 @@ the screen height.")
     (setting line-numbers "LineNumbers" absolute
       "How line numbers should be displayed.")
 
+    (setting highlight-current-line "bool" true
+      "Whether to highlight the line the cursor is on.")
+
     (setting diagnostics-location "DiagnosticsLocation" line-end
       "Where diagnostics are displayed relative to their source line.
 'below' renders them on a separate line below.

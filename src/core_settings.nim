@@ -272,6 +272,11 @@ proc getUiLineNumbers*(s: ConfigStore, def = LineNumbers.default): LineNumbers =
 proc setUiLineNumbers*(s: ConfigStore, value: LineNumbers) =
   s.set("ui.line-numbers", value)
 
+proc getUiHighlightCurrentLine*(s: ConfigStore, def = bool.default): bool =
+  s.get("ui.highlight-current-line", def)
+proc setUiHighlightCurrentLine*(s: ConfigStore, value: bool) =
+  s.set("ui.highlight-current-line", value)
+
 proc getUiDiagnosticsLocation*(s: ConfigStore, def = DiagnosticsLocation.default): DiagnosticsLocation =
   s.get("ui.diagnostics-location", def)
 proc setUiDiagnosticsLocation*(s: ConfigStore, value: DiagnosticsLocation) =

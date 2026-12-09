@@ -93,6 +93,7 @@ type TextDocumentEditorNuiStorage* = ref object of UiNodeStorageData
   whitespaceColor*: Color
   lineNumbers*: LineNumbers
   cursorLine*: int
+  highlightCurrentLine*: bool = true
   cursorDisplayLine*: int
   diagnosticsLocation*: core_settings.DiagnosticsLocation
   signColumnShow*: core_settings.SignColumnShowKind
@@ -101,6 +102,7 @@ type TextDocumentEditorNuiStorage* = ref object of UiNodeStorageData
   signColumnMenuX*: float32
   signColumnMenuY*: float32
   charWidth*: float32
+  proportionalFont*: bool
   lineHeight*: float32
   lineGap*: float32
   gutterWidthPx*: float32
@@ -168,6 +170,9 @@ proc getOrCreateTextEditorNuiStorage(b: var UiBuilder, node: auto): TextDocument
   var storage = TextDocumentEditorNuiStorage()
   b.nodeStorage(node, storage)
   return storage
+
+template nuiTextFontStyle(b: var UiBuilder, storage: TextDocumentEditorNuiStorage): untyped =
+  b.themeTextStyle(if storage.proportionalFont: UiStyleIndexDefaultText else: UiStyleIndexDefaultMono)[]
 
 proc nuiChunkTextFlags(fontStyle: set[FontStyle], hasUnderline: bool): UiTextFlags =
   if Italic in fontStyle:
@@ -864,7 +869,7 @@ proc buildInteractiveTextLineHorizontalNui(b: var UiBuilder, itemIndex: int,
   if signsInNumberColumn:
     showNumber = false
 
-  let monoStyle = b.themeTextStyle(UiStyleIndexDefaultMono)[]
+  let monoStyle = b.nuiTextFontStyle(storage)
   let baseFontSize = monoStyle.fontSize
   let isContinuation = realLine >= 0 and firstDisplayRow != itemIndex
   var indentPx = 0.0'f32
@@ -1106,7 +1111,7 @@ proc buildInteractiveTextLineNui(b: var UiBuilder, itemIndex: int,
     storage.signColumnWidthPx
   b.layoutVertical:
     discard b.fillX().fitY()
-    if itemIndex == storage.cursorDisplayLine:
+    if storage.highlightCurrentLine and itemIndex == storage.cursorDisplayLine:
       let highlight = storage.baseBackground.lighten(0.05)
       discard b.fillBackground().backgroundColor(rgba(highlight.r.float32,
         highlight.g.float32, highlight.b.float32, highlight.a.float32))
@@ -1284,7 +1289,7 @@ proc buildTextDiffLineNui(b: var UiBuilder, itemIndex: int,
           firstDiff = self.diffDisplayMap.toDisplayPoint(point(realDiff, 0)).row.int
         except:
           discard
-      let monoStyle = b.themeTextStyle(UiStyleIndexDefaultMono)[]
+      let monoStyle = b.nuiTextFontStyle(storage)
       let baseFontSize = monoStyle.fontSize
       let gutterPx = storage.gutterWidthPx
       # Line-number digits per side (frame-arena, zero-alloc like single path).
@@ -1522,7 +1527,7 @@ proc buildTextLinesListNui(b: var UiBuilder, rootIndex, lineCount: int,
   let editor = storage.editor
   let revision = if editor.document != nil: editor.document.revision else: 0
   let diffRevision = if editor.diffDocument != nil: editor.diffDocument.revision else: 0
-  let monoStyle = b.themeTextStyle(UiStyleIndexDefaultMono)[]
+  let monoStyle = b.nuiTextFontStyle(storage)
   let fontChanged = storage.widthFontId != monoStyle.fontId or
     storage.widthFontSize != monoStyle.fontSize or storage.widthFontScale != b.fontScale
   if storage.widthDocument != editor.document or storage.widthRevision != revision or
@@ -2406,6 +2411,24 @@ proc createUINui*(self: TextDocumentEditor, nui: var UiBuilder) {.gcsafe, raises
   # reservation is needed.
   let sbW = if fitContentY: 0.0'f32
             elif nui.backendType == UiBackendType.Terminal: 1.0'f32 else: 10.0'f32
+  var proportional = false
+  try:
+    proportional = self.config.getUiProportionalFont()
+  except:
+    discard
+  self.wrapCharWidth = 0.0'f32
+  if proportional:
+    # Wrapping is column based, so estimate the column width from sample text.
+    try:
+      const sample = "The quick brown fox jumps over the lazy dog "
+      let style = nui.themeTextStyle(UiStyleIndexDefaultText)[]
+      var tmpText = UiNodeText(text: sample.uiString, fontId: style.fontId,
+        fontSize: style.fontSize.float32)
+      let arr = nui.getTextArrangement(tmpText.addr, -1)
+      if arr != nil and arr.size.x > 0:
+        self.wrapCharWidth = arr.size.x / sample.len.float32 * 1.1'f32
+    except:
+      discard
   self.preRender(rect(0, 0, max(nui.currentNode.size.x - sbW, 0), nui.currentNode.size.y))
 
   let dirty = self.dirty
@@ -2521,6 +2544,8 @@ proc createUINui*(self: TextDocumentEditor, nui: var UiBuilder) {.gcsafe, raises
           storage.whitespaceChar = self.config.getUiWhitespaceChar()
           storage.lineNumbers = self.config.getUiLineNumbers()
           storage.cursorLine = self.selection.last.line
+          storage.highlightCurrentLine = self.config.getUiHighlightCurrentLine()
+          storage.proportionalFont = proportional
           storage.diagnosticsLocation = self.config.getUiDiagnosticsLocation()
         except:
           discard
@@ -2552,7 +2577,8 @@ proc createUINui*(self: TextDocumentEditor, nui: var UiBuilder) {.gcsafe, raises
             charH = self.platform.lineHeight.float32
           except: discard
         try:
-          let monoStyle = nui.themeTextStyle(UiStyleIndexDefaultMono)[]
+          let monoStyle = nui.themeTextStyle(
+            if proportional: UiStyleIndexDefaultText else: UiStyleIndexDefaultMono)[]
           var tmpText = UiNodeText(text: "M".uiString, fontId: monoStyle.fontId, fontSize: monoStyle.fontSize.float32)
           let arr = nui.getTextArrangement(tmpText.addr, -1)
           if arr != nil:
