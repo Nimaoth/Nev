@@ -21,6 +21,13 @@ proc renderMarkdownWithSyntaxMap*(b: var UiBuilder, text: string, syntaxMap: Syn
   ## only applied while the map's parsed content matches `text`, plain text is rendered otherwise.
   ## The renderer never sets the language or content of the map.
 
+proc renderStreamingMarkdown*(b: var UiBuilder, text: string, owner: int32,
+  messageId, blockId: string, basePath = "")
+  ## Retains the last parsed revision while a streamed replacement is parsed.
+
+proc clearMarkdownStreams*(owner: int32, messageId = "", blockId = "")
+  ## Releases retained streaming revisions for a view, message, or block.
+
 proc clearMarkdownCache*()
 {.pop.}
 
@@ -54,6 +61,7 @@ when implModule:
     FlagStrike = 64'u8
     StyleMask = FlagBold or FlagItalic or FlagCode or FlagLink or FlagStrike
     MaxCachedEntries = 64
+    MaxStreamingEntries = 64
     InlineQuerySource = """[
       (emphasis) (strong_emphasis) (code_span) (strikethrough)
       (inline_link) (full_reference_link) (collapsed_reference_link) (shortcut_link)
@@ -116,6 +124,13 @@ when implModule:
       updatingStyles: bool
       lastUsed: int
 
+    StreamKey = tuple[owner: int32, message, content: string]
+
+    StreamEntry = object
+      displayed: Entry
+      pending: Entry
+      lastUsed: int
+
     Run = object
       text: string
       flags: uint8
@@ -137,6 +152,7 @@ when implModule:
       vfs: VFS
       entries: Table[string, Entry]
       externalEntries: Table[int, Entry] ## Keyed by the address of the caller's syntax map.
+      streams: Table[StreamKey, StreamEntry]
       tick: int
       languageLoading: bool
       languageReady: bool
@@ -510,7 +526,13 @@ when implModule:
       var toRemove: seq[string]
       for key, e in self.entries:
         if e.lastUsed < self.tick - MaxCachedEntries:
-          toRemove.add key
+          var retained = false
+          for stream in self.streams.values:
+            if stream.displayed == e or stream.pending == e:
+              retained = true
+              break
+          if not retained:
+            toRemove.add key
       for key in toRemove:
         for image in self.entries[key].loadedImages.values:
           image.releaseImage()
@@ -569,6 +591,36 @@ when implModule:
     else:
       asyncSpawn self.loadLanguage()
     return e
+
+  proc streamingEntry(self: MarkdownRenderer, text: string, key: StreamKey): Entry =
+    inc self.tick
+    if key notin self.streams:
+      if self.streams.len >= MaxStreamingEntries:
+        var oldest: StreamKey
+        var oldestTick = int.high
+        for candidate, stream in self.streams:
+          if stream.lastUsed < oldestTick:
+            oldest = candidate
+            oldestTick = stream.lastUsed
+        self.streams.del(oldest)
+      self.streams[key] = StreamEntry()
+    var stream = self.streams[key]
+    stream.lastUsed = self.tick
+    if stream.displayed != nil:
+      stream.displayed.lastUsed = self.tick
+    if stream.pending != nil:
+      stream.pending.lastUsed = self.tick
+      if stream.pending.styles.len > 0:
+        if stream.displayed == nil or stream.displayed.text != text:
+          stream.displayed = stream.pending
+        stream.pending = nil
+    if stream.pending == nil and (stream.displayed == nil or stream.displayed.text != text):
+      stream.pending = self.getEntry(text)
+      if stream.pending.styles.len > 0:
+        stream.displayed = stream.pending
+        stream.pending = nil
+    result = stream.displayed
+    self.streams[key] = stream
 
   proc wordsInRange(text: string, styles: seq[uint8], first, last: int,
       unescapePipes = false, images = initTable[int, ImageLink]()): seq[Word] =
@@ -989,9 +1041,41 @@ when implModule:
     let entry = renderer.getExternalEntry(text, syntaxMap)
     renderer.renderEntry(b, entry, basePath)
 
+  proc renderStreamingMarkdown*(b: var UiBuilder, text: string, owner: int32,
+      messageId, blockId: string, basePath = "") =
+    var renderer: MarkdownRenderer
+    {.cast(gcsafe).}:
+      renderer = gRenderer
+    if renderer == nil:
+      b.renderMarkdown(text, basePath)
+      return
+    let key: StreamKey = (owner, messageId, blockId)
+    if text.len == 0:
+      renderer.streams.del(key)
+      return
+    let entry = renderer.streamingEntry(text, key)
+    if entry != nil:
+      renderer.renderEntry(b, entry, basePath)
+    else:
+      b.node:
+        discard b.fillX().fitY().textStyleIndex(int(UiStyleIndexDefaultText))
+          .wrapText().text(text)
+
+  proc clearMarkdownStreams*(owner: int32, messageId = "", blockId = "") =
+    {.cast(gcsafe).}:
+      if gRenderer != nil:
+        var keys: seq[StreamKey]
+        for key in gRenderer.streams.keys:
+          if key.owner == owner and (messageId.len == 0 or key.message == messageId) and
+              (blockId.len == 0 or key.content == blockId):
+            keys.add key
+        for key in keys:
+          gRenderer.streams.del(key)
+
   proc clearMarkdownCache*() =
     {.cast(gcsafe).}:
       if gRenderer != nil:
+        gRenderer.streams.clear()
         for entry in gRenderer.entries.values:
           for image in entry.loadedImages.values:
             image.releaseImage()

@@ -761,6 +761,7 @@ when implModule:
 
   proc chatHistorySetMessages(self: ChatHistoryView, messages: seq[ChatMessage]) =
     prof("chatHistory.setMessages")
+    clearMarkdownStreams(self.id2)
     self.messages = messages
     for index in 0 ..< self.messages.len:
       self.normalizeMessage(self.messages[index], index)
@@ -860,6 +861,7 @@ when implModule:
       log lvlError, "Cannot remove unknown chat message ID: ", messageId
       return false
     let anchor = self.captureViewport()
+    clearMarkdownStreams(self.id2, messageId)
     self.messages.delete(index)
     self.rebuildRows(anchor)
     true
@@ -920,6 +922,7 @@ when implModule:
       log lvlError, "Cannot remove unknown chat block ID: ", blockId
       return false
     let anchor = self.captureViewport()
+    clearMarkdownStreams(self.id2, messageId, blockId)
     self.messages[messageIndex].blocks.delete(blockIndex)
     self.rebuildRows(anchor)
     true
@@ -1440,7 +1443,7 @@ when implModule:
         b.node:
           b.debugName("chat-agent-markdown")
           discard b.fillX().fitY()
-          b.renderMarkdown(content.text)
+          b.renderStreamingMarkdown(content.text, self.id2, message.id, content.id)
       else:
         b.chatText(content.text)
     of Heading:
@@ -2165,6 +2168,8 @@ when implModule:
       @[history.inputHandler]
     result.renderNuiImpl = proc(self: View, b: var UiBuilder) =
       self.ChatHistoryView.renderChatHistory(b)
+    result.closeImpl = proc(self: View) =
+      clearMarkdownStreams(self.id2)
     result.checkDirtyImpl = proc(self: View) =
       let history = self.ChatHistoryView
       history.updateTimer(epochTime())

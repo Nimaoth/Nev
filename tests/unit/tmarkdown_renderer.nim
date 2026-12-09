@@ -68,6 +68,142 @@ proc tableFrame(b: var UiBuilder, e: Entry, width: float32, external: bool,
       b.renderMarkdown(e.text)
   b.endUiFrame()
 
+proc streamingFrame(b: var UiBuilder, text: string) =
+  discard b.beginUiFrame(400, 1200, UiInputSnapshot())
+  b.node:
+    discard b.width(400).fitY()
+    b.renderStreamingMarkdown(text, 1, "message", "block")
+  b.endUiFrame()
+
+proc renderedText(b: UiBuilder): string =
+  for index in 0 ..< b.frame.nodes.len:
+    result.add $b.nodeText(index).text
+
+suite "Streaming Markdown":
+  test "retains parsed revisions and coalesces updates until parsing finishes":
+    let renderer = MarkdownRenderer()
+    let key: StreamKey = (1'i32, "message", "block")
+    let first = Entry(text: "# First", styles: newSeq[uint8](7))
+    let second = Entry(text: "# Second")
+    let third = Entry(text: "# Third")
+    renderer.entries[first.text] = first
+    renderer.entries[second.text] = second
+    renderer.entries[third.text] = third
+
+    check renderer.streamingEntry(first.text, key) == first
+    check renderer.streamingEntry(second.text, key) == first
+    check renderer.streamingEntry(third.text, key) == first
+    check renderer.streams[key].pending == second
+
+    second.styles = newSeq[uint8](second.text.len)
+    check renderer.streamingEntry(third.text, key) == second
+    check renderer.streams[key].pending == third
+    third.styles = newSeq[uint8](third.text.len)
+    check renderer.streamingEntry(third.text, key) == third
+
+  test "initial text stays unparsed and returning to the displayed revision does not regress":
+    let renderer = MarkdownRenderer()
+    let key: StreamKey = (1'i32, "message", "block")
+    let first = Entry(text: "first")
+    let second = Entry(text: "second")
+    renderer.entries[first.text] = first
+    renderer.entries[second.text] = second
+    check renderer.streamingEntry(first.text, key) == nil
+    first.styles = newSeq[uint8](first.text.len)
+    check renderer.streamingEntry(first.text, key) == first
+    check renderer.streamingEntry(second.text, key) == first
+    second.styles = newSeq[uint8](second.text.len)
+    check renderer.streamingEntry(first.text, key) == first
+    check renderer.streams[key].pending == nil
+
+  test "cache eviction retains streaming entries and releases them after cleanup":
+    let renderer = MarkdownRenderer(tick: 200)
+    let key: StreamKey = (1'i32, "message", "block")
+    let entry = Entry(text: "retained", styles: newSeq[uint8](8))
+    renderer.entries[entry.text] = entry
+    renderer.streams[key] = StreamEntry(displayed: entry)
+    for i in 0 .. MaxCachedEntries:
+      renderer.entries[$i] = Entry(text: $i)
+    renderer.evictOldEntries()
+    check entry.text in renderer.entries
+    renderer.streams.del(key)
+    for i in 0 .. MaxCachedEntries:
+      renderer.entries[$i] = Entry(text: $i)
+    renderer.evictOldEntries()
+    check entry.text notin renderer.entries
+
+  test "stream retention is bounded and scoped to each view and block":
+    let previousRenderer = gRenderer
+    let renderer = MarkdownRenderer()
+    gRenderer = renderer
+    defer:
+      clearMarkdownCache()
+      gRenderer = previousRenderer
+    let entry = Entry(text: "ready", styles: newSeq[uint8](5))
+    renderer.entries[entry.text] = entry
+    for i in 0 .. MaxStreamingEntries:
+      discard renderer.streamingEntry(entry.text, (1'i32, "message", $i))
+    check renderer.streams.len == MaxStreamingEntries
+    check (1'i32, "message", "0") notin renderer.streams
+    discard renderer.streamingEntry(entry.text, (2'i32, "message", "2"))
+    check (1'i32, "message", "2") in renderer.streams
+    clearMarkdownStreams(1, "message", "2")
+    check (1'i32, "message", "2") notin renderer.streams
+    check (2'i32, "message", "2") in renderer.streams
+    clearMarkdownStreams(2)
+    check (2'i32, "message", "2") notin renderer.streams
+
+  test "asynchronous parsing eventually displays the latest streamed text":
+    let files = newVFSInMemory()
+    let services = Services()
+    let platformService = PlatformService()
+    services.addService(platformService)
+    platformService.setPlatform(Platform())
+    services.waitForServices()
+    let language = waitFor(getTreesitterLanguage(files, "markdown")).get
+    discard waitFor(getTreesitterLanguage(files, "markdown_inline"))
+    const injections = staticRead("../../languages/markdown/queries/injections.scm")
+    let injectionQuery = waitFor(language.query("injections", injections)).get
+    let renderer = MarkdownRenderer(services: services, vfs: files,
+      languageReady: true, language: language, injectionQuery: injectionQuery)
+    let previousRenderer = gRenderer
+    gRenderer = renderer
+    defer:
+      clearMarkdownCache()
+      gRenderer = previousRenderer
+    var b = newBuilder(measureTableText)
+    let key: StreamKey = (1'i32, "message", "block")
+    const first = "**First**"
+    const second = "**Second**"
+    const latest = "**Latest**"
+    b.streamingFrame(first)
+    check first in b.renderedText
+    for i in 0 ..< 2000:
+      b.streamingFrame(first)
+      if renderer.streams[key].displayed != nil:
+        break
+      waitFor sleepAsync(1.milliseconds)
+    require renderer.streams[key].displayed != nil
+    check "First" in b.renderedText
+    check first notin b.renderedText
+    b.streamingFrame(second)
+    check "First" in b.renderedText
+    b.streamingFrame(latest)
+    check "First" in b.renderedText
+    var displayed: Entry
+    for i in 0 ..< 2000:
+      b.streamingFrame(latest)
+      displayed = renderer.streams[key].displayed
+      if displayed != nil and displayed.text == latest:
+        break
+      waitFor sleepAsync(1.milliseconds)
+    require displayed != nil
+    check displayed.text == latest
+    check "Latest" in b.renderedText
+    check latest notin b.renderedText
+    clearMarkdownStreams(1, "message", "block")
+    check key notin renderer.streams
+
 suite "Markdown renderer tables":
   test "table blocks preserve surrounding prose, alignment and inline styles":
     let e = tableFixture("Before\n\n" &
