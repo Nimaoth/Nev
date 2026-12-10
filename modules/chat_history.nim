@@ -206,6 +206,12 @@ type
   ChatStepTiming = object
     startedAt, finishedAt: float64
 
+  ChatGuide = object
+    ## Indent line of an expanded block; clicking it collapses the block.
+    id: string
+    runId: string ## Set for the guide of an expanded run.
+    key: tuple[message, content: string] ## Otherwise the expanded step/details key.
+
   ChatFormFieldDraft = object
     included: bool
     value: JsonNode
@@ -221,6 +227,8 @@ type
     rows: seq[ChatHistoryRow] ## content: -1 = prompt actions, -2 = run summary.
     thinkingRuns: seq[ChatThinkingRun]
     expandedRuns: Table[string, bool]
+    hoveredGuide: string ## Indent guide highlighted this frame (shared by all rows of a block).
+    hoveredGuideNext: string
     stepTimings: Table[tuple[message, content: string], ChatStepTiming]
     runTimings: Table[string, ChatStepTiming]
     lastTimerSecond: int64
@@ -1833,6 +1841,52 @@ when implModule:
       let anchor = self.captureViewport()
       self.rebuildRows(anchor))
 
+  const ChatGuideWidth = 16.0'f32
+
+  proc renderChatGuide(self: ChatHistoryView, b: var UiBuilder, guide: ChatGuide) =
+    ## Vertical line under the chevron of an expanded block. It fills the height of the
+    ## enclosing layout, so stacked rows form one continuous line.
+    b.pushId("guide-" & guide.id)
+    defer: b.popId()
+    b.node("chat-indent-guide"):
+      discard b.size(ChatGuideWidth, 0).fillY()
+      b.node("chat-indent-guide-hit"):
+        discard b.position(5, 0).width(6).fillY()
+        let hovered = b.wasHovered()
+        if hovered:
+          self.hoveredGuideNext = guide.id
+        var color = b.themeTextStyle(UiStyleIndexMutedText).textColor
+        color.a *= (if hovered or self.hoveredGuide == guide.id: 0.9'f32 else: 0.25'f32)
+        b.node("chat-indent-guide-line"):
+          discard b.position(2, 0).width(1).fillY().noHover().fillBackground()
+            .backgroundColor(color)
+        if b.wasClicked():
+          let target = guide
+          b.enqueueNextFrame(proc() =
+            let anchor = self.captureViewport()
+            if target.runId.len > 0:
+              self.expandedRuns[target.runId] = false
+            else:
+              self.expanded[target.key] = false
+            self.rebuildRows(anchor)
+            self.markDirty())
+
+  template withChatGuide(self: ChatHistoryView, b: var UiBuilder, enabled: bool,
+      guide: ChatGuide, leading: float32, body: untyped) =
+    ## Lays `body` out to the right of an indent guide placed `leading` px from the left.
+    if enabled:
+      b.layoutHorizontal:
+        discard b.fillX().fitY().gap(0)
+        if leading > 0:
+          b.node:
+            discard b.size(leading, 0)
+        self.renderChatGuide(b, guide)
+        b.layoutVertical:
+          discard b.fillX().fitY()
+          body
+    else:
+      body
+
   proc renderStepBody(self: ChatHistoryView, b: var UiBuilder, message: ChatMessage,
       content: ChatBlock) =
     let style = if content.kind == Output: UiStyleIndexMutedText else: UiStyleIndexDefaultText
@@ -1846,7 +1900,9 @@ when implModule:
       let before = open
       b.chatDisclosure("Details", open)
       if open:
-        b.chatText(content.text, style, mono = true)
+        let guide = ChatGuide(id: "details:" & message.id & "/" & content.id, key: key)
+        self.withChatGuide(b, b.backendType != UiBackendType.Terminal, guide, 0):
+          b.chatText(content.text, style, mono = true)
       if open != before:
         self.expanded[key] = open
         self.relayoutRows(b)
@@ -1872,7 +1928,10 @@ when implModule:
       b.chatDisclosure(if content.title.len > 0: content.title else: "Update",
         expanded, thinking = true, status = status, elapsed = elapsed, icon = content.stepKind)
       if expanded:
-        self.renderChatBlock(b, message, details)
+        let guide = ChatGuide(id: "step:" & message.id & "/" & content.id, key: key)
+        self.withChatGuide(b, b.backendType != UiBackendType.Terminal, guide,
+          if status != StepUnknown: 10.0'f32 else: 0.0'f32):
+          self.renderChatBlock(b, message, details)
       if expanded != before:
         self.expanded[key] = expanded
         self.relayoutRows(b)
@@ -1890,15 +1949,18 @@ when implModule:
     of Heading:
       b.chatText(content.text, UiStyleIndexHeadingText, bold = true)
     of Code, Output:
+      let label = if content.title.len > 0: content.title
+        elif content.kind == Code: "Code" else: "Output"
+      let key = (message.id, content.id)
+      # A step is open while it runs and closes itself when done; an explicit toggle wins.
+      let automatic = if step: status == StepPending else: not content.initiallyCollapsed
+      var expanded = self.expanded.getOrDefault(key, automatic)
+      let before = expanded
+      let guided = expanded and (step or content.isThinking) and
+        b.backendType != UiBackendType.Terminal
       b.layoutVertical:
-        discard b.fillX().fitY().backendGap(4, 0)
-        let label = if content.title.len > 0: content.title
-          elif content.kind == Code: "Code" else: "Output"
-        let key = (message.id, content.id)
-        # A step is open while it runs and closes itself when done; an explicit toggle wins.
-        let automatic = if step: status == StepPending else: not content.initiallyCollapsed
-        var expanded = self.expanded.getOrDefault(key, automatic)
-        let before = expanded
+        # With a guide there is no gap, so the line continues from the header into the body.
+        discard b.fillX().fitY().backendGap(if guided: 0 else: 4, 0)
         b.chatDisclosure(label &
           (if content.subtitle.len > 0: "  /  " & content.subtitle else: "") &
           (if content.language.len > 0: "  /  " & content.language else: ""), expanded,
@@ -1908,22 +1970,36 @@ when implModule:
           if step or content.isThinking:
             b.layoutHorizontal:
               discard b.fillX().fitY().gap(0)
-              b.node:
-                let indent = if b.backendType == UiBackendType.Terminal:
-                    (if status == StepUnknown: 1 else: 2)
-                  else:
-                    (if status == StepUnknown: 18 else: 28)
-                discard b.size(indent.float32, 0)
+              if guided:
+                if status != StepUnknown:
+                  b.node:
+                    discard b.size(10, 0)
+                self.renderChatGuide(b, ChatGuide(
+                  id: "step:" & message.id & "/" & content.id, key: key))
+                b.node:
+                  discard b.size(2, 0)
+              else:
+                b.node:
+                  let indent = if b.backendType == UiBackendType.Terminal:
+                      (if status == StepUnknown: 1 else: 2)
+                    else:
+                      (if status == StepUnknown: 18 else: 28)
+                  discard b.size(indent.float32, 0)
               b.layoutVertical:
-                b.debugName("chat-thinking-output")
-                var background = b.themeStyle(
-                  if self.active: UiStyleIndexPanelActive else: UiStyleIndexPanel)[].fillColor
-                background.r *= 0.9'f32
-                background.g *= 0.9'f32
-                background.b *= 0.9'f32
-                discard b.fillX().fitY().fillBackground().backgroundColor(background)
-                  .backendPadding(8, 0)
-                self.renderStepBody(b, message, content)
+                discard b.fillX().fitY().gap(0)
+                if guided:
+                  b.node:
+                    discard b.size(0, 4)
+                b.layoutVertical:
+                  b.debugName("chat-thinking-output")
+                  var background = b.themeStyle(
+                    if self.active: UiStyleIndexPanelActive else: UiStyleIndexPanel)[].fillColor
+                  background.r *= 0.9'f32
+                  background.g *= 0.9'f32
+                  background.b *= 0.9'f32
+                  discard b.fillX().fitY().fillBackground().backgroundColor(background)
+                    .backendPadding(8, 0)
+                  self.renderStepBody(b, message, content)
           else:
             b.chatText(content.text,
               if content.kind == Output: UiStyleIndexMutedText else: UiStyleIndexDefaultText,
@@ -2007,11 +2083,22 @@ when implModule:
               else:
                 self.renderChatBlock(b, message, content)
         else:
-          b.layoutVertical("chat-agent-message"):
-            discard b.fillX().fitY()
-            if row.run >= 0:
-              discard b.backendPadding(8, 1).paddingY(0)
-            self.renderChatBlock(b, message, content, step = row.run >= 0)
+          let guided = row.run >= 0 and b.backendType != UiBackendType.Terminal
+          if guided:
+            b.layoutHorizontal:
+              discard b.fillX().fitY().gap(0)
+              self.renderChatGuide(b, ChatGuide(
+                id: "run:" & self.thinkingRuns[row.run].id,
+                runId: self.thinkingRuns[row.run].id))
+              b.layoutVertical("chat-agent-message"):
+                discard b.fillX().fitY()
+                self.renderChatBlock(b, message, content, step = true)
+          else:
+            b.layoutVertical("chat-agent-message"):
+              discard b.fillX().fitY()
+              if row.run >= 0:
+                discard b.backendPadding(8, 1).paddingY(0)
+              self.renderChatBlock(b, message, content, step = row.run >= 0)
         b.popId()
 
   proc copyChat(self: ChatHistoryView): ChatHistoryView =
@@ -2458,6 +2545,10 @@ when implModule:
 
   proc buildChatContent(self: ChatHistoryView, b: var UiBuilder) =
     prof("chatHistory.buildContent")
+    if self.hoveredGuide != self.hoveredGuideNext:
+      self.hoveredGuide = self.hoveredGuideNext
+      self.markDirty()
+    self.hoveredGuideNext = ""
     if self.overlayInteractions().len > 0:
       self.configMenuOpen = ""
     let followLatest = self.revealLatest or self.atLatest()
