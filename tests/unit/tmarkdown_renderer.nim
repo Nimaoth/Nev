@@ -1,6 +1,6 @@
 discard """
   action: "run"
-  cmd: "nim $target --cc:clang --passC:-Wno-incompatible-function-pointer-types --undef:useDynlib $options $file"
+  cmd: "nim $target -d:nuiDebug --cc:clang --passC:-Wno-incompatible-function-pointer-types --undef:useDynlib $options $file"
 """
 
 include ../../modules/markdown_renderer
