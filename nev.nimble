@@ -40,7 +40,7 @@ requires "https://github.com/Nimaoth/zippy#ab4d3d52e966b725cad2468aa0594da5db7fa
 requires "https://github.com/ba0f3/libssh2.nim#a5cf5180cddf864b1bddbb0d35b3b5c499160176"
 requires "https://github.com/ba0f3/ssh2.nim#b45447fa3892024eb5ceb5d1516beba57bd68d05"
 requires "https://github.com/Nimaoth/nimtreesitter#f5bc34a47892dd9bab2d975bcad7e2992dd1f858"
-requires "https://github.com/Nimaoth/nuigi#0a20b31ec10e7491fcb34c500dab2b80c6c89722"
+requires "https://github.com/Nimaoth/nuigi#0e1e9a91f79cca2c0fe3d04c14e5e8bda1ab835f"
 
 import strformat, strutils
 
