@@ -2328,6 +2328,25 @@ when implModule:
     except:
       return string.none
 
+  proc getClipboardImageSdlPlatform(self: SdlPlatform): tuple[mimeType, data: string]
+      {.gcsafe, raises: [].} =
+    try:
+      for mime in ["image/png", "image/jpeg", "image/gif", "image/bmp"]:
+        if not sdl3.hasClipboardData(mime.cstring):
+          continue
+        var size: csize_t
+        let data = sdl3.getClipboardData(mime.cstring, size)
+        if data == nil:
+          continue
+        if size > 0 and size <= 32'u * 1024 * 1024:
+          var bytes = newString(int(size))
+          copyMem(addr bytes[0], data, int(size))
+          sdl3.sdlFree(data)
+          return (mime, bytes)
+        sdl3.sdlFree(data)
+    except:
+      discard
+
   proc uploadImagePixelsSdlPlatform(self: SdlPlatform, image: UiImageId,
       width, height: int, pixels: openArray[ColorRGBX]): UiImageId =
     if width <= 0 or height <= 0 or width > int.high div height or
@@ -2527,6 +2546,7 @@ when implModule:
     res.moveToMonitorImpl = proc(self: Platform, index: int) = self.SdlPlatform.moveToMonitorSdlPlatform(index)
     res.focusWindowImpl = proc(self: Platform) = self.SdlPlatform.focusWindowSdlPlatform()
     res.setClipboardTextImpl = proc(self: Platform, str: string) = self.SdlPlatform.setClipboardTextSdlPlatform(str)
+    res.getClipboardImageImpl = proc(self: Platform): tuple[mimeType, data: string] = self.SdlPlatform.getClipboardImageSdlPlatform()
     res.getClipboardTextImpl = proc(self: Platform): Future[Option[string]] {.async: (raises: [])} = self.SdlPlatform.getClipboardTextSdlPlatform().await
     res.loadImageImpl = proc(self: Platform, data: string): LoadedImage = self.SdlPlatform.loadImageSdlPlatform(data)
     res.uploadImagePixelsImpl = proc(self: Platform, image: UiImageId, width, height: int,

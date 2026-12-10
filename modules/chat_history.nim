@@ -2323,6 +2323,33 @@ when implModule:
     self.markDirty()
     ""
 
+  proc addImageData(self: ChatHistoryView, name: string, data: string): string =
+    ## Attaches an in-memory image (for example from the clipboard).
+    if not self.attachmentPolicy.allowImages:
+      return "This agent does not accept images."
+    if self.attachments.len >= MaxPromptAttachments:
+      return "At most " & $MaxPromptAttachments & " attachments are allowed."
+    if data.len > MaxChatImageEncodedBytes:
+      return "The image is larger than " & $(MaxChatImageEncodedBytes div (1024 * 1024)) & " MB."
+    if self.attachmentBytes() + data.len > MaxPromptAttachmentBytes:
+      return "Attachments exceed " & $(MaxPromptAttachmentBytes div (1024 * 1024)) & " MB in total."
+    let probe = probeImage(data)
+    if probe.mime.len == 0:
+      return "Unsupported image format (PNG, JPEG, GIF and BMP are supported)."
+    if probe.width <= 0 or probe.height <= 0 or probe.width > MaxChatImageDimension or
+        probe.height > MaxChatImageDimension or probe.width * probe.height > MaxChatImagePixels:
+      return "Image dimensions " & $probe.width & "x" & $probe.height & " are not supported."
+    let extension = case probe.mime
+      of "image/jpeg": "jpg"
+      else: probe.mime[6 .. ^1]
+    self.attachments.add ChatPromptBlock(kind: PromptImage,
+      name: "pasted-image-" & $(self.nextContentId + 1) & "." & extension,
+      mimeType: probe.mime, data: data, sizeBytes: data.len,
+      width: probe.width, height: probe.height)
+    inc self.nextContentId
+    self.markDirty()
+    ""
+
   proc chatHistoryRestorePrompt(self: ChatHistoryView, prompt: ChatPrompt) =
     var text: string
     for item in prompt.blocks:
@@ -2720,6 +2747,71 @@ when implModule:
         self.markDirty()
     b.popId()
 
+  proc clipboardFilePaths(b: var UiBuilder): seq[string] =
+    ## Files on the clipboard: a native file list on Windows, otherwise (or additionally)
+    ## text consisting only of paths of existing regular files, one per line.
+    when defined(windows):
+      type Utf16 = uint16
+      proc openClipboard(owner: pointer): int32 {.importc: "OpenClipboard", stdcall, dynlib: "user32".}
+      proc closeClipboard(): int32 {.importc: "CloseClipboard", stdcall, dynlib: "user32".}
+      proc getClipboardData(format: uint32): pointer {.importc: "GetClipboardData", stdcall, dynlib: "user32".}
+      proc dragQueryFileW(drop: pointer, index: uint32, buffer: ptr Utf16, size: uint32): uint32 {.
+        importc: "DragQueryFileW", stdcall, dynlib: "shell32".}
+      if openClipboard(nil) != 0:
+        defer: discard closeClipboard()
+        let drop = getClipboardData(15) # CF_HDROP
+        if drop != nil:
+          let count = dragQueryFileW(drop, 0xFFFFFFFF'u32, nil, 0)
+          for i in 0'u32 ..< min(count, 64'u32):
+            let length = int(dragQueryFileW(drop, i, nil, 0))
+            if length <= 0:
+              continue
+            var buffer = newSeq[Utf16](length + 1)
+            if dragQueryFileW(drop, i, addr buffer[0], uint32(length + 1)) > 0:
+              result.add $cast[WideCString](addr buffer[0])
+          if result.len > 0:
+            return
+    if b.readClipboardFn == nil:
+      return
+    for line in b.readClipboardFn().splitLines:
+      let path = line.strip(chars = {' ', '\t', '\r', '"'})
+      if path.len == 0:
+        continue
+      try:
+        if not isAbsolute(path) or not fileExists(path):
+          return @[]
+      except CatchableError:
+        return @[]
+      result.add path
+
+  proc pasteClipboardFiles(self: ChatHistoryView, b: var UiBuilder): bool =
+    ## Attaches files from the clipboard; false if it holds no files (normal text paste).
+    if not (self.attachmentPolicy.allowImages or self.attachmentPolicy.allowFiles):
+      return false
+    let files = clipboardFilePaths(b)
+    if files.len == 0:
+      if b.readClipboardFn != nil and b.readClipboardFn().len > 0:
+        return false # text wins over an accompanying image
+      let platform = getService(PlatformService)
+      if platform.isNone or platform.get.platform == nil:
+        return false
+      let image = platform.get.platform.getClipboardImage()
+      if image.data.len == 0:
+        return false
+      let error = self.addImageData("", image.data)
+      if error.len > 0:
+        self.notice = error
+      return true
+    var errors: seq[string]
+    for path in files:
+      let error = self.chatHistoryAddAttachment(path)
+      if error.len > 0:
+        errors.add error
+    if errors.len > 0:
+      self.notice = errors.join(" ")
+    self.markDirty()
+    true
+
   proc handleExternalDrop(self: ChatHistoryView, b: var UiBuilder) =
     ## Makes the whole chat a target for files dragged in from the OS. A drop over
     ## the chat is always claimed so it is not opened as an editor file.
@@ -2896,6 +2988,12 @@ when implModule:
               b.frameCtx.input.keysRepeated.excl KeyUp
               b.frameCtx.input.keysRepeated.excl KeyDown
             let fieldIndex = b.nodes.len
+            let paste = b.focusedNode == self.promptNodeId and
+              self.promptNodeId != noneNodeId() and KeyV in input.keysPressed and
+              (ModControl in input.modsDown or ModSuper in input.modsDown) and
+              self.onPromptSubmitted != nil
+            if paste and self.pasteClipboardFiles(b):
+              b.frameCtx.input.keysPressed.excl KeyV
             submitted = b.textBox(self.draft, "Send a prompt...",
               flags = {TextBoxWrap, TextBoxFillX, TextBoxFitY},
               enterBehavior = TextBoxEnterBehavior.Submit) == TextBoxResult.Submitted

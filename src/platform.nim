@@ -65,6 +65,7 @@ type
   FocusWindowImpl* = proc(self: Platform) {.gcsafe, raises: [].}
   SetClipboardTextImpl* = proc(self: Platform, str: string) {.gcsafe, raises: [].}
   GetClipboardTextImpl* = proc(self: Platform): Future[Option[string]] {.gcsafe, async: (raises: []).}
+  GetClipboardImageImpl* = proc(self: Platform): tuple[mimeType, data: string] {.gcsafe, raises: [].}
   SetTitleImpl* = proc(self: Platform, title: string) {.gcsafe, raises: [].}
   ShouldRenderImpl* = proc(self: Platform): bool {.gcsafe, raises: [].}
   BeginNuiFrameImpl* = proc(self: Platform) {.gcsafe, raises: [].}
@@ -136,6 +137,7 @@ type
     focusWindowImpl*: FocusWindowImpl
     setClipboardTextImpl*: SetClipboardTextImpl
     getClipboardTextImpl*: GetClipboardTextImpl
+    getClipboardImageImpl*: GetClipboardImageImpl
     setTitleImpl*: SetTitleImpl
     shouldRenderImpl*: ShouldRenderImpl
     beginNuiFrameImpl*: BeginNuiFrameImpl
@@ -265,6 +267,11 @@ proc getClipboardText*(self: Platform): Future[Option[string]] {.async.} =
   if self.getClipboardTextImpl != nil:
     return self.getClipboardTextImpl(self).await
   return string.none
+
+proc getClipboardImage*(self: Platform): tuple[mimeType, data: string] =
+  ## Encoded image (PNG, JPEG, GIF or BMP) on the clipboard; empty if there is none.
+  if self.getClipboardImageImpl != nil:
+    return self.getClipboardImageImpl(self)
 
 proc setTitle*(self: Platform, title: string) =
   if self.setTitleImpl != nil:

@@ -568,6 +568,36 @@ suite "Chat history":
     b.historyFrame(history)
     check not b.externalDropConsumed
 
+  test "pasting clipboard paths attaches files instead of inserting text":
+    var b = newBuilder(measureChatText)
+    let history = ChatHistoryView.new()
+    let dir = createTempDir("chat-paste", "")
+    defer: removeDir(dir)
+    let note = dir / "note.txt"
+    writeFile(note, "hello")
+    var clipboard = note
+    b.readClipboardFn = proc(): string {.nimcall, gcsafe, raises: [].} = ""
+    history.setAttachmentPolicy(ChatAttachmentPolicy(allowFiles: true))
+    check not history.pasteClipboardFiles(b) # empty clipboard falls back to text paste
+    {.cast(gcsafe).}:
+      b.readClipboardFn = proc(): string {.nimcall, gcsafe, raises: [].} =
+        {.cast(gcsafe).}: clipboard
+    check history.pasteClipboardFiles(b)
+    check history.attachmentCount == 1
+    clipboard = "plain text"
+    check not history.pasteClipboardFiles(b)
+
+  test "pasted image data becomes an image attachment":
+    let history = ChatHistoryView.new()
+    let png = decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
+    check history.addImageData("", png) == "This agent does not accept images."
+    history.setAttachmentPolicy(ChatAttachmentPolicy(allowImages: true))
+    check history.addImageData("", "not an image").len > 0
+    check history.addImageData("", png) == ""
+    check history.attachments[0].kind == PromptImage
+    check history.attachments[0].mimeType == "image/png"
+    check history.attachments[0].name.endsWith(".png")
+
   test "prompt flattening keeps text and file references":
     let prompt = ChatPrompt(blocks: @[
       ChatPromptBlock(kind: PromptText, text: "a"),
