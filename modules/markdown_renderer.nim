@@ -850,14 +850,14 @@ when implModule:
             discard b.fitY().fillBackground()
               .styleIndex(if rowIndex == 0: UiStyleIndexHeader else: UiStyleIndexPanel)
               .cornerRadius(0)
-              .paddingRelative(4.0'f32 / 18.0'f32)
+              .paddingRelative(if b.backendType == UiBackendType.Terminal: 0.0'f32 else: 4.0'f32 / 18.0'f32)
               .borderWidth(if b.backendType == UiBackendType.Terminal: 0.0'f32 else: 1.0'f32)
               .borderColor(b.themeStyle(UiStyleIndexPanel)[].borderColor)
             discard b.minHeight(b.themeTextStyle(UiStyleIndexDefaultText).fontSize)
             b.node:
               discard b.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow)
                 .flexWrap(FlexWrap).alignItems(FlexAlignBaseline)
-                .justifyContent(blk.alignments[columnIndex]).backendGap(0, 2)
+                .justifyContent(blk.alignments[columnIndex]).backendGap(0, 0)
               b.renderWords(words, bold = rowIndex == 0)
 
   proc codeLines(text: string, code: MarkdownCode, styles: seq[uint8] = @[]): seq[CellRange] =
@@ -910,7 +910,7 @@ when implModule:
     b.layoutVertical:
       b.debugName("markdown-code")
       discard b.fillX().fitY().styleIndex(UiStyleIndexPanel).fillBackground()
-        .paddingRelative(6.0'f32 / 18.0'f32).gap(0).maskChildren()
+        .paddingRelative(if b.backendType == UiBackendType.Terminal: 0.0'f32 else: 6.0'f32 / 18.0'f32).gap(0).maskChildren()
       for line in codeLines(text, code, styles):
         let start = content.offsetToPoint(line.first)
         let finish = content.offsetToPoint(line.last)
@@ -953,7 +953,7 @@ when implModule:
       syntaxMap: SyntaxMap, syntaxTheme: Theme, styles: seq[uint8]) =
     prof("markdown.renderBlocks")
     b.layoutVertical("markdown"):
-      discard b.fillX().fitY().gap(8)
+      discard b.fillX().fitY().backendGap(8, 0)
       for blk in blocks:
         let info = blk.info
         case info.kind
@@ -967,7 +967,7 @@ when implModule:
           b.node:
             b.debugName("markdown-quote")
             discard b.fillX().fitY().styleIndex(UiStyleIndexPanel).fillBackground()
-              .paddingRelative(6.0'f32 / 18.0'f32)
+              .paddingRelative(if b.backendType == UiBackendType.Terminal: 0.0'f32 else: 6.0'f32 / 18.0'f32)
               .borderWidths(if b.backendType == UiBackendType.Terminal: 1.0'f32 else: 3.0'f32,
                 0, 0, 0).borderColor(b.themeStyle(UiStyleIndexAccent)[].fillColor)
             b.renderBlocks(blk.children, text, syntaxMap, syntaxTheme, styles)
@@ -978,7 +978,7 @@ when implModule:
         of Paragraph, Heading:
           b.node:
             discard b.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow)
-              .flexWrap(FlexWrap).alignItems(FlexAlignBaseline).backendGap(0, 2)
+              .flexWrap(FlexWrap).alignItems(FlexAlignBaseline).backendGap(0, 0)
             if info.kind == Heading:
               b.renderWords(blk.words, HeadingScales[clamp(info.level, 1, 6) - 1], bold = true)
             else:
@@ -995,7 +995,7 @@ when implModule:
               b.renderRun(Run(text: "• ", flags: 0))
             b.node:
               discard b.fitY().flex(1, 1, 0).flexLayout().flexDirection(FlexDirectionRow)
-                .flexWrap(FlexWrap).alignItems(FlexAlignBaseline).backendGap(0, 2)
+                .flexWrap(FlexWrap).alignItems(FlexAlignBaseline).backendGap(0, 0)
               b.renderWords(blk.words)
 
   proc renderEntry(self: MarkdownRenderer, b: var UiBuilder, entry: Entry, basePath: string) =

@@ -1782,7 +1782,7 @@ when implModule:
   proc chatDisclosure(b: var UiBuilder, label: string, expanded: var bool,
       thinking = false, status = StepUnknown, elapsed = "", icon = StepKindNone) =
     b.layoutHorizontal:
-      discard b.fillX().fitY().backendGap(4).noChildHover()
+      discard b.fillX().fitY().backendGap(4, 1).noChildHover()
         .flexLayout().flexDirection(FlexDirectionRow).alignItems(FlexAlignCenter)
         .alignContent(FlexContentStart)
         .focusable({FocusTabStop, FocusActivatable}).semanticRole(SemanticButton)
@@ -2145,8 +2145,13 @@ when implModule:
     defer: b.popId()
     b.layoutVertical:
       discard b.fillX().fitY().backendPadding(8, 1).backendGap(6, 0)
-      if row.run >= 0:
-        discard b.paddingY(if b.backendType == UiBackendType.Terminal: 0 else: 4)
+      if b.backendType == UiBackendType.Terminal:
+        discard b.paddingY(0)
+        if row.run < 0 or row.content == -2:
+          b.node:
+            discard b.fillX().height(1)
+      elif row.run >= 0:
+        discard b.paddingY(4)
       if row.content == -2:
         let run = self.thinkingRuns[row.run]
         var expanded = self.expandedRuns.getOrDefault(run.id, not run.completed)
@@ -2192,6 +2197,8 @@ when implModule:
                 .styleIndex(b.themeStyleIndices.getOrDefault(
                   "chat-user-message", UiStyleIndexSelection.uint16))
                 .backendPadding(8, 1).cornerRadius(4)
+              if b.backendType == UiBackendType.Terminal:
+                discard b.paddingY(0)
               if content.kind == Text:
                 discard b.textStyleIndex(int(UiStyleIndexDefaultText))
                   .wrapText().text(content.text).fitX()
@@ -2562,6 +2569,8 @@ when implModule:
       b.currentNode.flags.excl DrawText
       b.debugName("chat-" & label.toLowerAscii())
       discard b.semanticLabel(label).noChildHover().flex(0, 0)
+      if b.backendType == UiBackendType.Terminal:
+        discard b.paddingX(1)
       b.node:
         discard b.textStyleIndex(int(UiStyleIndexButtonText))
         if b.backendType == UiBackendType.Terminal or
