@@ -92,6 +92,7 @@ type
     subtitle*: string ## Short step detail (file, command, query) shown next to the title.
     stepKind*: ChatStepKind ## Selects the step icon.
     files*: seq[ChatFileRef] ## Structured file references shown as links in step details.
+    sessionLink*: string ## Session (e.g. a subagent transcript) the step links to.
     initiallyCollapsed*: bool
     isThinking*: bool ## Reasoning or intermediate work grouped under the run summary.
     stepStatus*: ChatStepStatus
@@ -138,6 +139,18 @@ type
 
   ChatActivity* = enum
     ChatActivityUnknown, ChatActivityIdle, ChatActivityActive
+
+  ChatSubagentState* = enum
+    SubagentUnknown, SubagentRunning, SubagentRequiresAction, SubagentIdle, SubagentFailed
+
+  ChatSubagent* = object
+    ## A delegated agent. Its transcript is a read-only session `sessionId`.
+    sessionId*, parentSessionId*, agentId*: string
+    title*, role*, description*, cwd*: string
+    spawnMessageId*: string ## Parent message holding the tool call that started it.
+    state*: ChatSubagentState
+    stopReason*: string ## Why the last foreground work stopped, when reported.
+    canCancel*: bool ## The agent accepts a cancel request for this subagent.
 
   ChatModelOption* = object
     id*, name*: string
@@ -297,6 +310,10 @@ type
     managedByAgentChat*: bool
     sessionIdentity*: ChatSessionIdentity
     cancelAvailable: bool
+    parentSessionId*: string ## Set while showing a read-only subagent transcript.
+    parentTitle*: string
+    subagents*: seq[ChatSubagent]
+    onOpenSessionRequested*: ChatSessionSelected
     usage: ChatUsage
     onSessionsRequested*: ChatSessionsRequested
     onSessionProviderStartRequested*: ChatSessionSelected
@@ -1950,6 +1967,63 @@ when implModule:
           b.enqueueNextFrame(proc() = self.openStepFile(target))
         discard b.focusHighlight()
 
+  proc renderSessionLink(self: ChatHistoryView, b: var UiBuilder, content: ChatBlock) =
+    b.pushId("session-link")
+    defer: b.popId()
+    b.layoutHorizontal:
+      b.debugName("chat-session-link")
+      discard b.fillX().fitY().backendGap(6).noChildHover()
+        .flexLayout().flexDirection(FlexDirectionRow).alignItems(FlexAlignCenter)
+        .alignContent(FlexContentStart)
+        .focusable({FocusTabStop, FocusActivatable}).semanticRole(SemanticButton)
+        .semanticLabel("Open subagent transcript")
+      var linkColor = b.themeTextStyle(UiStyleIndexInfoText).textColor
+      if not b.wasHovered(includeChildren = true):
+        linkColor.a *= 0.85'f32
+      b.node:
+        discard b.fit().flex(0, 1).textStyleIndex(int(UiStyleIndexInfoText))
+          .textColor(linkColor).text("Open subagent transcript")
+      if (b.wasClicked() or b.wasFocusActivated()) and self.onOpenSessionRequested != nil:
+        b.requestFocus()
+        let target = content.sessionLink
+        b.enqueueNextFrame(proc() = self.onOpenSessionRequested(self, target))
+      discard b.focusHighlight()
+
+  proc renderActiveSubagents(self: ChatHistoryView, b: var UiBuilder) =
+    var active: seq[ChatSubagent]
+    for agent in self.subagents:
+      if agent.state in {SubagentRunning, SubagentRequiresAction}:
+        active.add agent
+    if active.len == 0:
+      return
+    b.node("chat-subagents"):
+      discard b.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow)
+        .flexWrap(FlexWrap).backendGap(10, 2).alignItems(FlexAlignCenter)
+        .alignContent(FlexContentStart)
+      b.node:
+        discard b.fit().flex(0, 0).textStyleIndex(int(UiStyleIndexMutedText)).text("Subagents:")
+      for index, agent in active:
+        b.pushId("subagent-" & $index)
+        defer: b.popId()
+        b.layoutHorizontal:
+          b.debugName("chat-subagent-link")
+          discard b.fit().flex(0, 0).noChildHover()
+            .focusable({FocusTabStop, FocusActivatable}).semanticRole(SemanticButton)
+            .semanticLabel("Open subagent " & agent.title)
+          var linkColor = b.themeTextStyle(UiStyleIndexInfoText).textColor
+          if not b.wasHovered(includeChildren = true):
+            linkColor.a *= 0.85'f32
+          b.node:
+            discard b.fit().flex(0, 0).textStyleIndex(int(UiStyleIndexInfoText))
+              .textColor(linkColor)
+              .text("● " & agent.title & (if agent.role.len > 0: " (" & agent.role & ")" else: "") &
+                (if agent.state == SubagentRequiresAction: " - needs input" else: ""))
+          if (b.wasClicked() or b.wasFocusActivated()) and self.onOpenSessionRequested != nil:
+            b.requestFocus()
+            let target = agent.sessionId
+            b.enqueueNextFrame(proc() = self.onOpenSessionRequested(self, target))
+          discard b.focusHighlight()
+
   proc relayoutRows(self: ChatHistoryView, b: var UiBuilder) =
     ## Row heights are cached, so a disclosure toggled inside a row must remeasure the rows.
     b.enqueueNextFrame(proc() =
@@ -2005,6 +2079,8 @@ when implModule:
   proc renderStepBody(self: ChatHistoryView, b: var UiBuilder, message: ChatMessage,
       content: ChatBlock) =
     let style = if content.kind == Output: UiStyleIndexMutedText else: UiStyleIndexDefaultText
+    if content.sessionLink.len > 0:
+      self.renderSessionLink(b, content)
     if content.files.len == 0:
       b.chatText(content.text, style, mono = true)
       return
@@ -2256,6 +2332,10 @@ when implModule:
     result.managedByAgentChat = self.managedByAgentChat
     result.sessionIdentity = self.sessionIdentity
     result.cancelAvailable = self.cancelAvailable
+    result.parentSessionId = self.parentSessionId
+    result.parentTitle = self.parentTitle
+    result.subagents = self.subagents
+    result.onOpenSessionRequested = self.onOpenSessionRequested
     result.usage = self.usage
     result.commands = self.commands
     result.onSessionsRequested = self.onSessionsRequested
@@ -2526,12 +2606,44 @@ when implModule:
         discard b.fit().flex(0, 0).textStyleIndex(int(UiStyleIndexDefaultText))
           .fontSize(if b.backendType == UiBackendType.Terminal: style.fontSize else: style.fontSize * 0.85'f32)
           .textColor(color).text(self.sessionIdentity.providerName)
-      b.node:
-        b.debugName("chat-header-session")
-        discard b.fitY().flex(1, 1, 0).minWidth(0).maskChildren()
-          .textStyleIndex(int(UiStyleIndexDefaultText)).textFlags({UiTextFlag.Bold})
-          .text(if self.showSessions: "Sessions"
-            else: self.sessionDescription())
+      if self.parentSessionId.len > 0 and not self.showSessions:
+        # Subagent transcript: the parent's title (a link back) above the subagent's own title.
+        b.layoutVertical:
+          b.debugName("chat-header-session")
+          discard b.fitY().flex(1, 1, 0).minWidth(0).maskChildren()
+          let parentLabel = if self.parentTitle.strip().len > 0:
+            self.parentTitle.splitWhitespace().join(" ")
+          else: "Parent session"
+          b.layoutHorizontal:
+            b.debugName("chat-header-parent")
+            discard b.fillX().fitY().noChildHover()
+              .flexLayout().flexDirection(FlexDirectionRow).alignItems(FlexAlignCenter)
+              .focusable({FocusTabStop, FocusActivatable}).semanticRole(SemanticButton)
+              .semanticLabel("Back to " & parentLabel)
+            var linkColor = b.themeTextStyle(UiStyleIndexInfoText).textColor
+            if not b.wasHovered(includeChildren = true):
+              linkColor.a *= 0.85'f32
+            b.node:
+              discard b.fitY().flex(1, 1, 0).minWidth(0).maskChildren()
+                .textStyleIndex(int(UiStyleIndexInfoText)).textColor(linkColor).text(parentLabel)
+            if (b.wasClicked() or b.wasFocusActivated()) and
+                self.onOpenSessionRequested != nil:
+              b.requestFocus()
+              let parentId = self.parentSessionId
+              b.enqueueNextFrame(proc() = self.onOpenSessionRequested(self, parentId))
+            discard b.focusHighlight()
+          b.node:
+            b.debugName("chat-header-subagent")
+            discard b.fitY().fillX().minWidth(0).maskChildren()
+              .textStyleIndex(int(UiStyleIndexDefaultText)).textFlags({UiTextFlag.Bold})
+              .text(self.sessionDescription())
+      else:
+        b.node:
+          b.debugName("chat-header-session")
+          discard b.fitY().flex(1, 1, 0).minWidth(0).maskChildren()
+            .textStyleIndex(int(UiStyleIndexDefaultText)).textFlags({UiTextFlag.Bold})
+            .text(if self.showSessions: "Sessions"
+              else: self.sessionDescription())
       b.node:
         b.debugName("chat-header-activity")
         let status = if self.notice.len > 0: self.notice
@@ -2951,6 +3063,7 @@ when implModule:
               .backendPadding(0)
               .maskChildren()
       b.layoutVertical("chat-composer"):
+        self.renderActiveSubagents(b)
         if self.attachments.len > 0:
           b.node("chat-attachments"):
             discard b.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow)

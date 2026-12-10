@@ -1,5 +1,5 @@
 #use agent_chat chat_history event_service toast
-import std/[base64, hashes, json, math, monotimes, options, os, strutils, tables, times]
+import std/[algorithm, base64, hashes, json, math, monotimes, options, os, strutils, tables, times]
 import results
 import agent_chat, chat_history, config_provider, service, event_service, toast
 import misc/jsonex as jsonex
@@ -51,6 +51,7 @@ type
     earlyCommands: Table[string, seq[ChatCommand]]
     earlySettings: Table[string, seq[JsonNode]]
     permissions: Table[string, AcpPermission]
+    children: Table[string, AcpReplay] ## Read-only subagent transcripts by synthetic session ID.
 
   AcpProviderConfig = object
     instanceId: string
@@ -79,6 +80,7 @@ type
     cancelled: bool
     automatic: bool
     summary: string
+    mirrors: seq[AcpReplay] ## Other sessions showing the same pending request.
     localChoices: Table[string, tuple[optionId: string, key: JsonNode]]
 
   AcpRequestTiming = ref object
@@ -132,6 +134,12 @@ type
     lastChunkId: string
     textOpen: bool ## The last block of the last message accepts more streamed text.
     planIndex: int
+    parentId: string ## Set for subagent transcripts.
+    agentId: string
+    canCancel: bool ## A subagent session the agent lets the client cancel.
+    subagents: seq[ChatSubagent] ## Children of this session in spawn order.
+    unboundSpawns: seq[string] ## Spawn tool calls not yet matched to an agent ID.
+    spawnChildren: Table[string, string] ## Spawn tool call ID -> child session ID.
 
 proc genericAcpMessage(message: string): string =
   message.replace("Copilot ACP", "ACP agent").replace("Copilot", "ACP agent")
@@ -1121,8 +1129,38 @@ proc applyReplay(replay: AcpReplay, params: JsonNode): Result[void, AgentChatErr
     replay.messages[index].blocks[0].files = files
     replay.messages[index].blocks[0].stepKind = stepKind
     replay.messages[index].blocks[0].subtitle = stepSubtitle(state, files)
+    let spawnInput = state{"rawInput"}
+    if spawnInput != nil and spawnInput.kind == JObject and
+        spawnInput.stringField("agent_type").len > 0:
+      replay.messages[index].blocks[0].initiallyCollapsed = false
     if kind == "tool_call":
       replay.lastChunkKind = ""
+  of "session_message", "session_message_chunk":
+    ## Messages exchanged between sessions are not user messages; the provider names the sender.
+    let raw = update{"content"}
+    var items: seq[JsonNode]
+    if raw != nil and raw.kind == JArray:
+      for item in raw:
+        items.add item
+    elif raw != nil and raw.kind == JObject:
+      items.add raw
+    else:
+      return acpError[void]("invalid-response", "ACP returned an invalid session message.")
+    let messageId = update.stringField("messageId")
+    if replay.messages.len == 0 or replay.lastChunkKind != "session_message" or
+        messageId.len == 0 or replay.lastChunkId != messageId:
+      let id = "acp-replay-" & $replay.messages.len
+      let sender = update.stringField("_senderTitle")
+      replay.messages.add ChatMessage(id: id, role: System,
+        author: if sender.len > 0: "From " & sender else: "From another session",
+        blocks: @[ChatBlock(id: id & "-content", kind: Text)])
+    for item in items:
+      if item.kind != JObject or item.stringField("type").len == 0:
+        return acpError[void]("invalid-response", "ACP returned an invalid session message.")
+      replay.messages[^1].blocks[0].text.add describeContent(item).text
+    replay.lastChunkKind = "session_message"
+    replay.lastChunkId = messageId
+    replay.textOpen = false
   of "plan":
     let entries = update{"entries"}
     if entries == nil or entries.kind != JArray:
@@ -1181,6 +1219,92 @@ proc applyReplay(replay: AcpReplay, params: JsonNode): Result[void, AgentChatErr
         text: "[Unsupported ACP update: " & kind & "]")])
     replay.lastChunkKind = ""
   Result[void, AgentChatError].ok()
+
+const copilotMetaKey = "github.com/copilot"
+const subagentSeparator = "#agent:"
+
+proc copilotAgentId(params: JsonNode): string =
+  ## Copilot tags subagent updates on the parent session with `_meta.<key>.agentId`.
+  let id = params{"update", "_meta", copilotMetaKey, "agentId"}
+  if id != nil and id.kind == JString: id.getStr() else: ""
+
+const openCodeMetaKey = "opencode/child-session"
+
+type SubagentTag = object
+  ## Identifies which subagent a parent-session update belongs to.
+  id: string
+  parentId: string ## Empty or the root session if directly below the root.
+  title: string
+  role: string
+  opencode: bool
+
+proc openCodeTag(params: JsonNode): SubagentTag =
+  ## OpenCode tags child updates with `_meta["opencode/child-session"] = {id, parentID, title}`.
+  let meta = params{"update", "_meta", openCodeMetaKey}
+  if meta == nil or meta.kind != JObject:
+    return
+  let id = meta{"id"}
+  if id == nil or id.kind != JString or id.getStr().len == 0:
+    return
+  result.id = id.getStr()
+  result.opencode = true
+  let parentId = meta{"parentID"}
+  if parentId != nil and parentId.kind == JString and parentId.getStr() != result.id:
+    result.parentId = parentId.getStr()
+  let title = meta{"title"}
+  if title != nil and title.kind == JString:
+    result.title = title.getStr()
+
+proc subagentTag(params: JsonNode): SubagentTag =
+  result = SubagentTag(id: copilotAgentId(params))
+  if result.id.len == 0:
+    result = openCodeTag(params)
+
+proc subagentSessionId(parentId, agentId: string): string =
+  parentId & subagentSeparator & agentId
+
+proc rootSessionId(sessionId: string): string =
+  let i = sessionId.find(subagentSeparator)
+  if i < 0: sessionId else: sessionId[0 ..< i]
+
+proc toolText(state: JsonNode): string =
+  ## All plain text a tool call reported so far.
+  let content = state{"content"}
+  if content != nil and content.kind == JArray:
+    for item in content:
+      let text = item{"content", "text"}
+      if text != nil and text.kind == JString:
+        result.add text.getStr()
+        result.add "\n"
+  let raw = state{"rawOutput", "content"}
+  if raw != nil and raw.kind == JString:
+    result.add raw.getStr()
+
+proc tokenAfter(text, marker: string): string =
+  let start = text.find(marker)
+  if start < 0:
+    return ""
+  var i = start + marker.len
+  while i < text.len and text[i] == ' ':
+    inc i
+  while i < text.len and text[i] notin {' ', ',', '\n', '\r', '\t', ';'}:
+    result.add text[i]
+    inc i
+  result = result.strip(chars = {'.', ')', '('})
+
+proc parseSubagentState(text: string): ChatSubagentState =
+  ## Reads the status a `read_agent` result reports ("status: idle", "status: running").
+  case tokenAfter(text, "status:").toLowerAscii
+  of "running", "in_progress", "pending", "busy": SubagentRunning
+  of "idle", "completed", "done", "cancelled", "finished": SubagentIdle
+  of "failed", "error": SubagentFailed
+  else: SubagentUnknown
+
+proc subagentOf(parent: AcpReplay, childId: string): int =
+  for i, item in parent.subagents:
+    if item.sessionId == childId:
+      return i
+  -1
 
 when implModule:
   import misc/custom_logger
@@ -1296,6 +1420,12 @@ when implModule:
         revision: session.revision, kind: ChatStatusUpdated,
         presentationStatus: ChatDisconnected, status: message))
     self.snapshots.clear()
+    for child in self.children.values:
+      inc child.revision
+      self.publishUpdate(AgentChatUpdate(sessionId: child.sessionId,
+        revision: child.revision, kind: ChatStatusUpdated,
+        presentationStatus: ChatDisconnected, status: message))
+    self.children.clear()
     self.earlyCommands.clear()
     self.earlySettings.clear()
     for interaction in self.permissions.values:
@@ -1313,12 +1443,527 @@ when implModule:
     if self.closeImpl != nil:
       self.closeImpl(self)
 
+  proc applyUpdate(self: AcpProvider, state: AcpReplay, params: JsonNode):
+      Result[void, AgentChatError]
+
+  proc publishSubagents(self: AcpProvider, parent: AcpReplay) =
+    inc parent.revision
+    self.publishUpdate(AgentChatUpdate(sessionId: parent.sessionId, revision: parent.revision,
+      kind: ChatSubagentsUpdated, subagents: parent.subagents))
+
+  proc setChildActivity(self: AcpProvider, child: AcpReplay, activity: ChatActivity) =
+    if child.activity != activity:
+      child.activity = activity
+      inc child.revision
+      self.publishUpdate(AgentChatUpdate(sessionId: child.sessionId, revision: child.revision,
+        kind: ChatActivityUpdated, activity: activity))
+
+  proc setSubagentState(self: AcpProvider, parent: AcpReplay, childId: string,
+      state: ChatSubagentState) =
+    let index = parent.subagentOf(childId)
+    if index < 0 or parent.subagents[index].state == state:
+      return
+    parent.subagents[index].state = state
+    let child = self.children.getOrDefault(childId)
+    if child != nil:
+      self.setChildActivity(child,
+        if state == SubagentRunning: ChatActivityActive else: ChatActivityIdle)
+    self.publishSubagents(parent)
+
+  proc shortAgentId(agentId: string): string =
+    agentId[0 ..< min(8, agentId.len)]
+
+  proc spawnRaw(parent: AcpReplay, toolId: string): JsonNode =
+    let state = parent.toolStates.getOrDefault(toolId)
+    if state == nil: nil else: state{"rawInput"}
+
+  proc bindSpawn(self: AcpProvider, parent: AcpReplay, toolId, agentId: string)
+
+  proc insertSubagentPrompt(self: AcpProvider, child: AcpReplay, prompt: string) =
+    ## Shows the prompt the parent gave the subagent as the first transcript message.
+    if prompt.len == 0 or
+        (child.messages.len > 0 and child.messages[0].id == "acp-subagent-prompt"):
+      return
+    for _, position in child.toolIndices.mpairs:
+      inc position
+    if child.planIndex >= 0:
+      inc child.planIndex
+    let before = if child.messages.len > 0: child.messages[0].id else: ""
+    let message = ChatMessage(id: "acp-subagent-prompt", role: User, author: "Parent agent",
+      blocks: @[ChatBlock(id: "acp-subagent-prompt-content", kind: Text, text: prompt)])
+    child.messages.insert(message, 0)
+    inc child.revision
+    self.publishUpdate(AgentChatUpdate(sessionId: child.sessionId, revision: child.revision,
+      kind: ChatMessageInserted, message: message, beforeMessageId: before))
+
+  proc bindToolChild(self: AcpProvider, parent: AcpReplay, toolId: string) =
+    ## Subagent-backed tools (e.g. code search) tag their updates with their own tool call ID.
+    ## The child lives exactly as long as that tool call.
+    let childId = subagentSessionId(parent.sessionId, toolId)
+    let index = parent.subagentOf(childId)
+    let child = self.children.getOrDefault(childId)
+    let state = parent.toolStates.getOrDefault(toolId)
+    if index < 0 or child == nil or state == nil or not parent.toolIndices.hasKey(toolId):
+      return
+    if not parent.spawnChildren.hasKey(toolId):
+      parent.spawnChildren[toolId] = childId
+      let title = state.stringField("title")
+      if title.len > 0:
+        child.title = title
+        parent.subagents[index].title = title
+        inc child.revision
+        self.publishUpdate(AgentChatUpdate(sessionId: childId, revision: child.revision,
+          kind: ChatSessionTitleUpdated, title: title))
+      let messageIndex = parent.toolIndices[toolId]
+      parent.subagents[index].spawnMessageId = parent.messages[messageIndex].id
+      parent.messages[messageIndex].blocks[0].sessionLink = childId
+      inc parent.revision
+      self.publishUpdate(AgentChatUpdate(sessionId: parent.sessionId,
+        revision: parent.revision, kind: ChatMessageUpdated,
+        messageId: parent.messages[messageIndex].id, message: parent.messages[messageIndex]))
+      self.publishSubagents(parent)
+    case state.stringField("status")
+    of "completed": self.setSubagentState(parent, childId, SubagentIdle)
+    of "failed": self.setSubagentState(parent, childId, SubagentFailed)
+    else: discard
+
+  proc ensureChild(self: AcpProvider, parent: AcpReplay, agentId: string,
+      tag = SubagentTag(), owner: AcpReplay = nil): AcpReplay =
+    let childId = subagentSessionId(parent.sessionId, agentId)
+    result = self.children.getOrDefault(childId)
+    if result != nil:
+      return
+    let holder = if owner != nil: owner else: parent
+    let title = if tag.title.len > 0: tag.title else: "Subagent " & shortAgentId(agentId)
+    result = AcpReplay(sessionId: childId, location: parent.location, planIndex: -1,
+      parentId: holder.sessionId, agentId: agentId, title: title,
+      status: "Subagent transcript (read-only).", activity: ChatActivityActive,
+      toolIndices: initTable[string, int](), toolStates: initTable[string, JsonNode]())
+    self.children[childId] = result
+    holder.subagents.add ChatSubagent(sessionId: childId, parentSessionId: holder.sessionId,
+      agentId: agentId, title: title, role: tag.role, state: SubagentRunning)
+    self.publishSubagents(holder)
+    if tag.opencode:
+      return
+    if parent.toolIndices.hasKey(agentId):
+      self.bindToolChild(parent, agentId)
+      return
+    # A blocking spawn reports no agent ID, so match it when exactly one is outstanding.
+    var blocking: seq[string]
+    for toolId in parent.unboundSpawns:
+      let raw = spawnRaw(parent, toolId)
+      if raw != nil and raw.kind == JObject and raw.stringField("mode") != "background":
+        blocking.add toolId
+    if blocking.len == 1:
+      self.bindSpawn(parent, blocking[0], agentId)
+
+  proc bindSpawn(self: AcpProvider, parent: AcpReplay, toolId, agentId: string) =
+    let raw = spawnRaw(parent, toolId)
+    if raw == nil or raw.kind != JObject:
+      return
+    let childId = subagentSessionId(parent.sessionId, agentId)
+    if parent.spawnChildren.getOrDefault(toolId) == childId:
+      return
+    let pending = parent.unboundSpawns.find(toolId)
+    if pending >= 0:
+      parent.unboundSpawns.delete(pending)
+    let child = self.ensureChild(parent, agentId)
+    parent.spawnChildren[toolId] = childId
+    var title = raw.stringField("description")
+    if title.len == 0:
+      title = raw.stringField("name")
+    if title.len == 0:
+      title = "Subagent " & shortAgentId(agentId)
+    child.title = title
+    inc child.revision
+    self.publishUpdate(AgentChatUpdate(sessionId: childId, revision: child.revision,
+      kind: ChatSessionTitleUpdated, title: title))
+    let index = parent.subagentOf(childId)
+    if index >= 0:
+      parent.subagents[index].title = title
+      parent.subagents[index].role = raw.stringField("agent_type")
+      if parent.toolIndices.hasKey(toolId):
+        let messageIndex = parent.toolIndices[toolId]
+        parent.subagents[index].spawnMessageId = parent.messages[messageIndex].id
+        parent.messages[messageIndex].blocks[0].sessionLink = childId
+        inc parent.revision
+        self.publishUpdate(AgentChatUpdate(sessionId: parent.sessionId,
+          revision: parent.revision, kind: ChatMessageUpdated,
+          messageId: parent.messages[messageIndex].id, message: parent.messages[messageIndex]))
+    let prompt = raw.stringField("prompt")
+    self.insertSubagentPrompt(child, prompt)
+    self.publishSubagents(parent)
+
+  proc applySpawnCompletion(self: AcpProvider, parent: AcpReplay, toolId: string) =
+    ## A blocking spawn's tool call ends together with its subagent.
+    let state = parent.toolStates.getOrDefault(toolId)
+    let childId = parent.spawnChildren.getOrDefault(toolId)
+    if state == nil or childId.len == 0:
+      return
+    let raw = state{"rawInput"}
+    let status = state.stringField("status")
+    if raw != nil and raw.kind == JObject and raw.stringField("mode") != "background" and
+        status in ["completed", "failed"]:
+      self.setSubagentState(parent, childId,
+        if status == "failed": SubagentFailed else: SubagentIdle)
+
+  proc matchBlockingSpawns(self: AcpProvider, parent: AcpReplay) =
+    ## Blocking spawns report no agent ID. Pair them with the children no spawn claimed, in order,
+    ## once the counts agree so a wrong pairing is never guessed.
+    var claimed: seq[string]
+    for childId in parent.spawnChildren.values:
+      claimed.add childId
+    var children: seq[string]
+    for agent in parent.subagents:
+      if agent.sessionId notin claimed:
+        children.add agent.agentId
+    var spawns: seq[string]
+    for toolId in parent.unboundSpawns:
+      let raw = spawnRaw(parent, toolId)
+      if raw != nil and raw.kind == JObject and raw.stringField("mode") != "background":
+        spawns.add toolId
+    if spawns.len == 0 or spawns.len != children.len:
+      return
+    for i, toolId in spawns:
+      self.bindSpawn(parent, toolId, children[i])
+      self.applySpawnCompletion(parent, toolId)
+
+  proc bindOpenCodeSpawn(self: AcpProvider, owner: AcpReplay, toolId, childId: string) =
+    let child = self.children.getOrDefault(childId)
+    let state = owner.toolStates.getOrDefault(toolId)
+    let index = owner.subagentOf(childId)
+    if child == nil or state == nil or index < 0:
+      return
+    let raw = state{"rawInput"}
+    var changed = false
+    if raw != nil and raw.kind == JObject:
+      let role = raw.stringField("agent")
+      if role.len > 0 and owner.subagents[index].role != role:
+        owner.subagents[index].role = role
+        changed = true
+      self.insertSubagentPrompt(child, raw.stringField("prompt"))
+    if owner.toolIndices.hasKey(toolId):
+      let messageIndex = owner.toolIndices[toolId]
+      if owner.messages[messageIndex].blocks[0].sessionLink != childId:
+        owner.subagents[index].spawnMessageId = owner.messages[messageIndex].id
+        owner.messages[messageIndex].blocks[0].sessionLink = childId
+        inc owner.revision
+        self.publishUpdate(AgentChatUpdate(sessionId: owner.sessionId,
+          revision: owner.revision, kind: ChatMessageUpdated,
+          messageId: owner.messages[messageIndex].id, message: owner.messages[messageIndex]))
+        changed = true
+    if changed:
+      self.publishSubagents(owner)
+    case state.stringField("status")
+    of "completed": self.setSubagentState(owner, childId, SubagentIdle)
+    of "failed": self.setSubagentState(owner, childId, SubagentFailed)
+    else: discard
+
+  proc syncOpenCodeSpawns(self: AcpProvider, owner: AcpReplay) =
+    ## OpenCode spawns are `subagent` tool calls without a child ID. Pair them with the children
+    ## no spawn claimed: by description first (the child's title), then by order once counts agree.
+    var free: seq[string]
+    var claimed: seq[string]
+    for childId in owner.spawnChildren.values:
+      claimed.add childId
+    for agent in owner.subagents:
+      if agent.sessionId notin claimed:
+        free.add agent.sessionId
+    var tools: seq[(int, string)]
+    for id, index in owner.toolIndices:
+      let state = owner.toolStates.getOrDefault(id)
+      if state != nil and state.stringField("name") == "subagent":
+        tools.add (index, id)
+    tools.sort()
+    var unmatched: seq[string]
+    for (_, toolId) in tools:
+      if owner.spawnChildren.hasKey(toolId):
+        continue
+      let raw = spawnRaw(owner, toolId)
+      let description = if raw != nil and raw.kind == JObject: raw.stringField("description") else: ""
+      var found = -1
+      if description.len > 0:
+        for i, childId in free:
+          let index = owner.subagentOf(childId)
+          if index >= 0 and owner.subagents[index].title == description:
+            found = i
+            break
+      if found >= 0:
+        owner.spawnChildren[toolId] = free[found]
+        free.delete(found)
+      else:
+        unmatched.add toolId
+    if unmatched.len > 0 and unmatched.len == free.len:
+      for i, toolId in unmatched:
+        owner.spawnChildren[toolId] = free[i]
+    for (_, toolId) in tools:
+      let childId = owner.spawnChildren.getOrDefault(toolId)
+      if childId.len > 0:
+        self.bindOpenCodeSpawn(owner, toolId, childId)
+
+  proc linkSessionContent(self: AcpProvider, parent: AcpReplay, toolId: string)
+
+  proc trackSubagents(self: AcpProvider, parent: AcpReplay, toolId: string) =
+    ## Derives subagent bindings and state from the parent's own spawn and `read_agent` calls.
+    self.linkSessionContent(parent, toolId)
+    let state = parent.toolStates.getOrDefault(toolId)
+    if state == nil:
+      return
+    if state.stringField("name") == "subagent":
+      self.syncOpenCodeSpawns(parent)
+      return
+    if self.children.hasKey(subagentSessionId(parent.sessionId, toolId)):
+      self.bindToolChild(parent, toolId)
+      return
+    let raw = state{"rawInput"}
+    if raw == nil or raw.kind != JObject:
+      return
+    if raw.stringField("agent_type").len > 0:
+      let agentId = tokenAfter(toolText(state), "agent_id:")
+      if agentId.len > 0:
+        self.bindSpawn(parent, toolId, agentId)
+      elif not parent.spawnChildren.hasKey(toolId) and toolId notin parent.unboundSpawns:
+        parent.unboundSpawns.add toolId
+      self.applySpawnCompletion(parent, toolId)
+      self.matchBlockingSpawns(parent)
+    else:
+      let agentId = raw.stringField("agent_id")
+      if agentId.len > 0 and state.stringField("status") == "completed":
+        let reported = parseSubagentState(toolText(state))
+        if reported != SubagentUnknown:
+          self.setSubagentState(parent, subagentSessionId(parent.sessionId, agentId), reported)
+
+  proc rescanSubagents(self: AcpProvider, parent: AcpReplay) =
+    var tools: seq[(int, string)]
+    for id, index in parent.toolIndices:
+      tools.add (index, id)
+    tools.sort()
+    for (_, id) in tools:
+      self.trackSubagents(parent, id)
+    var descendants: seq[AcpReplay]
+    for child in self.children.values:
+      if child.sessionId.startsWith(parent.sessionId & subagentSeparator):
+        descendants.add child
+    for child in descendants:
+      self.syncOpenCodeSpawns(child)
+
+  proc applyChildUpdate(self: AcpProvider, parent: AcpReplay, tag: SubagentTag,
+      params: JsonNode): Result[void, AgentChatError] =
+    let update = params{"update"}
+    if update == nil or update.kind != JObject:
+      return acpError[void]("invalid-response", "ACP returned an invalid session update.")
+    # Nested OpenCode children hang below the child named by `parentID`, if already known.
+    var owner = parent
+    if tag.opencode and tag.parentId.len > 0 and tag.parentId != parent.sessionId:
+      let outer = self.children.getOrDefault(subagentSessionId(parent.sessionId, tag.parentId))
+      if outer != nil:
+        owner = outer
+    let existed = self.children.hasKey(subagentSessionId(parent.sessionId, tag.id))
+    let child = self.ensureChild(parent, tag.id, tag, owner)
+    let applied = self.applyUpdate(child, %*{"sessionId": child.sessionId, "update": update})
+    # A malformed subagent update must not take the whole connection down.
+    if applied.isErr:
+      log lvlWarn, "Ignoring invalid subagent update: ", applied.error.message
+    elif tag.opencode:
+      let toolId = update.stringField("toolCallId")
+      let state = child.toolStates.getOrDefault(toolId)
+      if state != nil and state.stringField("name") == "subagent":
+        self.syncOpenCodeSpawns(child)
+    if tag.opencode and not existed:
+      self.syncOpenCodeSpawns(owner)
+    Result[void, AgentChatError].ok()
+
+  proc cancelPermissions(self: AcpProvider, state: AcpReplay):
+      Future[Result[void, AgentChatError]] {.async: (raises: []).}
+
+  proc cancelPermissionsLater(self: AcpProvider, state: AcpReplay) {.async: (raises: []).} =
+    let cancelled = await self.cancelPermissions(state)
+    if cancelled.isErr:
+      self.disconnect(cancelled.error.message)
+
+  proc sessionState(self: AcpProvider, sessionId: string): AcpReplay =
+    result = self.snapshots.getOrDefault(sessionId)
+    if result == nil:
+      result = self.replays.getOrDefault(sessionId)
+    if result == nil:
+      result = self.children.getOrDefault(sessionId)
+
+  proc isLoading(self: AcpProvider, state: AcpReplay): bool =
+    ## True while `state` or an ancestor is being replayed by session/load.
+    var current = state
+    var depth = 0
+    while current != nil and depth < 64:
+      if self.replays.getOrDefault(current.sessionId) == current:
+        return true
+      if current.parentId.len == 0:
+        return false
+      current = self.sessionState(current.parentId)
+      inc depth
+    false
+
+  proc sessionLabel(self: AcpProvider, sessionId: string): string =
+    let state = self.sessionState(sessionId)
+    if state == nil:
+      return ""
+    if state.parentId.len > 0:
+      let parent = self.sessionState(state.parentId)
+      if parent != nil:
+        let index = parent.subagentOf(sessionId)
+        if index >= 0:
+          return parent.subagents[index].title
+    state.title
+
+  proc optionalString(update: JsonNode, key: string, value: var string): bool =
+    ## True when the patch names `key`; null clears it.
+    if not update.hasKey(key):
+      return false
+    value = if update[key].kind == JString: update[key].getStr() else: ""
+    true
+
+  proc applySubagentUpdate(self: AcpProvider, outer: AcpReplay, update: JsonNode):
+      Result[void, AgentChatError] =
+    ## Standard ACP `subagent_update`: announces a child session or patches its fields.
+    let childId = update.stringField("sessionId")
+    if childId.len == 0 or childId == outer.sessionId or self.snapshots.hasKey(childId) or
+        self.replays.hasKey(childId):
+      log lvlWarn, "Ignoring invalid subagent announcement: ", childId
+      return Result[void, AgentChatError].ok()
+    var child = self.children.getOrDefault(childId)
+    var created = false
+    if child == nil:
+      if self.children.len >= 256:
+        log lvlWarn, "Ignoring subagent announcement: too many subagents"
+        return Result[void, AgentChatError].ok()
+      child = AcpReplay(sessionId: childId, location: outer.location, planIndex: -1,
+        parentId: outer.sessionId, agentId: childId,
+        status: "Subagent transcript (read-only).", activity: ChatActivityUnknown,
+        toolIndices: initTable[string, int](), toolStates: initTable[string, JsonNode]())
+      self.children[childId] = child
+      outer.subagents.add ChatSubagent(sessionId: childId, parentSessionId: outer.sessionId,
+        agentId: childId, title: "Subagent " & shortAgentId(childId))
+      created = true
+    elif child.parentId != outer.sessionId:
+      log lvlWarn, "Ignoring subagent update that would change the parent of ", childId
+      return Result[void, AgentChatError].ok()
+    let index = outer.subagentOf(childId)
+    if index < 0:
+      return Result[void, AgentChatError].ok()
+    let before = outer.subagents[index]
+    var entry = before
+    # State and capabilities replayed by session/load are historical, never current.
+    let historical = self.isLoading(outer)
+    var text: string
+    if optionalString(update, "title", text):
+      entry.title = if text.len > 0: text else: "Subagent " & shortAgentId(childId)
+    if optionalString(update, "description", text):
+      entry.description = text
+    if optionalString(update, "cwd", text):
+      entry.cwd = text
+    if update.hasKey("capabilities") and not historical:
+      let capabilities = update["capabilities"]
+      entry.canCancel = capabilities.kind == JObject and capabilities{"cancel"} != nil and
+        capabilities["cancel"].kind == JObject
+    if update.hasKey("state") and not historical:
+      let reported = update["state"]
+      entry.state = SubagentUnknown
+      entry.stopReason = ""
+      if reported.kind == JObject:
+        case reported.stringField("state")
+        of "running": entry.state = SubagentRunning
+        of "requires_action": entry.state = SubagentRequiresAction
+        of "idle":
+          entry.stopReason = reported.stringField("stopReason")
+          entry.state = if entry.stopReason == "error": SubagentFailed else: SubagentIdle
+        else: discard
+    outer.subagents[index] = entry
+    child.canCancel = entry.canCancel
+    if child.title.len == 0 or child.title == before.title:
+      if child.title != entry.title:
+        child.title = entry.title
+        inc child.revision
+        self.publishUpdate(AgentChatUpdate(sessionId: childId, revision: child.revision,
+          kind: ChatSessionTitleUpdated, title: child.title))
+    if created or entry != before:
+      self.publishSubagents(outer)
+      inc child.revision
+      self.publishUpdate(AgentChatUpdate(sessionId: childId, revision: child.revision,
+        kind: ChatSubagentsUpdated, subagents: @[entry]))
+    self.setChildActivity(child, case entry.state
+      of SubagentRunning, SubagentRequiresAction: ChatActivityActive
+      of SubagentIdle, SubagentFailed: ChatActivityIdle
+      else: ChatActivityUnknown)
+    if entry.state == SubagentIdle and entry.stopReason == "cancelled" and
+        before.stopReason != "cancelled" and child.permissions.len > 0:
+      asyncSpawn self.cancelPermissionsLater(child)
+    Result[void, AgentChatError].ok()
+
+  proc linkSessionContent(self: AcpProvider, parent: AcpReplay, toolId: string) =
+    ## A tool call can reference a child session in its content for display.
+    let state = parent.toolStates.getOrDefault(toolId)
+    if state == nil or not parent.toolIndices.hasKey(toolId):
+      return
+    let content = state{"content"}
+    if content == nil or content.kind != JArray:
+      return
+    for item in content:
+      if item.kind == JObject and item.stringField("type") == "session":
+        let id = item.stringField("sessionId")
+        if self.children.hasKey(id):
+          let messageIndex = parent.toolIndices[toolId]
+          if parent.messages[messageIndex].blocks[0].sessionLink != id:
+            parent.messages[messageIndex].blocks[0].sessionLink = id
+            inc parent.revision
+            self.publishUpdate(AgentChatUpdate(sessionId: parent.sessionId,
+              revision: parent.revision, kind: ChatMessageUpdated,
+              messageId: parent.messages[messageIndex].id,
+              message: parent.messages[messageIndex]))
+          return
+
+  proc applyStandardChildUpdate(self: AcpProvider, child: AcpReplay, params: JsonNode):
+      Result[void, AgentChatError] =
+    let update = params{"update"}
+    if update == nil or update.kind != JObject:
+      return acpError[void]("invalid-response", "ACP returned an invalid session update.")
+    let applied = self.applyUpdate(child, params)
+    # A malformed subagent update must not take the whole connection down.
+    if applied.isErr:
+      log lvlWarn, "Ignoring invalid subagent update: ", applied.error.message
+    elif update.stringField("sessionUpdate") in ["tool_call", "tool_call_update"]:
+      self.trackSubagents(child, update.stringField("toolCallId"))
+    Result[void, AgentChatError].ok()
+
   proc handleUpdate(self: AcpProvider, params: JsonNode, replay: AcpReplay):
       Result[void, AgentChatError] =
     prof("agentChatAcp.handleUpdate")
     if params == nil or params.kind != JObject or params.stringField("sessionId").len == 0:
       return acpError[void]("invalid-response", "ACP returned an invalid session update.")
     let sessionId = params.stringField("sessionId")
+    let tag = subagentTag(params)
+    if tag.id.len > 0:
+      var parent = self.snapshots.getOrDefault(sessionId)
+      if parent == nil:
+        parent = self.replays.getOrDefault(sessionId)
+      if parent == nil and replay != nil and replay.sessionId == sessionId:
+        parent = replay
+      if parent != nil and not parent.replayAbandoned:
+        return self.applyChildUpdate(parent, tag, params)
+    let incoming = params{"update"}
+    let incomingKind = if incoming != nil and incoming.kind == JObject:
+      incoming.stringField("sessionUpdate") else: ""
+    if incomingKind in ["session_message", "session_message_chunk"]:
+      let sender = self.sessionLabel(incoming.stringField("senderSessionId"))
+      if sender.len > 0:
+        incoming["_senderTitle"] = %sender
+    if incomingKind == "subagent_update":
+      var outer = self.sessionState(sessionId)
+      if outer == nil and replay != nil and replay.sessionId == sessionId:
+        outer = replay
+      if outer != nil and not outer.replayAbandoned:
+        return self.applySubagentUpdate(outer, incoming)
+      return Result[void, AgentChatError].ok()
+    let standardChild = self.children.getOrDefault(sessionId)
+    if standardChild != nil:
+      return self.applyStandardChildUpdate(standardChild, params)
     let loading = self.replays.getOrDefault(sessionId)
     if loading != nil:
       if loading.replayAbandoned:
@@ -1380,13 +2025,24 @@ when implModule:
           let applied = self.handleUpdate(item, nil)
           if applied.isErr:
             return applied
+    let applied = self.applyUpdate(state, params)
+    if applied.isOk and kind in ["tool_call", "tool_call_update"]:
+      self.trackSubagents(state, update.stringField("toolCallId"))
+    return applied
+
+  proc applyUpdate(self: AcpProvider, state: AcpReplay, params: JsonNode):
+      Result[void, AgentChatError] =
+    let sessionId = state.sessionId
+    let update = params{"update"}
+    let kind = update.stringField("sessionUpdate")
     let oldSessionTitle = state.title
     let oldUsage = state.usage
     let oldCommands = state.commands
     let oldCount = state.messages.len
     var index = -1
     case kind
-    of "user_message_chunk", "agent_message_chunk", "agent_thought_chunk":
+    of "user_message_chunk", "agent_message_chunk", "agent_thought_chunk",
+        "session_message", "session_message_chunk":
       if oldCount > 0:
         index = oldCount - 1
     of "tool_call_update":
@@ -1476,7 +2132,8 @@ when implModule:
         messages.add permission.message
     AgentChatSnapshot(messages: messages, revision: state.revision, title: state.title,
       activity: state.activity, status: genericAcpMessage(state.status), usage: state.usage,
-      commands: state.commands)
+      commands: state.commands, subagents: state.subagents, parentSessionId: state.parentId,
+      canCancel: state.canCancel)
 
   proc sendMessage(self: AcpProvider, message: JsonNode,
       allowed: proc(): bool {.gcsafe, raises: [].} = nil,
@@ -1522,11 +2179,65 @@ when implModule:
     result = self.snapshots.getOrDefault(sessionId)
     if result == nil:
       result = self.replays.getOrDefault(sessionId)
+    if result == nil:
+      result = self.children.getOrDefault(sessionId)
+
+  proc isAttached(self: AcpProvider, sessionId: string): bool =
+    ## A subagent is attached while it or any ancestor session is shown in a view.
+    var id = sessionId
+    var depth = 0
+    while id.len > 0 and depth < 64:
+      if self.sessionAttachments.getOrDefault(id) > 0:
+        return true
+      let child = self.children.getOrDefault(id)
+      if child == nil:
+        return false
+      id = child.parentId
+      inc depth
+    false
+
+  proc mirrorPermission(self: AcpProvider, permission: AcpPermission, state: AcpReplay,
+      toolId: string) =
+    ## Also shows the request in the session a user may be looking at instead: the parent of
+    ## a subagent, or the subagent that owns the tool call a parent-session request names.
+    var target: AcpReplay
+    if state.parentId.len > 0:
+      target = self.sessionState(state.parentId)
+    elif toolId.len > 0:
+      for child in self.children.values:
+        if not child.toolStates.hasKey(toolId):
+          continue
+        var current = child
+        var depth = 0
+        while current != nil and depth < 64:
+          if current.parentId == state.sessionId:
+            target = child
+            break
+          current = self.sessionState(current.parentId)
+          inc depth
+        if target != nil:
+          break
+    if target == nil or target == state:
+      return
+    target.permissions.add permission
+    permission.mirrors.add target
+    inc target.revision
+    self.publishUpdate(AgentChatUpdate(sessionId: target.sessionId, revision: target.revision,
+      kind: ChatMessageInserted, message: permission.message))
 
   proc removePermission(self: AcpProvider, permission: AcpPermission) =
     if self.permissions.getOrDefault(permission.key) != permission:
       return
     self.permissions.del(permission.key)
+    for mirror in permission.mirrors:
+      for i, item in mirror.permissions:
+        if item == permission:
+          mirror.permissions.delete(i)
+          break
+      inc mirror.revision
+      self.publishUpdate(AgentChatUpdate(sessionId: mirror.sessionId, revision: mirror.revision,
+        kind: ChatMessageRemoved, messageId: permission.message.id))
+    permission.mirrors.setLen(0)
     if permission.waitRequestId != 0:
       let requestId = permission.waitRequestId
       var forms = self.requestForms.getOrDefault(requestId)
@@ -1649,7 +2360,9 @@ when implModule:
           allowIndices.add index
         elif kind == "allow_always":
           hasAllowAlways = true
-    let state = self.snapshots.getOrDefault(sessionId)
+    let state = block:
+      let known = self.snapshots.getOrDefault(sessionId)
+      if known != nil: known else: self.children.getOrDefault(sessionId)
     if not valid:
       return await self.sendMessage(%*{"jsonrpc": "2.0", "id": id,
         "error": {"code": -32602, "message": "Invalid permission request"}})
@@ -1658,7 +2371,7 @@ when implModule:
     if state == nil:
       return await self.sendMessage(%*{"jsonrpc": "2.0", "id": id,
         "error": {"code": -32002, "message": "Unknown session", "data": {"sessionId": sessionId}}})
-    if not state.turnStarted:
+    if not state.turnStarted and state.parentId.len == 0:
       return await self.sendMessage(%*{"jsonrpc": "2.0", "id": id,
         "error": {"code": -32602, "message": "No active prompt turn"}})
     if state.cancelRequested:
@@ -1708,7 +2421,7 @@ when implModule:
     let permission = AcpPermission(requestId: id, key: $id, sessionId: sessionId, sessionState: state,
       localChoices: localChoices,
       summary: if title.len > 0: title elif kind.len > 0: kind else: toolId,
-      automatic: automaticOption.len > 0 and self.sessionAttachments.getOrDefault(sessionId) > 0,
+      automatic: automaticOption.len > 0 and self.isAttached(sessionId),
       message: ChatMessage(id: messageId, role: System, author: "Agent",
         blocks: @[ChatBlock(id: messageId & "-choice", kind: Interaction,
           title: "Permission requested" & (if kind.len > 0: ": " & kind else: ""),
@@ -1726,6 +2439,7 @@ when implModule:
     self.publishUpdate(AgentChatUpdate(sessionId: sessionId, revision: state.revision,
       kind: ChatMessageInserted, message: permission.message))
     self.emitStatus(state, "Copilot is waiting for permission.")
+    self.mirrorPermission(permission, state, toolId)
     return Result[void, AgentChatError].ok()
 
   proc receiveSessionForm(self: AcpProvider, request: JsonNode):
@@ -1749,7 +2463,7 @@ when implModule:
         "error": {"code": -32602, "message": fields.error.message}})
     let sessionId = params.stringField("sessionId")
     let state = self.interactionState(sessionId)
-    if state == nil or state.replayAbandoned or self.sessionAttachments.getOrDefault(sessionId) == 0:
+    if state == nil or state.replayAbandoned or not self.isAttached(sessionId):
       return await self.sendMessage(%*{"jsonrpc": "2.0", "id": id,
         "error": {"code": -32002, "message": "Unknown or unattached session",
           "data": {"sessionId": sessionId}}})
@@ -1784,6 +2498,7 @@ when implModule:
       kind: ChatMessageInserted, message: permission.message))
     if state.turnStarted:
       self.emitStatus(state, "ACP agent is waiting for information.")
+    self.mirrorPermission(permission, state, toolId)
     return Result[void, AgentChatError].ok()
 
   proc receiveRequestForm(self: AcpProvider, request: JsonNode):
@@ -2059,6 +2774,10 @@ when implModule:
       timed = true, onSent: proc() {.gcsafe, raises: [].} = nil,
       allowed: proc(): bool {.gcsafe, raises: [].} = nil, replay: AcpReplay = nil):
       Future[Result[JsonNode, AgentChatError]] {.async: (raises: []).} =
+    # A client never sends requests for a subagent session; only session/cancel is allowed,
+    # and that is a notification.
+    if self.children.hasKey(params.stringField("sessionId")):
+      return acpError[JsonNode]("restricted", "Subagent sessions are read-only.")
     inc self.nextId
     let id = self.nextId
     let generation = self.generation
@@ -2104,9 +2823,10 @@ when implModule:
       let started = self.startImpl(self)
       if started.isErr:
         return started
+      let capabilities = %*{"elicitation": {"form": {}},
+        "session": {"configOptions": {"boolean": {}}}, "subagents": {}}
       let init = await self.request("initialize", %*{
-        "protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}},
-          "session": {"configOptions": {"boolean": {}}}},
+        "protocolVersion": 1, "clientCapabilities": capabilities,
         "clientInfo": {"name": "nev", "version": "0.1.0"}})
       if init.isErr:
         self.disconnect()
@@ -2208,6 +2928,14 @@ when implModule:
     let self = AcpProvider(provider)
     if session.sessionId.len == 0 or session.location.len == 0 or not session.location.isAbsolute:
       return acpError[AgentChatSnapshot]("invalid-session", "ACP session requires an ID and absolute working directory.")
+    let child = self.children.getOrDefault(session.sessionId)
+    if child != nil:
+      var snapshot = child.currentSnapshot()
+      snapshot.parentTitle = self.sessionLabel(child.parentId)
+      return Result[AgentChatSnapshot, AgentChatError].ok(snapshot)
+    if subagentSeparator in session.sessionId:
+      return acpError[AgentChatSnapshot]("unsupported",
+        "Subagent transcripts are only available while the parent session is live.")
     if self.available and self.initialized and not self.needsRestore and self.aliveImpl(self) and
         self.snapshots.hasKey(session.sessionId):
       let state = self.snapshots[session.sessionId]
@@ -2239,6 +2967,7 @@ when implModule:
       "sessionId": session.sessionId, "cwd": session.location, "mcpServers": []}, replay = replay)
     if response.isErr:
       return Result[AgentChatSnapshot, AgentChatError].err(response.error)
+    self.rescanSubagents(replay)
     return Result[AgentChatSnapshot, AgentChatError].ok(replay.currentSnapshot())
 
   proc loadAcpSession(provider: AgentChatProvider, session: AgentChatSessionRef):
@@ -2478,6 +3207,17 @@ when implModule:
     let self = AcpProvider(provider)
     if not self.available or not self.initialized or self.needsRestore:
       return acpError[void]("disconnected", "Copilot ACP is disconnected.")
+    let child = self.children.getOrDefault(session.sessionId)
+    if child != nil:
+      if not child.canCancel or child.location != session.location:
+        return acpError[void]("unsupported", "The agent does not allow cancelling this subagent.")
+      let sent = await self.sendMessage(%*{"jsonrpc": "2.0", "method": "session/cancel",
+        "params": {"sessionId": session.sessionId}})
+      if sent.isErr:
+        self.disconnect(sent.error.message)
+        return sent
+      # Pending requests of the cancelled session are answered as cancelled.
+      return await self.cancelPermissions(child)
     let state = self.snapshots.getOrDefault(session.sessionId)
     if state == nil or state.location != session.location or
         self.sessionAttachments.getOrDefault(session.sessionId) == 0:
@@ -2569,7 +3309,7 @@ when implModule:
       return acpError[void]("disconnected", "Copilot ACP is disconnected.")
     let state = self.interactionState(session.sessionId)
     if state == nil or state.location != session.location or
-        self.sessionAttachments.getOrDefault(session.sessionId) == 0:
+        not self.isAttached(session.sessionId):
       return acpError[void]("invalid-session", "Copilot session is not attached.")
     var permission: AcpPermission
     for candidate in state.permissions:
@@ -2610,16 +3350,17 @@ when implModule:
       let sent = await self.sendMessage(reply,
         allowed = proc(): bool =
           not state.cancelRequested and not permission.cancelled and
-            (not content.isForm or self.sessionAttachments.getOrDefault(session.sessionId) > 0) and
+            (not content.isForm or self.isAttached(session.sessionId)) and
             self.permissions.getOrDefault(permission.key) == permission)
       if sent.isErr:
         if sent.error.code == "stale-permission":
           return acpError[void]("cancelled", sent.error.message)
         self.disconnect(sent.error.message)
         return sent
+      let owner = if permission.sessionState != nil: permission.sessionState else: state
       if not permission.automatic and rememberedKey != nil and
-          rememberedKey notin state.allowedPermissions:
-        state.allowedPermissions.add rememberedKey.copy()
+          rememberedKey notin owner.allowedPermissions:
+        owner.allowedPermissions.add rememberedKey.copy()
       if permission.automatic:
         self.permissionToastImpl(self, "Automatically allowed: " & permission.summary)
       self.removePermission(permission)

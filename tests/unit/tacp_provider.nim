@@ -2677,3 +2677,462 @@ if getEnv("NEV_ACP_LIVE_SMOKE") == "1":
         if outcome.isErr:
           echo "Second prompt error: ", outcome.error.code, " ", outcome.error.message
         check outcome.isOk
+
+proc copilotMeta(agentId: string): JsonNode =
+  %*{"github.com/copilot": {"agentId": agentId}}
+
+suite "ACP standard subagents":
+  proc announce(fields: JsonNode, sessionId = "session", child = "child-1"): string =
+    fields["sessionId"] = %child
+    update("subagent_update", fields, sessionId)
+
+  proc ready(lines: seq[string]):
+      tuple[provider: AcpProvider, peer: FakeConnection]
+      {.raises: [CatchableError].} =
+    let (provider, peer) = fixture(@[initWithLoad, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    doAssert waitFor(provider.loadSession(
+      AgentChatSessionRef(sessionId: "session", location: firstCwd))).isOk
+    provider.attachSessionImpl(provider, AgentChatSessionRef(sessionId: "session", location: firstCwd))
+    for line in lines:
+      peer.enqueue(line)
+    provider.tick()
+    (provider, peer)
+
+  proc snapshotOf(provider: AcpProvider, id: string): AgentChatSnapshot
+      {.raises: [CatchableError].} =
+    waitFor(provider.loadSession(AgentChatSessionRef(sessionId: id, location: firstCwd))).value
+
+  test "announced children stream into read-only sessions with patched state":
+    let (provider, peer) = ready(@[
+      announce(%*{"title": "Tests", "description": "Runs tests", "capabilities": {"cancel": {}},
+        "state": {"state": "running"}}),
+      update("agent_message_chunk", %*{"content": {"type": "text", "text": "working"}}, "child-1")])
+    var parent = snapshotOf(provider, "session")
+    require parent.subagents.len == 1
+    check parent.subagents[0].title == "Tests"
+    check parent.subagents[0].description == "Runs tests"
+    check parent.subagents[0].state == SubagentRunning
+    check parent.subagents[0].canCancel
+    check parent.messages.len == 0
+    var child = snapshotOf(provider, "child-1")
+    check child.parentSessionId == "session"
+    check child.canCancel
+    check child.activity == ChatActivityActive
+    require child.messages.len == 1
+    check child.messages[0].blocks[0].text == "working"
+    # Omitted fields keep their value; capabilities and state are replaced as a whole.
+    peer.enqueue(announce(%*{"title": "Renamed"}))
+    peer.enqueue(announce(%*{"capabilities": nil, "state": {"state": "idle", "stopReason": "error"}}))
+    provider.tick()
+    parent = snapshotOf(provider, "session")
+    check parent.subagents[0].title == "Renamed"
+    check parent.subagents[0].description == "Runs tests"
+    check parent.subagents[0].state == SubagentFailed
+    check not parent.subagents[0].canCancel
+    check waitFor(provider.cancelTurn(AgentChatSessionRef(
+      sessionId: "child-1", location: firstCwd))).isErr
+    provider.shutdownImpl(provider)
+
+  test "cancelling a child sends only session/cancel":
+    let (provider, peer) = ready(@[announce(%*{"capabilities": {"cancel": {}}})])
+    let child = AgentChatSessionRef(sessionId: "child-1", location: firstCwd)
+    let before = peer.sent.len
+    require waitFor(provider.cancelTurn(child)).isOk
+    require peer.sent.len == before + 1
+    let sent = parseJson(peer.sent[^1])
+    check sent["method"].getStr() == "session/cancel"
+    check sent["params"]["sessionId"].getStr() == "child-1"
+    provider.shutdownImpl(provider)
+
+  test "requests for a child are never sent":
+    let (provider, peer) = ready(@[announce(%*{"capabilities": {"cancel": {}}})])
+    let child = AgentChatSessionRef(sessionId: "child-1", location: firstCwd)
+    let before = peer.sent.len
+    check waitFor(provider.sendPrompt(child, "hi")).isErr
+    check waitFor(provider.setModel(child, "model")).isErr
+    check waitFor(provider.setMode(child, "mode")).isErr
+    check waitFor(provider.setConfigOption(child, "id", "value")).isErr
+    check peer.sent.len == before
+    provider.shutdownImpl(provider)
+
+  test "session messages are attributed to their sender":
+    let (provider, _) = ready(@[
+      announce(%*{"title": "Tests"}),
+      update("session_message", %*{"messageId": "m1", "senderSessionId": "session",
+        "recipientSessionId": "child-1",
+        "content": [{"type": "text", "text": "Find the bug."}]}, "child-1"),
+      update("session_message", %*{"messageId": "m2", "senderSessionId": "child-1",
+        "recipientSessionId": "session", "content": [{"type": "text", "text": "Found"}]}),
+      update("session_message_chunk", %*{"messageId": "m2", "senderSessionId": "child-1",
+        "content": {"type": "text", "text": " it."}})])
+    let child = snapshotOf(provider, "child-1")
+    require child.messages.len == 1
+    check child.messages[0].role == System
+    check child.messages[0].blocks[0].text == "Find the bug."
+    let parent = snapshotOf(provider, "session")
+    require parent.messages.len == 1
+    check parent.messages[0].author == "From Tests"
+    check parent.messages[0].blocks[0].text == "Found it."
+    provider.shutdownImpl(provider)
+
+  test "state and capabilities replayed by session/load are historical":
+    let (provider, _) = fixture(@[initWithLoad,
+      announce(%*{"title": "Tests", "capabilities": {"cancel": {}},
+        "state": {"state": "running"}}),
+      update("agent_message_chunk", %*{"content": {"type": "text", "text": "old"}}, "child-1"),
+      """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let parent = waitFor(provider.loadSession(
+      AgentChatSessionRef(sessionId: "session", location: firstCwd))).value
+    require parent.subagents.len == 1
+    check parent.subagents[0].state == SubagentUnknown
+    check not parent.subagents[0].canCancel
+    check snapshotOf(provider, "child-1").messages.len == 1
+    provider.shutdownImpl(provider)
+
+  test "a child cannot change parent, collide with a session or exceed the limit":
+    let (provider, peer) = ready(@[
+      announce(%*{"title": "One"}),
+      announce(%*{"title": "Self"}, "session", "session"),
+      announce(%*{"title": "Hijack"}, "child-1", "child-1")])
+    var parent = snapshotOf(provider, "session")
+    require parent.subagents.len == 1
+    check parent.subagents[0].title == "One"
+    # Nesting works: a child announces its own child.
+    peer.enqueue(announce(%*{"title": "Nested"}, "child-1", "child-2"))
+    provider.tick()
+    check snapshotOf(provider, "child-1").subagents.len == 1
+    check snapshotOf(provider, "child-2").parentSessionId == "child-1"
+    # Announcing the nested child from the root must not move it.
+    peer.enqueue(announce(%*{"title": "Moved"}, "session", "child-2"))
+    provider.tick()
+    parent = snapshotOf(provider, "session")
+    check parent.subagents.len == 1
+    check snapshotOf(provider, "child-2").parentSessionId == "child-1"
+    provider.shutdownImpl(provider)
+
+  test "child permission requests are actionable in the child":
+    let (provider, peer) = ready(@[announce(%*{"title": "Tests"}),
+      update("agent_message_chunk", %*{"content": {"type": "text", "text": "x"}}, "child-1"),
+      permissionRequest(%"child-permission", "child-1")])
+    let child = AgentChatSessionRef(sessionId: "child-1", location: firstCwd)
+    let snapshot = snapshotOf(provider, "child-1")
+    require snapshot.messages.len == 2
+    let permission = snapshot.messages[^1]
+    check permission.blocks[0].kind == Interaction
+    let before = peer.sent.len
+    require waitFor(provider.respondToInteraction(child, permission.id, permission.blocks[0].id,
+      ChatInteractionResponse(choiceId: "allow"))).isOk
+    let reply = parseJson(peer.sent[^1])
+    check peer.sent.len == before + 1
+    check reply["id"].getStr() == "child-permission"
+    check reply["result"]["outcome"]["optionId"].getStr() == "allow"
+    provider.shutdownImpl(provider)
+
+  test "tool call session content links to the child":
+    let (provider, _) = ready(@[announce(%*{"title": "Tests"}),
+      update("tool_call", %*{"toolCallId": "spawn", "title": "Delegate", "status": "pending",
+        "content": [{"type": "session", "sessionId": "child-1"}]})])
+    let parent = snapshotOf(provider, "session")
+    require parent.messages.len == 1
+    check parent.messages[0].blocks[0].sessionLink == "child-1"
+    provider.shutdownImpl(provider)
+
+suite "ACP Copilot subagents":
+  proc spawnUpdates(): seq[string] =
+    @[update("tool_call", %*{"toolCallId": "spawn", "title": "Count docs", "kind": "other",
+        "status": "pending", "rawInput": {"agent_type": "explore", "mode": "background",
+        "description": "Count docs files", "prompt": "Count the files."}}),
+      update("tool_call_update", %*{"toolCallId": "spawn", "status": "completed",
+        "content": [{"type": "content", "content": {"type": "text",
+        "text": "Agent started in background with agent_id: abc-123. You'll be notified."}}]})]
+
+  proc childUpdates(): seq[string] =
+    @[update("tool_call", %*{"toolCallId": "child-tool", "title": "Count", "status": "pending",
+        "_meta": copilotMeta("abc-123")}),
+      update("tool_call_update", %*{"toolCallId": "child-tool", "status": "completed",
+        "_meta": copilotMeta("abc-123")}),
+      update("agent_message_chunk", %*{"content": {"type": "text", "text": "23"},
+        "_meta": copilotMeta("abc-123")})]
+
+  proc loaded(lines: seq[string]):
+      tuple[provider: AcpProvider, peer: FakeConnection, updates: ref seq[AgentChatUpdate]]
+      {.raises: [CatchableError].} =
+    let (provider, peer) = fixture(@[initWithLoad, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    doAssert waitFor(provider.loadSession(
+      AgentChatSessionRef(sessionId: "session", location: firstCwd))).isOk
+    var updates = new(seq[AgentChatUpdate])
+    discard provider.onUpdate.subscribe(proc(update: AgentChatUpdate) =
+      {.cast(gcsafe).}:
+        updates[].add update)
+    for line in lines:
+      peer.enqueue(line)
+    provider.tick()
+    (provider, peer, updates)
+
+  test "tagged updates form a read-only child session and stay out of the parent":
+    let (provider, _, updates) = loaded(spawnUpdates() & childUpdates())
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    let parent = waitFor(provider.loadSession(session)).value
+    check parent.messages.len == 1
+    require parent.subagents.len == 1
+    let agent = parent.subagents[0]
+    check agent.title == "Count docs files"
+    check agent.role == "explore"
+    check agent.state == SubagentRunning
+    check agent.spawnMessageId == parent.messages[0].id
+    check parent.messages[0].blocks[0].sessionLink == agent.sessionId
+    let child = waitFor(provider.loadSession(AgentChatSessionRef(
+      sessionId: agent.sessionId, location: firstCwd))).value
+    check child.parentSessionId == "session"
+    require child.messages.len == 3
+    check child.messages[0].role == User
+    check child.messages[0].blocks[0].text == "Count the files."
+    check child.messages[1].blocks[0].title == "Count"
+    check child.messages[1].blocks[0].stepStatus == StepCompleted
+    check child.messages[2].blocks[0].text == "23"
+    check child.activity == ChatActivityActive
+    var prompt = waitFor(provider.sendPrompt(AgentChatSessionRef(
+      sessionId: agent.sessionId, location: firstCwd), "hi"))
+    check prompt.isErr
+    check updates[].anyIt(it.kind == ChatSubagentsUpdated and it.sessionId == "session")
+    provider.shutdownImpl(provider)
+
+  test "children seen before the spawn result are matched afterwards":
+    let (provider, _, _) = loaded(childUpdates() & spawnUpdates())
+    let parent = waitFor(provider.loadSession(
+      AgentChatSessionRef(sessionId: "session", location: firstCwd))).value
+    require parent.subagents.len == 1
+    check parent.subagents[0].title == "Count docs files"
+    let child = waitFor(provider.loadSession(AgentChatSessionRef(
+      sessionId: parent.subagents[0].sessionId, location: firstCwd))).value
+    require child.messages.len == 3
+    check child.messages[0].blocks[0].text == "Count the files."
+    check child.messages[2].blocks[0].text == "23"
+    provider.shutdownImpl(provider)
+
+  test "read_agent reports the subagent state":
+    let (provider, peer, updates) = loaded(spawnUpdates() & childUpdates())
+    peer.enqueue(update("tool_call", %*{"toolCallId": "read", "title": "read_agent",
+      "status": "pending", "rawInput": {"agent_id": "abc-123"}}))
+    peer.enqueue(update("tool_call_update", %*{"toolCallId": "read", "status": "completed",
+      "content": [{"type": "content", "content": {"type": "text", "text":
+      "Agent is idle (waiting for messages). agent_id: abc-123, agent_type: explore, status: idle, elapsed: 3s"}}]}))
+    provider.tick()
+    let parent = waitFor(provider.loadSession(
+      AgentChatSessionRef(sessionId: "session", location: firstCwd))).value
+    require parent.subagents.len == 1
+    check parent.subagents[0].state == SubagentIdle
+    let child = waitFor(provider.loadSession(AgentChatSessionRef(
+      sessionId: parent.subagents[0].sessionId, location: firstCwd))).value
+    check child.activity == ChatActivityIdle
+    check updates[].anyIt(it.kind == ChatActivityUpdated and it.activity == ChatActivityIdle)
+    provider.shutdownImpl(provider)
+
+  test "a blocking spawn is matched to its only child and finishes with its tool call":
+    let (provider, peer, _) = loaded(@[
+      update("tool_call", %*{"toolCallId": "spawn", "title": "Explore", "status": "pending",
+        "rawInput": {"agent_type": "explore", "mode": "sync", "description": "Explore",
+        "prompt": "Look around."}}),
+      update("agent_message_chunk", %*{"content": {"type": "text", "text": "done"},
+        "_meta": copilotMeta("sync-1")})])
+    var parent = waitFor(provider.loadSession(
+      AgentChatSessionRef(sessionId: "session", location: firstCwd))).value
+    require parent.subagents.len == 1
+    check parent.subagents[0].title == "Explore"
+    check parent.subagents[0].state == SubagentRunning
+    peer.enqueue(update("tool_call_update", %*{"toolCallId": "spawn", "status": "completed"}))
+    provider.tick()
+    parent = waitFor(provider.loadSession(
+      AgentChatSessionRef(sessionId: "session", location: firstCwd))).value
+    check parent.subagents[0].state == SubagentIdle
+    provider.shutdownImpl(provider)
+
+  test "a replayed blocking subagent is matched and finished":
+    let (provider, _) = fixture(@[initWithLoad,
+      update("tool_call", %*{"toolCallId": "spawn", "title": "Explore", "status": "pending",
+        "rawInput": {"agent_type": "explore", "mode": "sync", "description": "Explore",
+        "prompt": "Look around."}}),
+      update("agent_message_chunk", %*{"content": {"type": "text", "text": "done"},
+        "_meta": copilotMeta("sync-1")}),
+      update("tool_call_update", %*{"toolCallId": "spawn", "status": "completed"}),
+      """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let parent = waitFor(provider.loadSession(
+      AgentChatSessionRef(sessionId: "session", location: firstCwd))).value
+    require parent.subagents.len == 1
+    check parent.subagents[0].title == "Explore"
+    check parent.subagents[0].state == SubagentIdle
+    provider.shutdownImpl(provider)
+
+  test "a subagent-backed tool is bound to its own tool call and ends with it":
+    let (provider, peer, _) = loaded(@[
+      update("tool_call", %*{"toolCallId": "toolu_01", "title": "search_code_subagent / query",
+        "status": "pending", "rawInput": {"query": "x"}}),
+      update("tool_call", %*{"toolCallId": "inner", "title": "grep", "status": "pending",
+        "_meta": copilotMeta("toolu_01")})])
+    var parent = waitFor(provider.loadSession(
+      AgentChatSessionRef(sessionId: "session", location: firstCwd))).value
+    require parent.subagents.len == 1
+    check parent.subagents[0].title == "search_code_subagent / query"
+    check parent.subagents[0].state == SubagentRunning
+    check parent.messages[0].blocks[0].sessionLink == parent.subagents[0].sessionId
+    peer.enqueue(update("tool_call_update", %*{"toolCallId": "toolu_01", "status": "completed"}))
+    provider.tick()
+    parent = waitFor(provider.loadSession(
+      AgentChatSessionRef(sessionId: "session", location: firstCwd))).value
+    check parent.subagents[0].state == SubagentIdle
+    provider.shutdownImpl(provider)
+
+  test "a replayed subagent-backed tool is not left running":
+    let (provider, _) = fixture(@[initWithLoad,
+      update("tool_call", %*{"toolCallId": "toolu_01", "title": "search", "status": "pending",
+        "rawInput": {"query": "x"}}),
+      update("tool_call", %*{"toolCallId": "inner", "title": "grep", "status": "pending",
+        "_meta": copilotMeta("toolu_01")}),
+      update("tool_call_update", %*{"toolCallId": "toolu_01", "status": "completed"}),
+      """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let parent = waitFor(provider.loadSession(
+      AgentChatSessionRef(sessionId: "session", location: firstCwd))).value
+    require parent.subagents.len == 1
+    check parent.subagents[0].state == SubagentIdle
+    provider.shutdownImpl(provider)
+
+  test "a permission for a child's tool call is also shown in and answerable from the child":
+    let (provider, peer, _) = loaded(spawnUpdates() & childUpdates() & @[
+      update("tool_call", %*{"toolCallId": "t", "title": "Run", "status": "pending",
+        "_meta": copilotMeta("abc-123")})])
+    let parentRef = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, parentRef)
+    var parent = waitFor(provider.loadSession(parentRef)).value
+    let childRef = AgentChatSessionRef(sessionId: parent.subagents[0].sessionId, location: firstCwd)
+    # The permission is only accepted during a turn, so start one first.
+    let prompt = provider.sendPrompt(parentRef, "go")
+    peer.enqueue(permissionRequest(%"child-permission"))
+    provider.tick()
+    parent = waitFor(provider.loadSession(parentRef)).value
+    var child = waitFor(provider.loadSession(childRef)).value
+    require parent.messages[^1].blocks[0].kind == Interaction
+    require child.messages[^1].blocks[0].kind == Interaction
+    check parent.messages[^1].id == child.messages[^1].id
+    let permission = child.messages[^1]
+    let before = peer.sent.len
+    require waitFor(provider.respondToInteraction(childRef, permission.id, permission.blocks[0].id,
+      ChatInteractionResponse(choiceId: "allow"))).isOk
+    check peer.sent.len == before + 1
+    parent = waitFor(provider.loadSession(parentRef)).value
+    child = waitFor(provider.loadSession(childRef)).value
+    check parent.messages[^1].blocks[0].kind != Interaction
+    check child.messages[^1].blocks[0].kind != Interaction
+    discard prompt
+    provider.shutdownImpl(provider)
+
+  test "untagged updates and unrelated agents are unaffected":
+    let (provider, _, _) = loaded(@[
+      update("agent_message_chunk", %*{"content": {"type": "text", "text": "hello"}})])
+    let parent = waitFor(provider.loadSession(
+      AgentChatSessionRef(sessionId: "session", location: firstCwd))).value
+    check parent.subagents.len == 0
+    check parent.messages.len == 1
+    provider.shutdownImpl(provider)
+
+proc ocMeta(id: string, parentId = "session", title = ""): JsonNode =
+  %*{"opencode/child-session": {"id": id, "parentID": parentId, "depth": 1, "title": title}}
+
+suite "ACP OpenCode subagents":
+  proc spawn(toolId, description: string, status = "in_progress"): seq[string] =
+    @[update("tool_call", %*{"toolCallId": toolId, "name": "subagent", "title": "subagent",
+        "kind": "think", "status": "pending", "rawInput": {}}),
+      update("tool_call_update", %*{"toolCallId": toolId, "status": status, "kind": "think",
+        "rawInput": {"agent": "general", "description": description,
+        "prompt": "Prompt for " & description}})]
+
+  proc childText(id, title, text: string, parentId = "session"): string =
+    update("agent_message_chunk", %*{"content": {"type": "text", "text": text},
+      "_meta": ocMeta(id, parentId, title)})
+
+  proc childTool(id, title: string): string =
+    update("tool_call", %*{"toolCallId": id & ":call", "title": "read", "status": "pending",
+      "_meta": ocMeta(id, "session", title)})
+
+  proc loaded(lines: seq[string]): (AcpProvider, FakeConnection) {.raises: [CatchableError].} =
+    let (provider, peer) = fixture(@[initWithLoad, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    doAssert waitFor(provider.loadSession(
+      AgentChatSessionRef(sessionId: "session", location: firstCwd))).isOk
+    for line in lines:
+      peer.enqueue(line)
+    provider.tick()
+    (provider, peer)
+
+  proc parentOf(provider: AcpProvider): AgentChatSnapshot {.raises: [CatchableError].} =
+    waitFor(provider.loadSession(AgentChatSessionRef(sessionId: "session", location: firstCwd))).value
+
+  proc sessionOf(provider: AcpProvider, id: string): AgentChatSnapshot
+      {.raises: [CatchableError].} =
+    waitFor(provider.loadSession(AgentChatSessionRef(sessionId: id, location: firstCwd))).value
+
+  test "tagged child updates form a child session bound to the spawn call":
+    let (provider, _) = loaded(spawn("spawn", "Find files") &
+      @[childText("c1", "Find files", "hello"), childTool("c1", "Find files")])
+    let parent = parentOf(provider)
+    check parent.messages.len == 1
+    require parent.subagents.len == 1
+    let agent = parent.subagents[0]
+    check agent.title == "Find files"
+    check agent.role == "general"
+    check agent.state == SubagentRunning
+    check agent.spawnMessageId == parent.messages[0].id
+    check parent.messages[0].blocks[0].sessionLink == agent.sessionId
+    let child = sessionOf(provider, agent.sessionId)
+    check child.parentSessionId == "session"
+    require child.messages.len == 3
+    check child.messages[0].role == User
+    check child.messages[0].blocks[0].text == "Prompt for Find files"
+    check child.messages[1].blocks[0].text == "hello"
+    provider.shutdownImpl(provider)
+
+  test "children seen before the spawn call are matched and the state ends with it":
+    let (provider, peer) = loaded(@[childText("c1", "Find files", "hello"),
+      childText("c2", "Other", "x")] & spawn("s1", "Other") & spawn("s2", "Find files"))
+    var parent = parentOf(provider)
+    require parent.subagents.len == 2
+    check parent.subagents[0].title == "Find files"
+    check parent.subagents[0].role == "general"
+    check parent.messages[1].blocks[0].sessionLink == parent.subagents[0].sessionId
+    check parent.messages[0].blocks[0].sessionLink == parent.subagents[1].sessionId
+    check sessionOf(provider, parent.subagents[0].sessionId).messages[0].blocks[0].text ==
+      "Prompt for Find files"
+    peer.enqueue(update("tool_call_update", %*{"toolCallId": "s2", "status": "completed"}))
+    peer.enqueue(update("tool_call_update", %*{"toolCallId": "s1", "status": "failed"}))
+    provider.tick()
+    parent = parentOf(provider)
+    check parent.subagents[0].state == SubagentIdle
+    check parent.subagents[1].state == SubagentFailed
+    check sessionOf(provider, parent.subagents[0].sessionId).activity == ChatActivityIdle
+    provider.shutdownImpl(provider)
+
+  test "nested children attach to the child named by parentID":
+    let (provider, _) = loaded(@[childText("c1", "Outer", "a"),
+      childText("c2", "Inner", "b", "c1")])
+    let parent = parentOf(provider)
+    require parent.subagents.len == 1
+    let outer = sessionOf(provider, parent.subagents[0].sessionId)
+    require outer.subagents.len == 1
+    check outer.subagents[0].title == "Inner"
+    check outer.subagents[0].parentSessionId == parent.subagents[0].sessionId
+    check sessionOf(provider, outer.subagents[0].sessionId).parentSessionId ==
+      parent.subagents[0].sessionId
+    provider.shutdownImpl(provider)
+
+  test "a replayed spawn finishes its child and malformed tags are ignored":
+    let (provider, _) = fixture(@[initWithLoad,
+      update("agent_message_chunk", %*{"content": {"type": "text", "text": "bad"},
+        "_meta": {"opencode/child-session": {"id": 5, "parentID": []}}}),
+      update("agent_message_chunk", %*{"content": {"type": "text", "text": "bad"},
+        "_meta": {"opencode/child-session": "x"}})] &
+      @[childText("c1", "Find files", "hello")] & spawn("spawn", "Find files", "completed") &
+      @["""{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let parent = waitFor(provider.loadSession(
+      AgentChatSessionRef(sessionId: "session", location: firstCwd))).value
+    require parent.subagents.len == 1
+    check parent.subagents[0].state == SubagentIdle
+    provider.shutdownImpl(provider)
+

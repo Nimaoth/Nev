@@ -46,11 +46,16 @@ type
     status*: string
     usage*: ChatUsage
     commands*: seq[ChatCommand]
+    subagents*: seq[ChatSubagent]
+    parentSessionId*: string ## Set when the session is a read-only subagent transcript.
+    parentTitle*: string ## Title of that parent session, when known.
+    canCancel*: bool ## The agent accepts a cancel request for this subagent transcript.
 
   AgentChatUpdateKind* = enum
     ChatMessageInserted, ChatMessageUpdated, ChatMessageRemoved,
     ChatBlockInserted, ChatBlockUpdated, ChatBlockRemoved, ChatStatusUpdated,
-    ChatActivityUpdated, ChatSessionTitleUpdated, ChatUsageUpdated, ChatCommandsUpdated
+    ChatActivityUpdated, ChatSessionTitleUpdated, ChatUsageUpdated, ChatCommandsUpdated,
+    ChatSubagentsUpdated
 
   AgentChatUpdate* = object
     title*: string
@@ -68,6 +73,7 @@ type
     activity*: ChatActivity
     usage*: ChatUsage
     commands*: seq[ChatCommand]
+    subagents*: seq[ChatSubagent]
 
   AgentChatProvider* = ref object of RootObj
     instanceId*: string
@@ -592,6 +598,11 @@ when implModule:
       else:
         inc index
 
+  proc setSubagents(binding: SessionBinding, subagents: seq[ChatSubagent]) =
+    if binding.view.subagents != subagents:
+      binding.view.subagents = subagents
+      binding.view.markDirty()
+
   proc applyUpdate(binding: SessionBinding, update: AgentChatUpdate): bool =
     prof("agentChat.applyUpdate")
     case update.kind
@@ -622,6 +633,16 @@ when implModule:
       true
     of ChatCommandsUpdated:
       binding.view.setCommands(update.commands)
+      true
+    of ChatSubagentsUpdated:
+      var own = false
+      for agent in update.subagents:
+        if agent.sessionId == binding.session.sessionId:
+          # The agent's current view of this subagent, e.g. whether it can be cancelled.
+          binding.view.setCancelAvailable(agent.canCancel)
+          own = true
+      if not own:
+        binding.setSubagents(update.subagents)
       true
     of ChatSessionTitleUpdated:
       binding.view.sessionIdentity.sessionName = update.title
@@ -721,7 +742,12 @@ when implModule:
     binding.view.setActivity(snapshot.activity)
     binding.view.setUsage(snapshot.usage)
     binding.view.setCommands(snapshot.commands)
-    self.setPromptSubmission(binding.view,
+    binding.view.parentSessionId = snapshot.parentSessionId
+    binding.view.parentTitle = snapshot.parentTitle
+    if snapshot.parentSessionId.len > 0:
+      binding.view.setCancelAvailable(snapshot.canCancel)
+    binding.setSubagents(snapshot.subagents)
+    self.setPromptSubmission(binding.view, snapshot.parentSessionId.len == 0 and
       SendPrompt in binding.provider.capabilities and binding.provider.sendPromptImpl != nil)
     if binding.view.onPromptSubmitted != nil:
       binding.view.setAttachmentPolicy(binding.provider.attachmentPolicy)
@@ -745,6 +771,9 @@ when implModule:
       sessionId: session.sessionId, location: session.location, context: session.context,
       providerName: provider.source, sessionName: session.title)
     view.setMessages(@[])
+    view.parentSessionId = ""
+    view.parentTitle = ""
+    view.subagents = @[]
     view.setCommands(@[])
     view.setUsage(ChatUsage())
     view.setActivity(ChatActivityUnknown)
@@ -931,6 +960,18 @@ when implModule:
         {.gcsafe, raises: [].} =
       {.cast(gcsafe).}:
         self.routeSession(v, entryId)
+    view.onOpenSessionRequested = proc(v: ChatHistoryView, sessionId: string)
+        {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        var current: SessionBinding
+        for binding in self.bindings:
+          if binding.view == v and binding.active:
+            current = binding
+            break
+        if current != nil:
+          var target = current.session
+          target.sessionId = sessionId
+          self.openSession(v, target)
     view.onSessionCreateRequested = proc(v: ChatHistoryView, providerId, location: string)
         {.gcsafe, raises: [].} =
       {.cast(gcsafe).}:
@@ -947,19 +988,19 @@ when implModule:
     view.onModelSelected = proc(v: ChatHistoryView, modelId: string) {.gcsafe, raises: [].} =
       {.cast(gcsafe).}:
         for binding in self.bindings:
-          if binding.view == v and binding.active:
+          if binding.view == v and binding.active and v.parentSessionId.len == 0:
             asyncSpawn self.setModelAsync(binding, modelId)
             break
     view.onConfigSelected = proc(v: ChatHistoryView, configId, value: string) {.gcsafe, raises: [].} =
       {.cast(gcsafe).}:
         for binding in self.bindings:
-          if binding.view == v and binding.active:
+          if binding.view == v and binding.active and v.parentSessionId.len == 0:
             asyncSpawn self.setConfigAsync(binding, configId, value, false)
             break
     view.onModeSelected = proc(v: ChatHistoryView, modeId: string) {.gcsafe, raises: [].} =
       {.cast(gcsafe).}:
         for binding in self.bindings:
-          if binding.view == v and binding.active:
+          if binding.view == v and binding.active and v.parentSessionId.len == 0:
             asyncSpawn self.setConfigAsync(binding, "", modeId, true)
             break
     view.onInteractionResponded = proc(v: ChatHistoryView, messageId, blockId: string,

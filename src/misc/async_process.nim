@@ -232,6 +232,11 @@ proc writeOutput(chan: Arc[OwnedChannel[Option[ProcessObj]]], stdin: Arc[BaseCha
         # todo: Only flush when \n was written? Don't flush on
         stream.flush()
 
+        # More data than the buffer size may be pending (e.g. large messages). The signal only
+        # fires once per write, so waiting now would leave the remainder stuck.
+        if read == buffer.len:
+          continue
+
         if stdin.isOpen:
           discard stdin.get.signal.waitSync()
 
