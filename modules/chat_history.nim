@@ -258,6 +258,7 @@ type
     savedViewport: UiListViewportPosition
     draft: string
     attachments: seq[ChatPromptBlock]
+    thumbnails: Table[string, ChatImage] ## Previews of image attachments, by `thumbnailKey`.
     attachmentPolicy: ChatAttachmentPolicy
     promptHistory: ChatPromptHistory
     historyEntries: seq[string]
@@ -1392,7 +1393,8 @@ when implModule:
         commands[0] = UiRenderCommand(
           kind: CmdImage, imageId: texture,
           size: nuiMath.vec2(w, h), uv1: nuiMath.vec2(1, 1),
-          color: rgba(1, 1, 1, 1), premultipliedAlpha: content.premultipliedAlpha)
+          color: rgba(1, 1, 1, 1), premultipliedAlpha: content.premultipliedAlpha,
+          samplerMode: TextureSamplerMode.Linear)
         discard b.customRenderCommands(commands)
       elif content.svgSource.len > 0 and b.svg(content.svgSource, w, h,
           b.themeTextStyle(UiStyleIndexInfoText).textColor):
@@ -1401,6 +1403,35 @@ when implModule:
         discard b.fillX().fitY().wrapText().textStyleIndex(int(UiStyleIndexMutedText))
           .text("[Image unavailable: " & content.text & "]")
     b.chatText(content.text, UiStyleIndexMutedText)
+
+  proc thumbnailKey(item: ChatPromptBlock): string =
+    item.path & "\0" & item.name & "\0" & $item.sizeBytes
+
+  proc renderAttachmentThumbnail(self: ChatHistoryView, b: var UiBuilder,
+      item: ChatPromptBlock) =
+    const ThumbSize = 64.0'f32
+    let key = item.thumbnailKey
+    var thumb = self.thumbnails.getOrDefault(key)
+    if thumb == nil:
+      thumb = newChatImage(item.mimeType, encode(item.data))
+      self.thumbnails[key] = thumb
+    thumb.load()
+    b.node("chat-attachment-thumb"):
+      if thumb.state == ImageLoaded and thumb.image.uint64 != 0 and
+          thumb.width > 0 and thumb.height > 0:
+        let scale = min(ThumbSize / thumb.width.float32, ThumbSize / thumb.height.float32)
+        let w = max(1.0'f32, thumb.width.float32 * scale)
+        let h = max(1.0'f32, thumb.height.float32 * scale)
+        discard b.size(w, h).flex(0, 0)
+        var commands = b.frame.arena[].allocArray(1, UiRenderCommand)
+        commands[0] = UiRenderCommand(
+          kind: CmdImage, imageId: thumb.image,
+          size: nuiMath.vec2(w, h), uv1: nuiMath.vec2(1, 1), color: rgba(1, 1, 1, 1),
+          samplerMode: TextureSamplerMode.Linear)
+        discard b.customRenderCommands(commands)
+      else:
+        discard b.size(ThumbSize, ThumbSize).flex(0, 0).fillBackground()
+          .styleIndex(UiStyleIndexHeader)
 
   proc formDraft(self: ChatHistoryView, messageId: string, content: ChatBlock): ChatFormDraft =
     let key = (messageId, content.id)
@@ -2916,12 +2947,25 @@ when implModule:
             discard b.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow)
               .flexWrap(FlexWrap).backendGap(4, 2).alignItems(FlexAlignCenter)
             var removeIndex = -1
+            if self.thumbnails.len > 0:
+              var live: seq[string]
+              for item in self.attachments:
+                if item.kind == PromptImage:
+                  live.add item.thumbnailKey
+              var stale: seq[string]
+              for key in self.thumbnails.keys:
+                if key notin live:
+                  stale.add key
+              for key in stale:
+                self.thumbnails.del key
             for index, item in self.attachments:
               b.pushId(index.uint64)
               defer: b.popId()
               b.node("chat-attachment"):
                 discard b.fit().flex(0, 0).flexLayout().flexDirection(FlexDirectionRow)
                   .backendGap(4).alignItems(FlexAlignCenter)
+                if item.kind == PromptImage and b.backendType != UiBackendType.Terminal:
+                  self.renderAttachmentThumbnail(b, item)
                 let kb = max(1, (item.sizeBytes + 1023) div 1024)
                 b.node:
                   discard b.fit().flex(0, 0).textStyleIndex(int(UiStyleIndexMutedText))
@@ -2935,6 +2979,8 @@ when implModule:
             if removeIndex >= 0:
               self.attachments.delete removeIndex
               self.markDirty()
+        elif self.thumbnails.len > 0:
+          self.thumbnails.clear()
         self.chatInputPanel(b)
         discard b.backendGap(4).backendPadding(8, 0)
         if self.selectionReference.len > 0 and b.button("Add selection"):
