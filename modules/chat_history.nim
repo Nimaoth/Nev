@@ -890,7 +890,7 @@ when implModule:
       return ("image/gif", data.leUint(6, 2), data.leUint(8, 2))
     if data.len >= 26 and data.startsWith("BM"):
       let height = data.leUint(22, 4)
-      return ("image/bmp", data.leUint(18, 4), if height > 0x7fffffff: 0x100000000 - height else: height)
+      return ("image/bmp", data.leUint(18, 4), if height > 0x7fffffff: int(0x100000000'i64 - height.int64) else: height)
     if data.len >= 4 and data.startsWith("\xFF\xD8"):
       var i = 2
       while i + 9 < data.len:
