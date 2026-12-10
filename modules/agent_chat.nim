@@ -13,7 +13,7 @@ include module_base
 type
   AgentChatCapability* = enum
     ListSessions, CreateSession, LoadSession, SendPrompt, CancelTurn,
-    RespondToInteraction, ForkSession, RestoreCheckpoint, SetModel
+    RespondToInteraction, ForkSession, RestoreCheckpoint, SetModel, SetConfigOption, SetMode
 
   AgentChatError* = object
     code*: string
@@ -97,6 +97,10 @@ type
       Future[Result[void, AgentChatError]] {.gcsafe, raises: [].}
     setModelImpl*: proc(self: AgentChatProvider, session: AgentChatSessionRef,
       modelId: string): Future[Result[void, AgentChatError]] {.gcsafe, raises: [].}
+    setConfigOptionImpl*: proc(self: AgentChatProvider, session: AgentChatSessionRef,
+      configId, value: string): Future[Result[void, AgentChatError]] {.gcsafe, raises: [].}
+    setModeImpl*: proc(self: AgentChatProvider, session: AgentChatSessionRef,
+      modeId: string): Future[Result[void, AgentChatError]] {.gcsafe, raises: [].}
     forkSessionImpl*: proc(self: AgentChatProvider, session: AgentChatSessionRef,
       boundaryId: string): Future[Result[AgentChatSession, AgentChatError]]
       {.gcsafe, raises: [].}
@@ -214,6 +218,18 @@ proc setModel*(provider: AgentChatProvider, session: AgentChatSessionRef,
   if provider == nil or provider.setModelImpl == nil:
     return failedAgentChatFuture[void]("unsupported", "Changing the model is not supported")
   provider.setModelImpl(provider, session, modelId)
+
+proc setConfigOption*(provider: AgentChatProvider, session: AgentChatSessionRef,
+    configId, value: string): AgentChatFuture[void] =
+  if provider == nil or provider.setConfigOptionImpl == nil:
+    return failedAgentChatFuture[void]("unsupported", "Changing config options is not supported")
+  provider.setConfigOptionImpl(provider, session, configId, value)
+
+proc setMode*(provider: AgentChatProvider, session: AgentChatSessionRef,
+    modeId: string): AgentChatFuture[void] =
+  if provider == nil or provider.setModeImpl == nil:
+    return failedAgentChatFuture[void]("unsupported", "Changing modes is not supported")
+  provider.setModeImpl(provider, session, modeId)
 
 proc respondToInteraction*(provider: AgentChatProvider,
     session: AgentChatSessionRef, messageId, blockId: string,
@@ -579,6 +595,7 @@ when implModule:
       if update.presentationStatus == ChatDisconnected:
         binding.view.onPromptSubmitted = nil
         binding.view.setCommands(@[])
+        binding.view.setUsage(ChatUsage())
       true
     of ChatActivityUpdated:
       binding.view.setActivity(update.activity)
@@ -710,6 +727,7 @@ when implModule:
       providerName: provider.source, sessionName: session.title)
     view.setMessages(@[])
     view.setCommands(@[])
+    view.setUsage(ChatUsage())
     view.setActivity(ChatActivityUnknown)
     view.setCancelAvailable(CancelTurn in provider.capabilities)
     self.setPromptSubmission(view, false)
@@ -791,6 +809,21 @@ when implModule:
       AgentChatError(code: "provider-error", message: "Changing the model failed"))
     try:
       result = await binding.provider.setModel(binding.session, modelId)
+    except CatchableError as error:
+      result = Result[void, AgentChatError].err(
+        AgentChatError(code: "provider-exception", message: error.msg))
+    if result.isErr and binding.active:
+      binding.view.setPresentationStatus(ChatFailed, result.error.message)
+
+  proc setConfigAsync(self: AgentChatService, binding: SessionBinding,
+      configId, value: string, mode: bool): Future[void] {.async: (raises: []).} =
+    var result = Result[void, AgentChatError].err(
+      AgentChatError(code: "provider-error", message: "Changing the option failed"))
+    try:
+      if mode:
+        result = await binding.provider.setMode(binding.session, value)
+      else:
+        result = await binding.provider.setConfigOption(binding.session, configId, value)
     except CatchableError as error:
       result = Result[void, AgentChatError].err(
         AgentChatError(code: "provider-exception", message: error.msg))
@@ -890,6 +923,18 @@ when implModule:
         for binding in self.bindings:
           if binding.view == v and binding.active:
             asyncSpawn self.setModelAsync(binding, modelId)
+            break
+    view.onConfigSelected = proc(v: ChatHistoryView, configId, value: string) {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        for binding in self.bindings:
+          if binding.view == v and binding.active:
+            asyncSpawn self.setConfigAsync(binding, configId, value, false)
+            break
+    view.onModeSelected = proc(v: ChatHistoryView, modeId: string) {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        for binding in self.bindings:
+          if binding.view == v and binding.active:
+            asyncSpawn self.setConfigAsync(binding, "", modeId, true)
             break
     view.onInteractionResponded = proc(v: ChatHistoryView, messageId, blockId: string,
         response: ChatInteractionResponse) {.gcsafe, raises: [].} =

@@ -32,8 +32,13 @@ proc measureChatText(text: openArray[char], fontId: UiFontId,
 proc historyFrame(b: var UiBuilder, history: ChatHistoryView, width = 400.0'f32,
     input = UiInputSnapshot(), height = 300.0'f32) =
   discard b.beginUiFrame(width, height, input)
+  let historyIndex = b.nodes.len
   b.node("history-test"):
     discard b.size(width, height)
+  b.node("test-overlays"):
+    discard b.size(width, height).padding(0).noHover()
+    b.overlays = b.currentNode.id
+  b.withParent(historyIndex):
     history.buildChatContent(b)
   b.endUiFrame()
 
@@ -65,6 +70,171 @@ proc composerSvg(context: pointer, source: string, width, height: int): UiSvgIma
   UiSvgImage(imageId: UiImageId(91), uv1: nuiMath.vec2(1, 1))
 
 suite "Chat history":
+  test "config selectors wrap horizontally and open bounded overlays without reflow":
+    for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
+      var b = newBuilder(measureChatText, backendType = backend)
+      if backend == UiBackendType.Terminal:
+        for style in b.themeTextStyles.mitems:
+          style.fontSize = 1
+        for style in b.themeStyles.mitems:
+          style.paddingX = 0
+          style.paddingY = 0
+      let history = ChatHistoryView.new()
+      history.onConfigSelected = proc(view: ChatHistoryView, id, value: string) = discard
+      history.setUsage(ChatUsage(hasConfigOptions: true, configOptions: @[
+        ChatConfigOption(id: "model", name: "Model", kind: "select", currentValue: "a",
+          choices: @[ChatConfigChoice(value: "a", name: "Alpha")]),
+        ChatConfigOption(id: "effort", name: "Effort", kind: "select", currentValue: "low",
+          choices: @[ChatConfigChoice(value: "low", name: "Low")]),
+        ChatConfigOption(id: "mode", name: "Mode", kind: "select", currentValue: "ask",
+          choices: @[ChatConfigChoice(value: "ask", name: "Ask"),
+            ChatConfigChoice(value: "code", name: "Code")])]))
+      let wide = if backend == UiBackendType.Terminal: 80.0'f32 else: 600.0'f32
+      let narrow = if backend == UiBackendType.Terminal: 25.0'f32 else: 200.0'f32
+      let height = if backend == UiBackendType.Terminal: 25.0'f32 else: 400.0'f32
+      proc findNode(b: UiBuilder, name: string): int =
+        for index, node in b.frame.nodes:
+          if node.debugName == name:
+            return index
+        -1
+      proc selectorPositions(b: UiBuilder): seq[nuiMath.Vec2] =
+        for index, node in b.frame.nodes:
+          if b.nodeText(index).text in ["Model: Alpha ▾".uiString,
+              "Effort: Low ▾".uiString, "Mode: Ask ▾".uiString]:
+            result.add b.absoluteNodePos(index)
+      b.historyFrame(history, width = wide, height = height)
+      let widePositions = b.selectorPositions()
+      require widePositions.len == 3
+      check widePositions[0].y == widePositions[1].y
+      check widePositions[1].y == widePositions[2].y
+      check widePositions[0].x < widePositions[1].x
+      check widePositions[1].x < widePositions[2].x
+      b.historyFrame(history, width = narrow, height = height)
+      let narrowPositions = b.selectorPositions()
+      require narrowPositions.len == 3
+      check narrowPositions[1].y > narrowPositions[0].y
+      let composer = b.findNode("chat-composer")
+      let composerPos = b.absoluteNodePos(composer)
+      let composerSize = b.frame.nodes[composer].size
+      history.configMenuOpen = "config:mode"
+      b.historyFrame(history, width = narrow, height = height)
+      let popup = b.findNode("chat-config-overlay")
+      require popup >= 0
+      check b.frame.nodes[popup].transformIndex == 0
+      check b.frame.nodes[popup].parent == b.currentNodeIndex(b.overlays)
+      let popupPos = b.absoluteNodePos(popup)
+      let popupSize = b.frame.nodes[popup].size
+      check popupPos.x >= 0 and popupPos.y >= 0
+      check popupPos.x + popupSize.x <= narrow
+      check popupPos.y + popupSize.y <= height
+      check popupPos.y + popupSize.y <= b.selectorPositions()[2].y
+      check b.absoluteNodePos(b.findNode("chat-composer")) == composerPos
+      check b.frame.nodes[b.findNode("chat-composer")].size == composerSize
+      b.historyFrame(history, width = narrow, height = height,
+        input = UiInputSnapshot(keysPressed: {KeyEscape}))
+      check history.configMenuOpen == ""
+      b.historyFrame(history, width = narrow, height = height)
+      check b.findNode("chat-config-overlay") == -1
+      history.configMenuOpen = "config:mode"
+      b.historyFrame(history, width = narrow, height = height)
+      b.historyFrame(history, width = narrow, height = height,
+        input = UiInputSnapshot(mouse: nuiMath.vec2(0, 0), mousePressed: {MouseLeft}))
+      check history.configMenuOpen == ""
+
+  test "long config menus scroll inside the overlay":
+    var b = newBuilder(measureChatText)
+    let history = ChatHistoryView.new()
+    history.onConfigSelected = proc(view: ChatHistoryView, id, value: string) = discard
+    var choices: seq[ChatConfigChoice]
+    for index in 0 ..< 50:
+      choices.add ChatConfigChoice(value: $index, name: "Model " & $index)
+    history.setUsage(ChatUsage(hasConfigOptions: true, configOptions: @[
+      ChatConfigOption(id: "model", name: "Model", kind: "select", currentValue: "0",
+        choices: choices)]))
+    history.configMenuOpen = "config:model"
+    b.historyFrame(history)
+    var popup = -1
+    var content = -1
+    for index, node in b.frame.nodes:
+      if node.debugName == "chat-config-overlay":
+        popup = index
+      if node.debugName == "scroll-content":
+        content = index
+    require popup >= 0 and content >= 0
+    let mouse = b.absoluteNodePos(popup) + b.frame.nodes[popup].size * 0.5'f32
+    b.historyFrame(history, input = UiInputSnapshot(mouse: mouse))
+    b.historyFrame(history, input = UiInputSnapshot(mouse: mouse, wheel: nuiMath.vec2(0, -100)))
+    check history.configMenuOpen == "config:model"
+    check b.frame.nodes[content].pos.y < 0
+
+  test "each config button opens its own choices and submits the clicked value":
+    for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
+      var b = newBuilder(measureChatText, backendType = backend)
+      let history = ChatHistoryView.new()
+      var selected: tuple[id, value: string]
+      history.onConfigSelected = proc(view: ChatHistoryView, id, value: string) =
+        {.cast(gcsafe).}: selected = (id, value)
+      history.setUsage(ChatUsage(hasConfigOptions: true, configOptions: @[
+        ChatConfigOption(id: "model", name: "Model", kind: "select", currentValue: "a",
+          choices: @[ChatConfigChoice(value: "a", name: "Alpha"),
+            ChatConfigChoice(value: "b", name: "Beta"), ChatConfigChoice(value: "c", name: "Gamma")]),
+        ChatConfigOption(id: "effort", name: "Effort", kind: "select", currentValue: "low",
+          choices: @[ChatConfigChoice(value: "low", name: "Low"),
+            ChatConfigChoice(value: "medium", name: "Medium"), ChatConfigChoice(value: "high", name: "High")]),
+        ChatConfigOption(id: "mode", name: "Mode", kind: "select", currentValue: "ask",
+          choices: @[ChatConfigChoice(value: "ask", name: "Ask"),
+            ChatConfigChoice(value: "plan", name: "Plan"), ChatConfigChoice(value: "code", name: "Code")])]))
+      template clickText(label: string) =
+        b.historyFrame(history, height = 800)
+        var target = -1
+        for index in 0 ..< b.frame.nodes.len:
+          if b.nodeText(index).text == label.uiString:
+            target = index
+        require target >= 0
+        let mouse = b.absoluteNodePos(target) + b.frame.nodes[target].size * 0.5'f32
+        b.historyFrame(history, input = UiInputSnapshot(mouse: mouse,
+          mousePressed: {MouseLeft}, mouseDown: {MouseLeft}), height = 800)
+        b.historyFrame(history, input = UiInputSnapshot(mouse: mouse,
+          mouseReleased: {MouseLeft}), height = 800)
+        b.flushNextFrameActions()
+        b.historyFrame(history, height = 800)
+      for (label, id, value, choice) in [
+          ("Model: Alpha ▾", "model", "b", "  Beta"),
+          ("Effort: Low ▾", "effort", "medium", "  Medium"),
+          ("Mode: Ask ▾", "mode", "plan", "  Plan")]:
+        clickText(label)
+        check history.configMenuOpen == "config:" & id
+        clickText(choice)
+        check selected == (id, value)
+        check history.configMenuOpen == ""
+
+  test "config selectors show grouped choices and route the selected value":
+    var b = newBuilder(measureChatText)
+    let history = ChatHistoryView.new()
+    var selected: tuple[id, value: string]
+    history.onConfigSelected = proc(view: ChatHistoryView, id, value: string) =
+      {.cast(gcsafe).}: selected = (id, value)
+    history.setUsage(ChatUsage(hasConfigOptions: true, configOptions: @[
+      ChatConfigOption(id: "effort", name: "Effort", kind: "select", currentValue: "low",
+        choices: @[ChatConfigChoice(value: "low", name: "Low"),
+          ChatConfigChoice(value: "high", name: "High", group: "Advanced")])]))
+    history.configMenuOpen = "config:effort"
+    b.historyFrame(history, height = 800)
+    check b.textPresent("Effort: Low ▾")
+    var target = -1
+    for index in 0 ..< b.frame.nodes.len:
+      if b.nodeText(index).text == "  Advanced / High".uiString:
+        target = index
+    require target >= 0
+    let mouse = b.absoluteNodePos(target) + b.frame.nodes[target].size * 0.5'f32
+    b.historyFrame(history, input = UiInputSnapshot(mouse: mouse,
+      mousePressed: {MouseLeft}, mouseDown: {MouseLeft}), height = 800)
+    b.historyFrame(history, input = UiInputSnapshot(mouse: mouse,
+      mouseReleased: {MouseLeft}), height = 800)
+    b.flushNextFrameActions()
+    check selected == ("effort", "high")
+    check history.configMenuOpen == ""
+
   test "slash command completion navigates and inserts without submitting":
     var b = newBuilder(measureChatText)
     let history = ChatHistoryView.new()

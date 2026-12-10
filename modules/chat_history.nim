@@ -106,6 +106,13 @@ type
   ChatModelOption* = object
     id*, name*: string
 
+  ChatConfigChoice* = object
+    value*, name*, description*, group*: string
+
+  ChatConfigOption* = object
+    id*, name*, description*, category*, kind*, currentValue*: string
+    choices*: seq[ChatConfigChoice]
+
   ChatCommand* = object
     name*, description*, inputHint*: string
 
@@ -117,6 +124,10 @@ type
     model*: string
     modelId*: string
     models*: seq[ChatModelOption] ## Selectable models; empty if switching is unsupported.
+    configOptions*: seq[ChatConfigOption]
+    hasConfigOptions*: bool
+    currentMode*: string
+    modes*: seq[ChatConfigChoice]
 
   ChatSessionIdentity* = object
     providerId*, sessionId*, location*, context*: string
@@ -135,6 +146,9 @@ type
     {.gcsafe, raises: [].}
 
   ChatModelSelected* = proc(view: ChatHistoryView, modelId: string)
+    {.gcsafe, raises: [].}
+
+  ChatConfigSelected* = proc(view: ChatHistoryView, configId, value: string)
     {.gcsafe, raises: [].}
 
   ChatSessionsRequested* = proc(view: ChatHistoryView, loadMore: bool)
@@ -226,7 +240,9 @@ type
     onSessionSelected*: ChatSessionSelected
     onCancelRequested*: ChatCancelRequested
     onModelSelected*: ChatModelSelected
-    modelMenuOpen: bool
+    onConfigSelected*: ChatConfigSelected
+    onModeSelected*: ChatModelSelected
+    configMenuOpen: string
     onInteractionResponded*: ChatInteractionResponded
     onConnectionInteractionResponded*: ChatInteractionResponded
     onRendered*: proc(view: ChatHistoryView) {.gcsafe, raises: [].}
@@ -1653,6 +1669,8 @@ when implModule:
     result.onSessionSelected = self.onSessionSelected
     result.onCancelRequested = self.onCancelRequested
     result.onModelSelected = self.onModelSelected
+    result.onConfigSelected = self.onConfigSelected
+    result.onModeSelected = self.onModeSelected
     result.onInteractionResponded = self.onInteractionResponded
     result.onRendered = self.onRendered
     result.onForkRequested = self.onForkRequested
@@ -1708,7 +1726,7 @@ when implModule:
       return
     let prefix = self.draft[1 .. ^1].toLowerAscii()
     for command in self.commands:
-      if command.name.len > 0 and command.name.toLowerAscii().startsWith(prefix):
+      if command.name.len > 0 and command.name.toLowerAscii().contains(prefix):
         result.add command
 
   proc insertCommand(self: ChatHistoryView, command: ChatCommand) =
@@ -1951,8 +1969,108 @@ when implModule:
     discard b.fillX().fitY().flex(0, 0).backendGap(8).cornerRadius(4)
       .fillBackground().backgroundColor(background).backendPadding(12, 1)
 
+  proc queueConfigMenuToggle(self: ChatHistoryView, b: var UiBuilder, menuId: string) =
+    b.enqueueNextFrame(proc() =
+      self.configMenuOpen = if self.configMenuOpen == menuId: "" else: menuId
+      self.markDirty())
+
+  proc queueConfigSelection(self: ChatHistoryView, b: var UiBuilder,
+      callback: ChatConfigSelected, configId, value: string) =
+    b.enqueueNextFrame(proc() =
+      self.configMenuOpen = ""
+      self.markDirty()
+      callback(self, configId, value))
+
+  proc queueModelOrModeSelection(self: ChatHistoryView, b: var UiBuilder,
+      callback: ChatModelSelected, value: string) =
+    b.enqueueNextFrame(proc() =
+      self.configMenuOpen = ""
+      self.markDirty()
+      callback(self, value))
+
+  proc positionConfigMenu(b: var UiBuilder, nodeIndex, buttonIndex: int) =
+    let button = b.frame.nodes[buttonIndex]
+    let anchor = b.absoluteNodePos(buttonIndex)
+    let size = b.frame.nodes[nodeIndex].size
+    let extent = b.frameCtx.viewportSize
+    var y = anchor.y + button.size.y
+    if y + size.y > extent.y:
+      y = anchor.y - size.y
+    b.frame.nodes[nodeIndex].pos.x = clamp(anchor.x, 0.0'f32, max(0.0'f32, extent.x - size.x))
+    b.frame.nodes[nodeIndex].pos.y = clamp(y, 0.0'f32, max(0.0'f32, extent.y - size.y))
+
+  proc configChoiceLabel(choice: ChatConfigChoice, currentValue: string): string =
+    (if choice.value == currentValue: "● " else: "  ") &
+      (if choice.group.len > 0: choice.group & " / " else: "") &
+      (if choice.name.len > 0: choice.name else: choice.value)
+
+  proc renderConfigSelector(self: ChatHistoryView, b: var UiBuilder,
+      menuId, label, currentValue: string, choices: seq[ChatConfigChoice],
+      configId = "") =
+    b.pushId(menuId)
+    let buttonIndex = b.nodes.len
+    if b.button(label & " ▾"):
+      self.queueConfigMenuToggle(b, menuId)
+    b.withParent(buttonIndex):
+      discard b.flex(0, 1).minWidth(0).maskChildren()
+    if self.configMenuOpen == menuId:
+      let textStyle = b.themeTextStyle(int(UiStyleIndexButtonText))[]
+      let buttonStyle = b.themeStyle(UiStyleIndexButton)[]
+      let menuStyle = b.themeStyle(UiStyleIndexMenu)[]
+      let gap = if b.backendType == UiBackendType.Terminal: 0.0'f32 else: 2.0'f32
+      let scrollbarWidth = if b.backendType == UiBackendType.Terminal: 1.0'f32 else: 10.0'f32
+      var textWidth = 0.0'f32
+      var textHeight = 1.0'f32
+      for choice in choices:
+        let size = b.getTextArrangement(choice.configChoiceLabel(currentValue),
+          textStyle.fontId, textStyle.fontSize).size
+        textWidth = max(textWidth, size.x)
+        textHeight = max(textHeight, size.y)
+      let extent = b.frameCtx.viewportSize
+      let rowHeight = textHeight + buttonStyle.paddingY * 2
+      let width = min(extent.x, textWidth +
+        (buttonStyle.paddingX + menuStyle.paddingX + scrollbarWidth) * 2)
+      let height = min(extent.y * 0.6'f32,
+        choices.len.float32 * (rowHeight + gap) - gap + menuStyle.paddingY * 2)
+      let anchor = b.absoluteNodePosPrev(b.nodes[buttonIndex].id, buttonIndex)
+      var popupIndex = -1
+      b.withParent(b.overlays):
+        b.node("chat-config-overlay"):
+          popupIndex = b.currentNodeIndex
+          discard b.position(anchor.x, anchor.y).size(width, height)
+            .layout(LayoutVertical).styleIndex(UiStyleIndexMenu).fillBackground()
+            .semanticRole(SemanticMenu).maskChildren().deferPostProcess()
+            .deferBuild(positionConfigMenu, buttonIndex)
+          b.scrollBox:
+            discard b.fillX().fitY()
+            b.layoutVertical("chat-config-values"):
+              discard b.fillX().fitY().backendGap(2, 0).paddingX(scrollbarWidth)
+              for index, choice in choices:
+                b.pushId(index.uint64)
+                let choiceIndex = b.nodes.len
+                if b.button(choice.configChoiceLabel(currentValue)):
+                  if configId.len > 0:
+                    self.queueConfigSelection(b, self.onConfigSelected, configId, choice.value)
+                  else:
+                    self.queueModelOrModeSelection(b,
+                      if menuId == "model": self.onModelSelected else: self.onModeSelected,
+                      choice.value)
+                b.withParent(choiceIndex):
+                  discard b.fitX(false).fillX().maskChildren()
+                b.popId()
+      let input = b.frameCtx.input
+      if KeyEscape in input.keysPressed or
+          (MouseLeft in input.mousePressed and
+            not b.wasHovered(popupIndex, includeChildren = true) and
+            not b.wasHovered(buttonIndex, includeChildren = true)):
+        self.configMenuOpen = ""
+        self.markDirty()
+    b.popId()
+
   proc buildChatContent(self: ChatHistoryView, b: var UiBuilder) =
     prof("chatHistory.buildContent")
+    if self.overlayInteractions().len > 0:
+      self.configMenuOpen = ""
     let followLatest = self.revealLatest or self.atLatest()
     self.interactionInputNodes.setLen(0)
     self.interactionInputSessionList = false
@@ -2097,10 +2215,17 @@ when implModule:
             self.markDirty()
         let contextText = self.usage.contextLabel()
         let creditText = self.usage.creditLabel()
-        if contextText.len > 0 or creditText.len > 0 or self.usage.model.len > 0:
+        var configHasModel = false
+        for config in self.usage.configOptions:
+          if (config.category == "model" or config.id == "model") and config.kind == "select":
+            configHasModel = true
+            break
+        if contextText.len > 0 or creditText.len > 0 or self.usage.model.len > 0 or
+            self.usage.configOptions.len > 0 or self.usage.modes.len > 0:
           b.node:
             b.debugName("chat-usage")
             discard b.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow).backendGap(12)
+              .flexWrap(FlexWrap)
               .alignItems(FlexAlignCenter).alignContent(FlexContentStart)
             if contextText.len > 0:
               b.node:
@@ -2110,32 +2235,48 @@ when implModule:
               b.node:
                 b.debugName("chat-usage-credits")
                 discard b.fit().flex(0, 0).textStyleIndex(int(UiStyleIndexMutedText)).text(creditText)
-            if self.usage.model.len > 0:
+            if self.usage.model.len > 0 and not configHasModel:
               if self.usage.models.len > 1 and self.onModelSelected != nil:
-                if b.button(self.usage.model & " ▾"):
-                  b.enqueueNextFrame(proc() =
-                    self.modelMenuOpen = not self.modelMenuOpen
-                    self.markDirty())
+                var choices: seq[ChatConfigChoice]
+                for model in self.usage.models:
+                  choices.add ChatConfigChoice(value: model.id, name: model.name)
+                self.renderConfigSelector(b, "model", self.usage.model,
+                  self.usage.modelId, choices)
               else:
                 b.node:
                   b.debugName("chat-usage-model")
                   discard b.fit().flex(0, 0).textStyleIndex(int(UiStyleIndexMutedText))
                     .text(self.usage.model)
-          if self.modelMenuOpen and self.usage.models.len > 1 and self.onModelSelected != nil:
-            b.layoutVertical("chat-model-menu"):
-              discard b.fillX().fitY().flex(0, 0).backendGap(2)
-              for index, option in self.usage.models:
-                b.pushId(index.uint64)
-                let label = (if option.id == self.usage.modelId: "● " else: "  ") &
-                  (if option.name.len > 0: option.name else: option.id)
-                if b.button(label):
-                  let callback = self.onModelSelected
-                  let modelId = option.id
-                  b.enqueueNextFrame(proc() =
-                    self.modelMenuOpen = false
-                    self.markDirty()
-                    callback(self, modelId))
-                b.popId()
+            for config in self.usage.configOptions:
+              if config.kind notin ["select", "boolean"]:
+                continue
+              var current = config.currentValue
+              for choice in config.choices:
+                if choice.value == current and choice.name.len > 0:
+                  current = choice.name
+                  break
+              let label = (if config.name.len > 0: config.name else: config.id) & ": " & current
+              if config.choices.len > 0 and self.onConfigSelected != nil:
+                self.renderConfigSelector(b, "config:" & config.id, label,
+                  config.currentValue, config.choices, config.id)
+              else:
+                b.node:
+                  b.debugName("chat-config-value")
+                  discard b.fit().flex(0, 0).textStyleIndex(int(UiStyleIndexMutedText)).text(label)
+            if not self.usage.hasConfigOptions and self.usage.modes.len > 0:
+              var current = self.usage.currentMode
+              for mode in self.usage.modes:
+                if mode.value == current and mode.name.len > 0:
+                  current = mode.name
+                  break
+              if self.onModeSelected != nil:
+                self.renderConfigSelector(b, "mode", "Mode: " & current,
+                  self.usage.currentMode, self.usage.modes)
+              else:
+                b.node:
+                  b.debugName("chat-mode-value")
+                  discard b.fit().flex(0, 0).textStyleIndex(int(UiStyleIndexMutedText))
+                    .text("Mode: " & current)
       # The wrapped prompt reflows the list during its deferred build.
       if interactionOverlay >= 0:
         b.withParent(interactionOverlay):

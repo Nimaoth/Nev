@@ -694,3 +694,26 @@ suite "Agent chat capability routing":
     history.onInteractionResponded(history, "message", "block", ChatInteractionResponse(choiceId: "allow"))
     check fixture.cancelled[] == 1
     check fixture.answers[].len == 1
+
+  test "config and mode selections route to the attached session":
+    let provider = newAgentChatProvider("settings", "Settings")
+    provider.loadSessionImpl = emptySnapshot
+    var calls: seq[tuple[session, id, value: string]]
+    provider.setConfigOptionImpl = proc(provider: AgentChatProvider,
+        session: AgentChatSessionRef, id, value: string): AgentChatFuture[void] =
+      {.cast(gcsafe).}: calls.add (session.sessionId, id, value)
+      toFuture(Result[void, AgentChatError].ok())
+    provider.setModeImpl = proc(provider: AgentChatProvider,
+        session: AgentChatSessionRef, value: string): AgentChatFuture[void] =
+      {.cast(gcsafe).}: calls.add (session.sessionId, "mode", value)
+      toFuture(Result[void, AgentChatError].ok())
+    let service = AgentChatService(providers: @[provider])
+    let history = ChatHistoryView.new()
+    history.sessionIdentity = ChatSessionIdentity(providerId: "settings", sessionId: "one")
+    service.setupChatView(history)
+    history.onConfigSelected(history, "effort", "high")
+    history.onModeSelected(history, "code")
+    check calls == @[("one", "effort", "high"), ("one", "mode", "code")]
+    service.unbindView(history)
+    history.onConfigSelected(history, "effort", "low")
+    check calls.len == 2

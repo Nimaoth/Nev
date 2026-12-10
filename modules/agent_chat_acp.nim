@@ -49,6 +49,7 @@ type
     snapshots: Table[string, AcpReplay]
     creatingSessions: int
     earlyCommands: Table[string, seq[ChatCommand]]
+    earlySettings: Table[string, seq[JsonNode]]
     permissions: Table[string, AcpPermission]
 
   AcpProviderConfig = object
@@ -101,6 +102,8 @@ type
     usage: ChatUsage
     commands: seq[ChatCommand]
     modelConfigId: string
+    configUpdated, modeUpdated: bool
+    modeGeneration: uint64
     status: string
     sending: bool
     turnStarted: bool
@@ -494,15 +497,120 @@ proc currentModelName(data: JsonNode): string =
         return current
   ""
 
-proc applyModels(replay: AcpReplay, data: JsonNode) =
+proc validConfigOptions(data: JsonNode): bool =
+  let configs = data{"configOptions"}
+  if configs == nil or configs.kind == JNull:
+    return true
+  if configs.kind != JArray:
+    return false
+  var ids: seq[string]
+  for option in configs:
+    if option.kind != JObject or option.stringField("id").len == 0 or
+        option{"name"} == nil or option["name"].kind != JString or
+        option.stringField("type").len == 0 or option.stringField("id") in ids:
+      return false
+    ids.add option.stringField("id")
+    case option.stringField("type")
+    of "boolean":
+      if option{"currentValue"} == nil or option["currentValue"].kind != JBool:
+        return false
+    of "select":
+      if option{"currentValue"} == nil or option["currentValue"].kind != JString or
+          option{"options"} == nil or option["options"].kind != JArray:
+        return false
+      var values: seq[string]
+      var grouped = false
+      var flat = false
+      for entry in option["options"]:
+        if entry.kind != JObject:
+          return false
+        if entry.hasKey("group"):
+          grouped = true
+          if entry.stringField("group").len == 0 or entry{"name"} == nil or
+              entry["name"].kind != JString or entry{"options"} == nil or
+              entry["options"].kind != JArray:
+            return false
+          for choice in entry["options"]:
+            if choice.kind != JObject or choice.stringField("value").len == 0 or
+                choice{"name"} == nil or choice["name"].kind != JString:
+              return false
+            values.add choice.stringField("value")
+        else:
+          flat = true
+          if entry.stringField("value").len == 0 or entry{"name"} == nil or
+              entry["name"].kind != JString:
+            return false
+          values.add entry.stringField("value")
+      if grouped and flat or option.stringField("currentValue") notin values:
+        return false
+    else:
+      discard
+  true
+
+proc applyModels(replay: AcpReplay, data: JsonNode, preserveUpdates = false) =
   prof("agentChatAcp.applyModels")
-  let name = currentModelName(data)
-  if name.len == 0:
-    return
-  replay.usage.model = name
+  let configs = data{"configOptions"}
+  if configs != nil and configs.kind == JArray and not (preserveUpdates and replay.configUpdated):
+    replay.usage.hasConfigOptions = true
+    var parsed: seq[ChatConfigOption]
+    for option in configs:
+      if option.kind != JObject:
+        continue
+      var config = ChatConfigOption(id: option.stringField("id"),
+        name: option.stringField("name"), description: option.stringField("description"),
+        category: option.stringField("category"), kind: option.stringField("type"),
+        currentValue: option.stringField("currentValue"))
+      if config.kind == "boolean" and option{"currentValue"} != nil and
+          option["currentValue"].kind == JBool:
+        config.currentValue = $option["currentValue"].getBool()
+        config.choices = @[ChatConfigChoice(value: "false", name: "Off"),
+          ChatConfigChoice(value: "true", name: "On")]
+      let choices = option{"options"}
+      if choices != nil and choices.kind == JArray:
+        for choice in choices:
+          if choice{"options"} != nil and choice["options"].kind == JArray:
+            for item in choice["options"]:
+              config.choices.add ChatConfigChoice(value: item.stringField("value"),
+                name: item.stringField("name"), description: item.stringField("description"),
+                group: choice.stringField("name"))
+          else:
+            config.choices.add ChatConfigChoice(value: choice.stringField("value"),
+              name: choice.stringField("name"), description: choice.stringField("description"))
+      var uniqueChoices: seq[ChatConfigChoice]
+      var seenValues = initTable[string, bool]()
+      for choice in config.choices:
+        if not seenValues.hasKey(choice.value):
+          seenValues[choice.value] = true
+          uniqueChoices.add choice
+      config.choices = uniqueChoices
+      parsed.add config
+    replay.usage.configOptions = parsed
+  let modes = data{"modes"}
+  if modes != nil and modes.kind == JObject:
+    if not (preserveUpdates and replay.modeUpdated):
+      replay.usage.currentMode = modes.stringField("currentModeId")
+    replay.usage.modes = @[]
+    let available = modes{"availableModes"}
+    if available != nil and available.kind == JArray:
+      for item in available:
+        replay.usage.modes.add ChatConfigChoice(value: item.stringField("id"),
+          name: item.stringField("name"), description: item.stringField("description"))
   var options: seq[ChatModelOption]
+  var configModel = false
+  for config in replay.usage.configOptions:
+    if (config.category == "model" or config.id == "model") and config.kind == "select":
+      configModel = true
+      replay.usage.modelId = config.currentValue
+      replay.modelConfigId = config.id
+      replay.usage.model = config.currentValue
+      for choice in config.choices:
+        options.add ChatModelOption(id: choice.value, name: choice.name)
+        if choice.value == config.currentValue and choice.name.len > 0:
+          replay.usage.model = choice.name
+      break
   let models = data{"models"}
-  if models != nil and models.kind == JObject:
+  if not configModel and models != nil and models.kind == JObject:
+    replay.usage.model = currentModelName(data)
     replay.usage.modelId = models.stringField("currentModelId")
     replay.modelConfigId = ""
     let available = models{"availableModels"}
@@ -511,21 +619,13 @@ proc applyModels(replay: AcpReplay, data: JsonNode) =
         if item.stringField("modelId").len > 0:
           options.add ChatModelOption(id: item.stringField("modelId"),
             name: item.stringField("name"))
-  else:
-    let configs = data{"configOptions"}
-    if configs != nil and configs.kind == JArray:
-      for option in configs:
-        if option.stringField("category") == "model" or option.stringField("id") == "model":
-          replay.usage.modelId = option.stringField("currentValue")
-          replay.modelConfigId = option.stringField("id")
-          let choices = option{"options"}
-          if choices != nil and choices.kind == JArray:
-            for choice in choices:
-              if choice.stringField("value").len > 0:
-                options.add ChatModelOption(id: choice.stringField("value"),
-                  name: choice.stringField("name"))
-          break
-  if options.len > 0:
+  elif not configModel and replay.modelConfigId.len > 0 and
+      configs != nil and configs.kind == JArray:
+    replay.modelConfigId = ""
+    replay.usage.model = ""
+    replay.usage.modelId = ""
+    replay.usage.models = @[]
+  if configModel or (models != nil and models.kind == JObject):
     var unique: seq[ChatModelOption]
     for option in options:
       var duplicate = false
@@ -655,14 +755,22 @@ proc applyReplay(replay: AcpReplay, params: JsonNode): Result[void, AgentChatErr
       replay.usage.cost = cost["amount"].getFloat()
       replay.usage.currency = cost.stringField("currency")
   of "config_option_update":
+    if update{"configOptions"} == nil or update["configOptions"].kind != JArray or
+        not validConfigOptions(update):
+      return acpError[void]("invalid-response", "ACP returned invalid config options.")
     replay.applyModels(update)
+    replay.configUpdated = true
   of "available_commands_update":
     let parsed = parseCommands(update)
     if parsed.isErr:
       return Result[void, AgentChatError].err(parsed.error)
     replay.commands = parsed.value
   of "current_mode_update":
-    discard
+    if update{"currentModeId"} == nil or update["currentModeId"].kind != JString:
+      return acpError[void]("invalid-response", "ACP returned an invalid current mode.")
+    replay.usage.currentMode = update.stringField("currentModeId")
+    replay.modeUpdated = true
+    inc replay.modeGeneration
   else:
     if kind.len == 0:
       return acpError[void]("invalid-response", "ACP returned a session update without a type.")
@@ -787,6 +895,7 @@ when implModule:
         presentationStatus: ChatDisconnected, status: message))
     self.snapshots.clear()
     self.earlyCommands.clear()
+    self.earlySettings.clear()
     for interaction in self.permissions.values:
       if interaction.originRequestId != 0:
         self.publishConnectionUpdate(AgentChatUpdate(kind: ChatMessageRemoved,
@@ -824,6 +933,14 @@ when implModule:
           self.earlyCommands[sessionId] = parsed.value
         else:
           return acpError[void]("invalid-response", "ACP sent too many unknown session command updates.")
+      elif self.creatingSessions > 0 and params{"update"}.stringField("sessionUpdate") in
+          ["config_option_update", "current_mode_update"]:
+        if not self.earlySettings.hasKey(sessionId) and self.earlySettings.len >= 64:
+          return acpError[void]("invalid-response", "ACP sent too many unknown session settings updates.")
+        discard self.earlySettings.mgetOrPut(sessionId, @[])
+        if self.earlySettings[sessionId].len >= 128:
+          return acpError[void]("invalid-response", "ACP sent too many early session settings updates.")
+        self.earlySettings[sessionId].add params
       return Result[void, AgentChatError].ok()
     let state = self.snapshots[sessionId]
     let update = params{"update"}
@@ -1452,11 +1569,11 @@ when implModule:
                   "Copilot ACP request failed (JSON-RPC code " & $code & ")."))
             else:
               if replay != nil:
-                if response["result"].kind != JObject:
+                if response["result"].kind != JObject or not validConfigOptions(response["result"]):
                   pending.complete(acpError[JsonNode]("invalid-response", "ACP returned an invalid session load response."))
                   self.disconnect()
                   return
-                replay.applyModels(response["result"])
+                replay.applyModels(response["result"], preserveUpdates = true)
                 self.snapshots[replay.sessionId] = replay
               pending.complete(Result[JsonNode, AgentChatError].ok(response["result"]))
           # Let the completed operation establish its turn boundary before later updates.
@@ -1589,7 +1706,8 @@ when implModule:
       if started.isErr:
         return started
       let init = await self.request("initialize", %*{
-        "protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}}},
+        "protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}},
+          "session": {"configOptions": {"boolean": {}}}},
         "clientInfo": {"name": "nev", "version": "0.1.0"}})
       if init.isErr:
         self.disconnect()
@@ -1656,18 +1774,25 @@ when implModule:
       dec self.creatingSessions
       if self.creatingSessions == 0:
         self.earlyCommands.clear()
+        self.earlySettings.clear()
     let response = await self.request("session/new", %*{
       "cwd": location, "mcpServers": []})
     if response.isErr:
       return Result[AgentChatSession, AgentChatError].err(response.error)
     let id = response.value.stringField("sessionId")
-    if id.len == 0 or self.snapshots.hasKey(id):
+    if id.len == 0 or self.snapshots.hasKey(id) or not validConfigOptions(response.value):
       return acpError[AgentChatSession]("invalid-response",
         "ACP returned an invalid or duplicate session ID.")
     let created = AcpReplay(sessionId: id, location: location, planIndex: -1,
       status: "Connected to Copilot ACP.", activity: ChatActivityIdle,
       toolIndices: initTable[string, int](), toolStates: initTable[string, JsonNode]())
     created.applyModels(response.value)
+    if self.earlySettings.hasKey(id):
+      for update in self.earlySettings[id]:
+        let applied = created.applyReplay(update)
+        if applied.isErr:
+          return Result[AgentChatSession, AgentChatError].err(applied.error)
+      self.earlySettings.del(id)
     if self.earlyCommands.hasKey(id):
       created.commands = self.earlyCommands[id]
       self.earlyCommands.del(id)
@@ -2091,6 +2216,108 @@ when implModule:
     finally:
       permission.responding = false
 
+  proc setAcpConfigOption(provider: AgentChatProvider, session: AgentChatSessionRef,
+      configId, value: string): Future[Result[void, AgentChatError]] {.async: (raises: []).} =
+    let self = AcpProvider(provider)
+    let state = self.interactionState(session.sessionId)
+    if state == nil or state.location != session.location or
+        self.sessionAttachments.getOrDefault(session.sessionId) == 0:
+      return acpError[void]("invalid-session", "ACP session is not attached.")
+    var valid = false
+    var booleanOption = false
+    var currentValue = ""
+    for config in state.usage.configOptions:
+      if config.id == configId and config.kind in ["select", "boolean"]:
+        booleanOption = config.kind == "boolean"
+        currentValue = config.currentValue
+        for choice in config.choices:
+          if choice.value == value:
+            valid = true
+            break
+    if not valid:
+      return acpError[void]("invalid-option", "Choose an advertised config option and value.")
+    if currentValue == value:
+      return Result[void, AgentChatError].ok()
+    if state.modelChanging:
+      return acpError[void]("prompt-pending", "ACP session is busy.")
+    if not self.initialized or not self.aliveImpl(self):
+      self.disconnect("ACP process exited. Reopen the session to reconnect.")
+      return acpError[void]("disconnected", "ACP process exited.")
+    state.modelChanging = true
+    defer: state.modelChanging = false
+    var params = %*{"sessionId": session.sessionId, "configId": configId}
+    if booleanOption:
+      params["type"] = %"boolean"
+      params["value"] = %(value == "true")
+    else:
+      params["value"] = %value
+    let response = await self.request("session/set_config_option", params,
+      allowed = proc(): bool =
+        self.snapshots.getOrDefault(session.sessionId) == state and
+          self.sessionAttachments.getOrDefault(session.sessionId) > 0)
+    if response.isErr:
+      return Result[void, AgentChatError].err(response.error)
+    if self.snapshots.getOrDefault(session.sessionId) != state:
+      return acpError[void]("disconnected", "ACP disconnected while changing the option.")
+    if response.value.kind != JObject or response.value{"configOptions"} == nil or
+        response.value["configOptions"].kind != JArray or not validConfigOptions(response.value):
+      return acpError[void]("invalid-response", "ACP returned invalid config options.")
+    let oldUsage = state.usage
+    state.applyModels(response.value)
+    if state.usage != oldUsage:
+      inc state.revision
+      self.publishUpdate(AgentChatUpdate(sessionId: session.sessionId,
+        revision: state.revision, kind: ChatUsageUpdated, usage: state.usage))
+    Result[void, AgentChatError].ok()
+
+  proc setAcpMode(provider: AgentChatProvider, session: AgentChatSessionRef,
+      modeId: string): Future[Result[void, AgentChatError]] {.async: (raises: []).} =
+    let self = AcpProvider(provider)
+    let state = self.interactionState(session.sessionId)
+    if state == nil or state.location != session.location or
+        self.sessionAttachments.getOrDefault(session.sessionId) == 0:
+      return acpError[void]("invalid-session", "ACP session is not attached.")
+    for config in state.usage.configOptions:
+      if config.category == "mode" or config.id == "mode":
+        return await setAcpConfigOption(provider, session, config.id, modeId)
+    if state.usage.hasConfigOptions:
+      return acpError[void]("unsupported", "The agent did not advertise a mode config option.")
+    var valid = false
+    for mode in state.usage.modes:
+      if mode.value == modeId:
+        valid = true
+        break
+    if not valid:
+      return acpError[void]("invalid-mode", "Choose an advertised mode.")
+    if state.modelChanging:
+      return acpError[void]("prompt-pending", "ACP session is busy.")
+    if not self.initialized or not self.aliveImpl(self):
+      self.disconnect("ACP process exited. Reopen the session to reconnect.")
+      return acpError[void]("disconnected", "ACP process exited.")
+    state.modelChanging = true
+    defer: state.modelChanging = false
+    let previousMode = state.usage.currentMode
+    let modeGeneration = state.modeGeneration
+    if state.usage.currentMode == modeId:
+      return Result[void, AgentChatError].ok()
+    let response = await self.request("session/set_mode", %*{
+      "sessionId": session.sessionId, "modeId": modeId},
+      allowed = proc(): bool =
+        self.snapshots.getOrDefault(session.sessionId) == state and
+          self.sessionAttachments.getOrDefault(session.sessionId) > 0)
+    if response.isErr:
+      return Result[void, AgentChatError].err(response.error)
+    if self.snapshots.getOrDefault(session.sessionId) != state:
+      return acpError[void]("disconnected", "ACP disconnected while changing the mode.")
+    if response.value.kind != JObject:
+      return acpError[void]("invalid-response", "ACP returned an invalid mode response.")
+    if state.modeGeneration == modeGeneration and previousMode != modeId:
+      state.usage.currentMode = modeId
+      inc state.revision
+      self.publishUpdate(AgentChatUpdate(sessionId: session.sessionId,
+        revision: state.revision, kind: ChatUsageUpdated, usage: state.usage))
+    Result[void, AgentChatError].ok()
+
   proc setAcpModel(provider: AgentChatProvider, session: AgentChatSessionRef,
       modelId: string): Future[Result[void, AgentChatError]] {.async: (raises: []).} =
     let self = AcpProvider(provider)
@@ -2098,6 +2325,8 @@ when implModule:
     if state == nil or state.location != session.location or
         self.sessionAttachments.getOrDefault(session.sessionId) == 0:
       return acpError[void]("invalid-session", "Copilot session is not attached.")
+    if state.modelConfigId.len > 0:
+      return await setAcpConfigOption(provider, session, state.modelConfigId, modelId)
     var known = false
     for option in state.usage.models:
       if option.id == modelId:
@@ -2112,13 +2341,8 @@ when implModule:
     if not self.initialized or not self.aliveImpl(self):
       self.disconnect("Copilot ACP process exited. Reopen the session to reconnect.")
       return acpError[void]("disconnected", "Copilot ACP process exited.")
-    let response =
-      if state.modelConfigId.len > 0:
-        await self.request("session/set_config_option", %*{"sessionId": session.sessionId,
-          "configId": state.modelConfigId, "value": modelId})
-      else:
-        await self.request("session/set_model", %*{"sessionId": session.sessionId,
-          "modelId": modelId})
+    let response = await self.request("session/set_model", %*{"sessionId": session.sessionId,
+      "modelId": modelId})
     if response.isErr:
       return Result[void, AgentChatError].err(response.error)
     if self.snapshots.getOrDefault(session.sessionId) != state:
@@ -2179,7 +2403,7 @@ when implModule:
 
   proc newAcpProvider(config: AcpProviderConfig): AcpProvider =
     AcpProvider(instanceId: config.instanceId, source: config.source,
-      available: true, capabilities: {ListSessions, CreateSession, LoadSession, SendPrompt, CancelTurn, RespondToInteraction, SetModel},
+      available: true, capabilities: {ListSessions, CreateSession, LoadSession, SendPrompt, CancelTurn, RespondToInteraction, SetModel, SetConfigOption, SetMode},
       command: config.command, args: config.args, requiresStart: true, autoStart: config.autoStart,
       isStartedImpl: proc(provider: AgentChatProvider): bool = AcpProvider(provider).initialized,
       timeoutSeconds: 30,
@@ -2210,6 +2434,12 @@ when implModule:
       setModelImpl: proc(provider: AgentChatProvider, session: AgentChatSessionRef,
           modelId: string): AgentChatFuture[void] =
         setAcpModel(provider, session, modelId),
+      setConfigOptionImpl: proc(provider: AgentChatProvider, session: AgentChatSessionRef,
+          configId, value: string): AgentChatFuture[void] =
+        setAcpConfigOption(provider, session, configId, value),
+      setModeImpl: proc(provider: AgentChatProvider, session: AgentChatSessionRef,
+          modeId: string): AgentChatFuture[void] =
+        setAcpMode(provider, session, modeId),
       attachSessionImpl: attachAcp,
       detachSessionImpl: detachAcp,
       tickImpl: tickAcp,

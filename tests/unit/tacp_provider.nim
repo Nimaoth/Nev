@@ -615,6 +615,140 @@ suite "ACP session listing":
     provider.shutdownImpl(provider)
     check provider.process == nil
 
+suite "ACP session config options":
+  test "duplicate Copilot Auto values do not prevent loading or changing models":
+    let options = %*[{"id": "model", "name": "Model", "category": "model",
+      "type": "select", "currentValue": "auto", "options": [
+        {"value": "auto", "name": "Auto", "description": "Choose automatically"},
+        {"value": "auto", "name": "Auto", "_meta": {"copilotUsage": "1x"}},
+        {"value": "other", "name": "Other"}]}]
+    let changed = options.copy()
+    changed[0]["currentValue"] = %"other"
+    let (provider, peer) = fixture(@[initWithLoad,
+      $(%*{"jsonrpc": "2.0", "id": 2, "result": {"configOptions": options}}),
+      $(%*{"jsonrpc": "2.0", "id": 3, "result": {"configOptions": changed}})])
+    defer: provider.shutdownImpl(provider)
+    let reference = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, reference)
+    let loaded = waitFor provider.loadSession(reference)
+    require loaded.isOk
+    check loaded.value.usage.model == "Auto"
+    check loaded.value.usage.configOptions[0].choices == @[
+      ChatConfigChoice(value: "auto", name: "Auto", description: "Choose automatically"),
+      ChatConfigChoice(value: "other", name: "Other")]
+    require waitFor(provider.setModel(reference, "other")).isOk
+    check parseJson(peer.sent[^1])["params"] ==
+      %*{"sessionId": "session", "configId": "model", "value": "other"}
+    require provider.handleUpdate(%*{"sessionId": "session", "update": {
+      "sessionUpdate": "config_option_update", "configOptions": options}}, nil).isOk
+    check provider.snapshots["session"].usage.configOptions[0].choices.len == 2
+    check provider.snapshots["session"].usage.modelId == "auto"
+
+  test "creation retains early settings and sends select and boolean values":
+    let options = %*[
+      {"id": "model", "name": "Model", "category": "model", "type": "select",
+        "currentValue": "a", "options": [
+          {"group": "recommended", "name": "Recommended", "options": [
+            {"value": "a", "name": "Alpha"}, {"value": "b", "name": "Beta"}]}]},
+      {"id": "fast", "name": "Fast", "category": "speed", "type": "boolean",
+        "currentValue": false}]
+    let changed = options.copy()
+    changed[0]["currentValue"] = %"b"
+    let enabled = changed.copy()
+    enabled[1]["currentValue"] = %true
+    let (provider, peer) = fixture(@[initOk,
+      update("config_option_update", %*{"configOptions": options}, "new-session"),
+      $(%*{"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "new-session",
+        "configOptions": []}}),
+      $(%*{"jsonrpc": "2.0", "id": 3, "result": {"configOptions": changed}}),
+      $(%*{"jsonrpc": "2.0", "id": 4, "result": {"configOptions": enabled}})])
+    require waitFor(provider.createSession(firstCwd)).isOk
+    let reference = AgentChatSessionRef(sessionId: "new-session", location: firstCwd)
+    provider.attachSessionImpl(provider, reference)
+    let snapshot = waitFor provider.loadSession(reference)
+    require snapshot.isOk
+    check snapshot.value.usage.model == "Alpha"
+    check snapshot.value.usage.configOptions[0].choices[1].group == "Recommended"
+    check parseJson(peer.sent[0])["params"]["clientCapabilities"]["session"]["configOptions"]["boolean"] == %*{}
+    check waitFor(provider.setConfigOption(reference, "model", "bad")).isErr
+    require waitFor(provider.setModel(reference, "b")).isOk
+    check parseJson(peer.sent[2])["params"] ==
+      %*{"sessionId": "new-session", "configId": "model", "value": "b"}
+    require waitFor(provider.setConfigOption(reference, "fast", "true")).isOk
+    check parseJson(peer.sent[3])["params"] ==
+      %*{"sessionId": "new-session", "configId": "fast", "type": "boolean", "value": true}
+    check provider.snapshots["new-session"].usage.model == "Beta"
+    check provider.snapshots["new-session"].usage.configOptions[1].currentValue == "true"
+    require waitFor(provider.setConfigOption(reference, "fast", "true")).isOk
+    check peer.sent.len == 4
+    provider.shutdownImpl(provider)
+
+  test "replay and live updates preserve session-scoped modes and options":
+    let modes = %*{"currentModeId": "ask", "availableModes": [
+      {"id": "ask", "name": "Ask"}, {"id": "code", "name": "Code"}]}
+    let (provider, peer) = fixture(@[initWithLoad,
+      update("current_mode_update", %*{"currentModeId": "code"}),
+      $(%*{"jsonrpc": "2.0", "id": 2, "result": {"modes": modes}}),
+      """{"jsonrpc":"2.0","id":3,"result":{}}"""])
+    let reference = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, reference)
+    let loaded = waitFor provider.loadSession(reference)
+    require loaded.isOk
+    check loaded.value.usage.currentMode == "code"
+    check loaded.value.usage.modes.len == 2
+    provider.snapshots["other"] = AcpReplay(sessionId: "other")
+    var updates: seq[AgentChatUpdate]
+    discard provider.onUpdate.subscribe(proc(update: AgentChatUpdate) =
+      {.cast(gcsafe).}: updates.add update)
+    require waitFor(provider.setMode(reference, "ask")).isOk
+    check parseJson(peer.sent[2])["params"] == %*{"sessionId": "session", "modeId": "ask"}
+    check provider.snapshots["other"].usage.currentMode == ""
+    require provider.handleUpdate(%*{"sessionId": "session", "update": {
+      "sessionUpdate": "current_mode_update", "currentModeId": "code"}}, nil).isOk
+    check updates[^1].usage.currentMode == "code"
+    check provider.snapshots["session"].currentSnapshot().usage.currentMode == "code"
+    provider.shutdownImpl(provider)
+
+  test "malformed option responses and unadvertised values fail":
+    let (provider, peer) = fixture(@[initOk,
+      $(%*{"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "session",
+        "configOptions": [{"id": "x", "name": "X", "type": "select",
+          "currentValue": "a", "options": [{"value": "a", "name": "A"},
+            {"value": "b", "name": "B"}]}]}}),
+      """{"jsonrpc":"2.0","id":3,"result":{}}"""])
+    require waitFor(provider.createSession(firstCwd)).isOk
+    let reference = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, reference)
+    check waitFor(provider.setConfigOption(reference, "missing", "b")).isErr
+    check peer.sent.len == 2
+    let changed = waitFor provider.setConfigOption(reference, "x", "b")
+    check changed.isErr
+    check provider.snapshots["session"].usage.configOptions[0].currentValue == "a"
+    provider.shutdownImpl(provider)
+
+  test "live config snapshots replace dependent options without affecting other sessions":
+    let (provider, _) = fixture(@[])
+    provider.snapshots["session"] = AcpReplay(sessionId: "session")
+    provider.snapshots["other"] = AcpReplay(sessionId: "other")
+    var updates: seq[AgentChatUpdate]
+    discard provider.onUpdate.subscribe(proc(update: AgentChatUpdate) =
+      {.cast(gcsafe).}: updates.add update)
+    let params = %*{"sessionId": "session", "update": {
+      "sessionUpdate": "config_option_update", "configOptions": [
+        {"id": "effort", "name": "Effort", "type": "select", "currentValue": "high",
+          "options": [{"value": "high", "name": "High"}]},
+        {"id": "future", "name": "Future", "type": "unknown", "currentValue": {}}]}}
+    require provider.handleUpdate(params, nil).isOk
+    require updates.len == 1
+    check updates[0].usage.configOptions[0].currentValue == "high"
+    check provider.snapshots["other"].usage.configOptions.len == 0
+    params["update"]["configOptions"] = %*[]
+    require provider.handleUpdate(params, nil).isOk
+    check updates[^1].usage.configOptions.len == 0
+    params["update"]["configOptions"] = %*[{"id": "bad", "name": "Bad", "type": "select"}]
+    check provider.handleUpdate(params, nil).isErr
+    check updates.len == 2
+
 suite "ACP history replay":
   test "command lists replay, replace, clear and remain session scoped":
     let (provider, _) = fixture(@[initWithLoad,
@@ -2270,6 +2404,30 @@ suite "ACP cancellation and permissions":
     check waitFor(prompt).error.code == "disconnected"
     provider.detachSessionImpl(provider, session)
     provider.shutdownImpl(provider)
+
+if getEnv("NEV_ACP_LOAD_SMOKE") == "1":
+  suite "ACP live history smoke":
+    test "loads an existing Copilot session without submitting a prompt":
+      let cwd = getEnv("NEV_ACP_SMOKE_CWD")
+      require cwd.len > 0 and cwd.isAbsolute and dirExists(cwd)
+      let provider = newAcpProvider(AcpProviderConfig(instanceId: "load-smoke",
+        source: "Load smoke", command: getEnv("NEV_COPILOT_CLI_PATH", "copilot"),
+        args: @["--acp", "--stdio"]))
+      defer: provider.shutdownImpl(provider)
+      let page = waitFor provider.listSessions("", 50)
+      require page.isOk
+      var session: AgentChatSessionRef
+      for item in page.value.sessions:
+        if item.location.normalizedPath == cwd.normalizedPath:
+          session = AgentChatSessionRef(sessionId: item.id, location: item.location)
+          break
+      require session.sessionId.len > 0
+      provider.attachSessionImpl(provider, session)
+      let loaded = waitFor provider.loadSession(session)
+      if loaded.isErr:
+        echo "History load error: ", loaded.error.code, " ", loaded.error.message
+      require loaded.isOk
+      check loaded.value.usage.models.len > 0
 
 if getEnv("NEV_ACP_LIVE_SMOKE") == "1":
   suite "ACP live smoke":
