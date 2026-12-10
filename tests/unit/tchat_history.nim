@@ -6,6 +6,8 @@ discard """
 include ../../modules/chat_history
 import std/[math, unittest]
 import misc/input_api
+import misc/custom_async
+import vfs_service
 
 proc measureChatText(text: openArray[char], fontId: UiFontId,
     fontSize, maxWidth: float32, textFlags: UiTextFlags): UiTextArrangement
@@ -807,6 +809,82 @@ suite "Chat history":
       b.historyFrame(history)
       check history.atLatest()
       check b.textPresent("Snapshot new")
+
+  test "bottom follows resizing and asynchronous changes to rendered height":
+    for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
+      var b = newBuilder(measureChatText)
+      b.backendType = backend
+      let history = ChatHistoryView.new()
+      let contentHeight = new(float32)
+      contentHeight[] = 400
+      var messages: seq[ChatMessage]
+      for i in 0 ..< 30:
+        messages.add ChatMessage(id: "m" & $i, role: Assistant,
+          blocks: @[ChatBlock(id: "text", text: "Message " & $i)])
+      messages.add ChatMessage(id: "changing", role: Assistant,
+        blocks: @[ChatBlock(id: "custom", kind: Custom,
+          render: proc(b: var UiBuilder, text: string) {.gcsafe, raises: [].} =
+            {.cast(gcsafe).}:
+              b.debugName("changing-content")
+              discard b.fillX().height(contentHeight[]))])
+      history.setMessages(messages)
+      for i in 0 ..< 3:
+        b.historyFrame(history)
+      require history.atLatest()
+      for size in [(120.0'f32, 150.0'f32), (600.0'f32, 500.0'f32),
+          (300.0'f32, 200.0'f32)]:
+        contentHeight[] += 300
+        for i in 0 ..< 3:
+          b.historyFrame(history, width = size[0], height = size[1])
+          var viewport = -1
+          var lastRow = -1
+          for index, node in b.frame.nodes:
+            if node.debugName == "anchored-virtual-list-viewport":
+              viewport = index
+            if node.debugName == "changing-content":
+              lastRow = index
+          require viewport >= 0 and lastRow >= 0
+          while b.frame.nodes[lastRow].parent != viewport:
+            lastRow = b.frame.nodes[lastRow].parent
+          check abs(b.absoluteNodePos(lastRow).y + b.frame.nodes[lastRow].size.y -
+            b.absoluteNodePos(viewport).y - history.list.viewportHeight) <= 1
+        check history.atLatest()
+        check abs(history.list.itemViewportTop(history.rows.high) +
+          history.list.itemHeight(history.rows.high) - history.list.viewportHeight) <= 1
+      history.list.setViewportPosition(10, -5)
+      b.historyFrame(history)
+      require not history.atLatest()
+      let before = history.list.getViewportPosition()
+      contentHeight[] += 300
+      b.historyFrame(history, width = 500, height = 250)
+      check not history.atLatest()
+      check history.list.getViewportPosition().itemIndex == before.itemIndex
+      check history.list.getViewportPosition().pixelOffset == before.pixelOffset
+
+  test "scrolling away from the bottom cancels automatic following":
+    for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
+      var b = newBuilder(measureChatText)
+      b.backendType = backend
+      let history = ChatHistoryView.new()
+      var messages: seq[ChatMessage]
+      for i in 0 ..< 50:
+        messages.add ChatMessage(id: "m" & $i, role: Assistant,
+          blocks: @[ChatBlock(id: "text", text: "Message " & $i)])
+      history.setMessages(messages)
+      b.historyFrame(history)
+      b.historyFrame(history)
+      require history.atLatest()
+      var mouse = nuiMath.vec2(0, 0)
+      for index, node in b.frame.nodes:
+        if node.debugName == "anchored-virtual-list-viewport":
+          mouse = b.absoluteNodePos(index) + node.size * 0.5'f32
+      b.historyFrame(history, input = UiInputSnapshot(mouse: mouse))
+      b.historyFrame(history, input = UiInputSnapshot(mouse: mouse,
+        wheel: nuiMath.vec2(0, 10)))
+      for i in 0 ..< 5:
+        b.historyFrame(history, input = UiInputSnapshot(mouse: mouse))
+      check not history.atLatest()
+      check not history.revealLatest
 
   test "latest arrow overlays the list only away from the end and jumps back":
     for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
@@ -2207,3 +2285,56 @@ suite "Chat history":
         check history.messages.len == 4
         check history.rows.len == 4
         check b.textPresent(if action == "cancel": "Cancelled" else: "Next question")
+
+suite "Chat Markdown scrolling":
+  test "parsed streaming revisions remain aligned to the bottom":
+    let previousServices = gServices
+    gServices = Services()
+    let platformService = PlatformService()
+    gServices.addService(platformService)
+    platformService.setPlatform(Platform())
+    let files = newVFSInMemory()
+    const injections = staticRead("../../languages/markdown/queries/injections.scm")
+    waitFor files.write("app://languages/markdown/queries/injections.scm", injections)
+    gServices.addService(VFSService(vfs: files))
+    gServices.waitForServices()
+    init_module_markdown_renderer()
+    defer:
+      clearMarkdownCache()
+      gServices = previousServices
+    for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
+      var b = newBuilder(measureChatText)
+      b.backendType = backend
+      let history = ChatHistoryView.new()
+      history.setMessages(@[ChatMessage(id: "reply", role: Assistant,
+        blocks: @[ChatBlock(id: "text", text: "# First")])])
+      for revision in 0 ..< 3:
+        let label = "Revision " & $revision
+        let text = repeat("# Heading\n\n", 30 + revision * 10) & "# " & label
+        check history.updateBlock("reply", "text", ChatBlock(kind: Text, text: text))
+        var parsed = false
+        for i in 0 ..< 2000:
+          b.historyFrame(history, width = 200 + revision.float32 * 50,
+            height = 150 + revision.float32 * 30)
+          check history.atLatest()
+          var viewport = -1
+          for index, node in b.frame.nodes:
+            if node.debugName == "anchored-virtual-list-viewport":
+              viewport = index
+          require viewport >= 0
+          var rowBottom = 0.0'f32
+          for node in b.frame.nodes:
+            if node.parent == viewport:
+              rowBottom = max(rowBottom, node.pos.y + node.size.y)
+          check abs(rowBottom - history.list.viewportHeight) <= 1
+          var rendered = ""
+          for index in 0 ..< b.frame.nodes.len:
+            rendered.add $b.nodeText(index).text
+          parsed = label in rendered and "# " & label notin rendered
+          if parsed and history.atLatest():
+            break
+          waitFor sleepAsync(1)
+        require parsed
+        check history.atLatest()
+        check abs(history.list.itemViewportTop(history.rows.high) +
+          history.list.itemHeight(history.rows.high) - history.list.viewportHeight) <= 1

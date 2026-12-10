@@ -1839,19 +1839,6 @@ when implModule:
             not b.svg(source, 16, 16, b.themeTextStyle(UiStyleIndexButtonText).textColor):
           discard b.fit().text(fallback)
 
-  proc alignLatestAfterLayout(b: var UiBuilder, nodeIndex, userData: int) =
-    let self = cast[ChatHistoryView](userData)
-    if not self.revealLatest or self.list == nil or self.rows.len == 0 or
-        self.list.viewportHeight <= 0:
-      return
-    self.revealLatest = false
-    if not self.atLatest():
-      let last = self.rows.high
-      self.list.setViewportPosition(last,
-        self.list.viewportHeight - self.list.itemHeight(last))
-      self.list.scrollByY(0)
-      self.markDirty()
-
   proc buildInteractionOverlay(b: var UiBuilder, nodeIndex, userData: int) =
     let self = cast[ChatHistoryView](userData)
     let parent = b.frame.nodes[nodeIndex].parent
@@ -1966,6 +1953,7 @@ when implModule:
 
   proc buildChatContent(self: ChatHistoryView, b: var UiBuilder) =
     prof("chatHistory.buildContent")
+    let followLatest = self.revealLatest or self.atLatest()
     self.interactionInputNodes.setLen(0)
     self.interactionInputSessionList = false
     if self.commandDraft != self.draft:
@@ -1980,9 +1968,25 @@ when implModule:
       b.node("chat-history-list"):
         discard b.fillX().flex(1, 1, 0).maskChildren()
         let previous = self.list
+        let listStart = b.nodes.len
         self.list = b.anchoredVirtualList(self.rows.len,
           if b.backendType == UiBackendType.Terminal: 4.0'f32 else: 100.0'f32,
           renderChatRow, cast[int](self))
+        var userScrolling = false
+        let input = b.frameCtx.input
+        for index in listStart ..< b.nodes.len:
+          if b.nodes[index].id == b.previousOutput.scrolledId and
+              Scrollable in b.nodes[index].flags:
+            userScrolling = abs(input.wheel.y) > 0.0001'f32 or
+              abs(b.middleDragScroll.y) > 0.0001'f32
+        if MouseLeft in input.mouseDown:
+          for index in [self.list.scrollbarTrackIndex, self.list.scrollbarThumbIndex]:
+            if index >= 0 and b.wasHeld(index, includeChildren = true):
+              userScrolling = true
+        if userScrolling:
+          self.revealLatest = false
+        elif followLatest and not self.restoreViewport:
+          self.revealLatest = true
         if previous != nil and previous != self.list:
           let position = previous.getViewportPosition()
           self.list.setViewportPosition(position.itemIndex, position.pixelOffset)
@@ -1991,9 +1995,8 @@ when implModule:
           self.restoreViewport = false
         if self.revealLatest and self.rows.len > 0:
           # Seek directly to the last block, rather than measuring the intervening history.
-          self.list.setViewportPosition(self.rows.high, 0)
-          self.list.scrollByY(0)
-          discard b.deferBuild(alignLatestAfterLayout, cast[int](self))
+          self.list.scrollToEnd()
+          self.revealLatest = false
         b.node:
           b.debugName("chat-latest-overlay")
           discard b.anchors(0, 0, 1, 1).finishAnchors().noHover()
