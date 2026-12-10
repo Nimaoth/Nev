@@ -125,6 +125,7 @@ type
     toolStates: Table[string, JsonNode]
     lastChunkKind: string
     lastChunkId: string
+    textOpen: bool ## The last block of the last message accepts more streamed text.
     planIndex: int
 
 proc genericAcpMessage(message: string): string =
@@ -387,31 +388,291 @@ proc parseAcpSessions(data: JsonNode): Result[AgentChatSessionPage, AgentChatErr
     page.nextCursor = cursor.getStr()
   Result[AgentChatSessionPage, AgentChatError].ok(page)
 
-proc contentText(content: JsonNode): string =
+const
+  MaxEmbeddedResourceChars = 16_000
+  MaxContentFieldChars = 512
+
+type
+  AcpContentPiece = object
+    text: string
+    image: ChatImage ## Set for a valid inline image that can be rendered.
+    separate: bool ## Non-text content gets its own block instead of merging into streamed text.
+
+proc clipped(value: string, limit = MaxContentFieldChars): string =
+  if value.len <= limit: value else: value[0 ..< limit] & "..."
+
+proc describeSize(node: JsonNode): string =
+  if node != nil and node.kind == JInt and node.getInt() >= 0:
+    let size = node.getInt()
+    if size >= 1024 * 1024: $(size div (1024 * 1024)) & " MB"
+    elif size >= 1024: $(size div 1024) & " KB"
+    else: $size & " B"
+  else:
+    ""
+
+proc joinFacts(facts: varargs[string]): string =
+  var parts: seq[string]
+  for fact in facts:
+    if fact.len > 0:
+      parts.add fact
+  parts.join(", ")
+
+proc describeContent(content: JsonNode): AcpContentPiece =
+  ## Content from the agent is untrusted: it is only ever shown as bounded plaintext.
   if content == nil or content.kind != JObject:
-    return "[Invalid content]"
-  case content.stringField("type")
+    return AcpContentPiece(text: "[Invalid content]", separate: true)
+  let kind = content.stringField("type")
+  case kind
   of "text":
-    content.stringField("text")
+    AcpContentPiece(text: content.stringField("text"))
   of "image":
-    "[Image not displayed]"
+    let data = content{"data"}
+    let facts = joinFacts(content.stringField("mimeType").clipped(),
+      if data != nil and data.kind == JString: $data.getStr().len & " base64 chars" else: "",
+      content.stringField("uri").clipped())
+    AcpContentPiece(text: "[Image not displayed" & (if facts.len > 0: ": " & facts else: "") & "]",
+      separate: true)
   of "audio":
-    "[Audio not displayed]"
+    let mime = content.stringField("mimeType").clipped()
+    AcpContentPiece(text: "[Audio not displayed" & (if mime.len > 0: ": " & mime else: "") & "]",
+      separate: true)
   of "resource_link":
-    "[Resource] " & content.stringField("uri")
+    let title = block:
+      let title = content.stringField("title")
+      if title.len > 0: title else: content.stringField("name")
+    var lines = @["[Resource] " & title.clipped()]
+    let uri = content.stringField("uri")
+    if uri.len > 0:
+      lines.add uri.clipped()
+    let facts = joinFacts(content.stringField("mimeType").clipped(), describeSize(content{"size"}))
+    if facts.len > 0:
+      lines.add facts
+    let description = content.stringField("description")
+    if description.len > 0:
+      lines.add description.clipped(MaxEmbeddedResourceChars)
+    AcpContentPiece(text: lines.join("\n"), separate: true)
   of "resource":
     let resource = content{"resource"}
-    let text = resource.stringField("text")
-    if text.len > 0: text else: "[Embedded resource] " & resource.stringField("uri")
+    if resource == nil or resource.kind != JObject:
+      return AcpContentPiece(text: "[Invalid embedded resource]", separate: true)
+    let uri = resource.stringField("uri").clipped()
+    let mime = resource.stringField("mimeType").clipped()
+    let text = resource{"text"}
+    if text != nil and text.kind == JString:
+      var body = text.getStr()
+      var note = ""
+      if body.len > MaxEmbeddedResourceChars:
+        body = body[0 ..< MaxEmbeddedResourceChars]
+        note = "\n[Truncated]"
+      AcpContentPiece(text: "[Embedded resource] " & joinFacts(uri, mime) & "\n" & body & note,
+        separate: true)
+    else:
+      let blob = resource{"blob"}
+      let size = if blob != nil and blob.kind == JString: $blob.getStr().len & " base64 chars" else: ""
+      AcpContentPiece(text: "[Embedded binary resource not displayed] " & joinFacts(uri, mime, size),
+        separate: true)
   else:
-    "[Unsupported content: " & content.stringField("type") & "]"
+    AcpContentPiece(text: "[Unsupported content: " & kind.clipped() & "]", separate: true)
+
+proc contentText(content: JsonNode): string =
+  describeContent(content).text
+
+const
+  MaxStepFiles = 50
+  MaxDiffLines = 20_000
+  MaxDiffCells = 4_000_000
+  MaxPatchChars = 2_000_000
+
+proc stepKindFor(kind: string): ChatStepKind =
+  case kind
+  of "read": StepRead
+  of "edit": StepEdit
+  of "delete": StepDelete
+  of "move": StepMove
+  of "search": StepSearch
+  of "execute": StepExecute
+  of "fetch": StepFetch
+  of "think": StepThink
+  of "switch_mode": StepSwitchMode
+  of "other": StepOther
+  else: StepKindNone
+
+proc textLines(text: string): seq[string] =
+  if text.len == 0:
+    return
+  result = text.splitLines()
+  if result.len > 0 and result[^1].len == 0:
+    result.setLen(result.high)
+
+proc changedLineCounts(oldText, newText: string): tuple[added, removed: int] =
+  ## Exact line counts via the longest common subsequence; (-1, -1) when too large to compute.
+  if oldText.len > MaxPatchChars or newText.len > MaxPatchChars:
+    return (-1, -1)
+  let a = oldText.textLines()
+  let b = newText.textLines()
+  if a.len > MaxDiffLines or b.len > MaxDiffLines:
+    return (-1, -1)
+  var start = 0
+  while start < a.len and start < b.len and a[start] == b[start]:
+    inc start
+  var finishA = a.len
+  var finishB = b.len
+  while finishA > start and finishB > start and a[finishA - 1] == b[finishB - 1]:
+    dec finishA
+    dec finishB
+  let n = finishA - start
+  let m = finishB - start
+  if n == 0 or m == 0:
+    return (m, n)
+  if n * m > MaxDiffCells:
+    return (-1, -1)
+  var previous = newSeq[int32](m + 1)
+  var current = newSeq[int32](m + 1)
+  for i in 1 .. n:
+    for j in 1 .. m:
+      current[j] = if a[start + i - 1] == b[start + j - 1]: previous[j - 1] + 1
+        else: max(previous[j], current[j - 1])
+    swap(previous, current)
+  let common = previous[m].int
+  (m - common, n - common)
+
+proc patchFiles(text: string): seq[ChatFileRef] =
+  ## Reads `*** Add/Update/Delete File:` patch sections, counting changed lines per file.
+  if text.len == 0 or text.len > MaxPatchChars or "*** " notin text:
+    return
+  var lines = 0
+  for line in text.splitLines():
+    inc lines
+    if lines > MaxDiffLines * 4 or result.len >= MaxStepFiles:
+      break
+    template startFile(prefix: string, kind: ChatFileChange, unknownCounts = false) =
+      result.add ChatFileRef(path: line[prefix.len .. ^1].strip(), change: kind,
+        added: if unknownCounts: -1 else: 0, removed: if unknownCounts: -1 else: 0)
+    if line.startsWith("*** Add File: "):
+      startFile("*** Add File: ", FileAdded)
+    elif line.startsWith("*** Update File: "):
+      startFile("*** Update File: ", FileModified)
+    elif line.startsWith("*** Delete File: "):
+      startFile("*** Delete File: ", FileDeleted, true)
+    elif line.startsWith("*** Move to: ") and result.len > 0:
+      result[^1].oldPath = result[^1].path
+      result[^1].path = line["*** Move to: ".len .. ^1].strip()
+      result[^1].change = FileRenamed
+    elif result.len > 0 and result[^1].added >= 0:
+      if line.startsWith("+"):
+        inc result[^1].added
+      elif line.startsWith("-"):
+        inc result[^1].removed
+  var valid: seq[ChatFileRef]
+  for file in result:
+    if file.path.len > 0:
+      valid.add file
+  result = valid
+
+proc rawInputTexts(input: JsonNode): seq[string] =
+  if input == nil:
+    return
+  case input.kind
+  of JString:
+    result.add input.getStr()
+  of JObject:
+    for _, value in input:
+      if value.kind == JString:
+        result.add value.getStr()
+  else:
+    discard
+
+proc baseName(path: string): string =
+  let index = max(path.rfind('/'), path.rfind('\\'))
+  if index >= 0 and index < path.high: path[index + 1 .. ^1] else: path
+
+proc stepFiles(state: JsonNode): seq[ChatFileRef] =
+  ## Files from diff content, else patch text in the raw input, plus tool locations.
+  let content = state{"content"}
+  if content != nil and content.kind == JArray:
+    for item in content:
+      if result.len >= MaxStepFiles:
+        break
+      if item.kind != JObject or item.stringField("type") != "diff":
+        continue
+      let path = item.stringField("path")
+      let newText = item{"newText"}
+      if path.len == 0 or newText == nil or newText.kind != JString:
+        continue
+      let oldText = item{"oldText"}
+      let isNew = oldText == nil or oldText.kind == JNull
+      var file = ChatFileRef(path: path, change: if isNew: FileAdded else: FileModified)
+      if isNew:
+        file.added = newText.getStr().textLines().len
+      elif oldText.kind == JString:
+        (file.added, file.removed) = changedLineCounts(oldText.getStr(), newText.getStr())
+      else:
+        (file.added, file.removed) = (-1, -1)
+      result.add file
+  if result.len == 0:
+    for text in rawInputTexts(state{"rawInput"}):
+      result = patchFiles(text)
+      if result.len > 0:
+        break
+  let locations = state{"locations"}
+  if locations != nil and locations.kind == JArray:
+    for location in locations:
+      if location.kind != JObject:
+        continue
+      let path = location.stringField("path")
+      if path.len == 0:
+        continue
+      let lineNode = location{"line"}
+      let line = if lineNode != nil and lineNode.kind == JInt and lineNode.getInt() > 0:
+        lineNode.getInt() else: 0
+      var found = false
+      for file in result.mitems:
+        if file.path == path:
+          if file.line == 0:
+            file.line = line
+          found = true
+          break
+      if not found and result.len < MaxStepFiles:
+        result.add ChatFileRef(path: path, line: line, added: -1, removed: -1)
+
+proc stepSubtitle(state: JsonNode, files: seq[ChatFileRef]): string =
+  proc oneLine(text: string): string =
+    result = text.strip().splitWhitespace().join(" ")
+    if result.len > 120:
+      result = result[0 ..< 120] & "..."
+  if files.len == 1:
+    return files[0].path.baseName()
+  if files.len > 1:
+    return $files.len & " files"
+  let input = state{"rawInput"}
+  if input == nil or input.kind != JObject:
+    return ""
+  for key in ["command", "cmd", "query", "pattern", "q", "url", "path", "filePath", "file_path"]:
+    let value = input{key}
+    if value == nil:
+      continue
+    if value.kind == JString and value.getStr().strip().len > 0:
+      return oneLine(value.getStr())
+    if value.kind == JArray:
+      var parts: seq[string]
+      for part in value:
+        if part.kind == JString:
+          parts.add part.getStr()
+      if parts.len > 0:
+        return oneLine(parts.join(" "))
+
+proc filesSignature(content: ChatBlock): string =
+  result = content.subtitle & "|" & $content.stepKind
+  for file in content.files:
+    result.add "|" & file.path & ":" & $file.line & ":" & $file.added & ":" & $file.removed &
+      ":" & $file.change
 
 proc toolDetails(state: JsonNode): string =
   prof("agentChatAcp.toolDetails")
   var parts: seq[string]
   let input = state{"rawInput"}
   if input != nil and input.kind != JNull:
-    parts.add "Input:\n" & input.pretty()
+    parts.add "Input:\n" & (if input.kind == JString: input.getStr() else: input.pretty())
   let locations = state{"locations"}
   if locations != nil and locations.kind == JArray:
     for location in locations:
@@ -682,9 +943,39 @@ proc applyReplay(replay: AcpReplay, params: JsonNode): Result[void, AgentChatErr
         blocks: @[ChatBlock(id: id & "-content",
           kind: if thought: Output else: Text,
           title: if thought: "Thinking" else: "",
+          stepKind: if thought: StepThink else: StepKindNone,
           isThinking: thought,
           initiallyCollapsed: thought)])
-    replay.messages[^1].blocks[0].text.add contentText(content)
+      replay.textOpen = true
+    var piece = describeContent(content)
+    if content.stringField("type") == "image" and kind != "agent_thought_chunk":
+      let data = content{"data"}
+      if data != nil and data.kind == JString:
+        let image = newChatImage(content.stringField("mimeType"), data.getStr())
+        if image.state == ImageFailed:
+          piece.text = "[Image not displayed: " & image.error & "]"
+        else:
+          piece.image = image
+          piece.text = joinFacts(image.mimeType, $image.width & "x" & $image.height,
+            content.stringField("uri").clipped())
+    if kind == "agent_thought_chunk":
+      replay.messages[^1].blocks[0].text.add piece.text
+    elif not piece.separate:
+      if not replay.textOpen:
+        let blockId = replay.messages[^1].id & "-content-" & $replay.messages[^1].blocks.len
+        replay.messages[^1].blocks.add ChatBlock(id: blockId, kind: Text)
+        replay.textOpen = true
+      replay.messages[^1].blocks[^1].text.add piece.text
+    else:
+      var item = ChatBlock(kind: if piece.image != nil: Image else: Text, text: piece.text,
+        owned: piece.image)
+      if replay.textOpen and replay.messages[^1].blocks[^1].text.len == 0:
+        item.id = replay.messages[^1].blocks[^1].id
+        replay.messages[^1].blocks[^1] = item
+      else:
+        item.id = replay.messages[^1].id & "-content-" & $replay.messages[^1].blocks.len
+        replay.messages[^1].blocks.add item
+      replay.textOpen = false
     replay.lastChunkKind = kind
     replay.lastChunkId = messageId
   of "tool_call", "tool_call_update":
@@ -720,6 +1011,18 @@ proc applyReplay(replay: AcpReplay, params: JsonNode): Result[void, AgentChatErr
         replay.messages[index].blocks[0].finishedAt = epochTime()
     replay.messages[index].blocks[0].title = title
     replay.messages[index].blocks[0].text = toolDetails(state)
+    let files = stepFiles(state)
+    var stepKind = stepKindFor(state.stringField("kind"))
+    if stepKind in {StepKindNone, StepOther}:
+      for file in files:
+        if file.change != FileChangeUnknown:
+          stepKind = StepEdit
+          break
+    if stepKind == StepKindNone:
+      stepKind = StepOther
+    replay.messages[index].blocks[0].files = files
+    replay.messages[index].blocks[0].stepKind = stepKind
+    replay.messages[index].blocks[0].subtitle = stepSubtitle(state, files)
     if kind == "tool_call":
       replay.lastChunkKind = ""
   of "plan":
@@ -734,7 +1037,7 @@ proc applyReplay(replay: AcpReplay, params: JsonNode): Result[void, AgentChatErr
       replay.planIndex = replay.messages.len
       replay.messages.add ChatMessage(id: id, role: Assistant, author: "Agent",
         blocks: @[ChatBlock(id: id & "-content", kind: Output, title: "Plan",
-          initiallyCollapsed: true, isThinking: true)])
+          stepKind: StepPlan, initiallyCollapsed: true, isThinking: true)])
       replay.lastChunkKind = ""
     replay.messages[replay.planIndex].blocks[0].text = lines.join("\n")
   of "session_info_update":
@@ -1003,9 +1306,13 @@ when implModule:
       index = state.planIndex
     else:
       discard
-    var oldText, oldTitle: string
+    var oldText, oldTitle, oldSignature: string
     var oldStatus = StepUnknown
+    var oldBlockCount, oldLastLen = 0
     if index >= 0:
+      oldBlockCount = state.messages[index].blocks.len
+      oldLastLen = state.messages[index].blocks[^1].text.len
+      oldSignature = filesSignature(state.messages[index].blocks[0])
       oldText = state.messages[index].blocks[0].text
       oldTitle = state.messages[index].blocks[0].title
       oldStatus = state.messages[index].blocks[0].stepStatus
@@ -1031,6 +1338,9 @@ when implModule:
         kind: ChatMessageInserted, message: state.messages[index],
         beforeMessageId: state.firstVisiblePermission()))
     elif index >= 0 and (state.messages[index].blocks[0].text != oldText or
+        filesSignature(state.messages[index].blocks[0]) != oldSignature or
+        state.messages[index].blocks.len != oldBlockCount or
+        state.messages[index].blocks[^1].text.len != oldLastLen or
         state.messages[index].blocks[0].stepStatus != oldStatus or
         state.messages[index].blocks[0].title != oldTitle):
       inc state.revision

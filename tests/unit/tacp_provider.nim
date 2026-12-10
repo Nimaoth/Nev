@@ -4,8 +4,10 @@ discard """
 """
 
 include ../../modules/agent_chat_acp
-import std/[sequtils, tempfiles, unittest]
+import std/[base64, sequtils, tempfiles, unittest]
 import misc/event
+
+const onePixelPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
 
 if paramCount() > 0 and paramStr(1) in [
     "--fake-acp-peer", "--fake-acp-live-peer", "--fake-acp-prompt-peer",
@@ -814,6 +816,55 @@ suite "ACP history replay":
     check replay.messages[0].blocks[0].startedAt == startedAt
     check replay.messages[0].blocks[0].finishedAt == finishedAt
 
+  test "tool steps carry a kind, subtitle and structured file edits":
+    const patch = "*** Begin Patch\n*** Update File: src/a.nim\n@@\n context\n-old one\n-old two\n" &
+      "+new one\n+new two\n+new three\n*** Add File: b.txt\n+x\n+y\n*** Delete File: gone.txt\n" &
+      "*** Update File: c.nim\n*** Move to: d.nim\n+z\n*** End Patch"
+    let (provider, _) = fixture(@[initWithLoad,
+      update("agent_thought_chunk", %*{"content": {"type": "text", "text": "Hmm"}}),
+      update("tool_call", %*{"toolCallId": "p", "title": "apply_patch", "status": "completed",
+        "rawInput": patch, "locations": [{"path": "src/a.nim", "line": 7}]}),
+      update("tool_call", %*{"toolCallId": "d", "title": "Edit", "kind": "edit", "status": "completed",
+        "content": [{"type": "diff", "path": "/w/x.nim", "oldText": "a\nb\nc\nd\n",
+          "newText": "a\nB\nc\nd\ne\n"},
+          {"type": "diff", "path": "/w/new.nim", "oldText": nil, "newText": "1\n2\n"}]}),
+      update("tool_call", %*{"toolCallId": "r", "title": "Read file", "kind": "read",
+        "status": "pending", "locations": [{"path": "/w/r.nim"}]}),
+      update("tool_call", %*{"toolCallId": "s", "title": "Run", "kind": "execute",
+        "status": "pending", "rawInput": {"command": "echo   hi\nthere"}}),
+      update("plan", %*{"entries": [{"content": "step", "status": "pending"}]}),
+      """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let result = waitFor(provider.loadSession(
+      AgentChatSessionRef(sessionId: "session", location: firstCwd)))
+    require result.isOk
+    let messages = result.value.messages
+    require messages.len == 6
+    check messages[0].blocks[0].stepKind == StepThink
+    let patchStep = messages[1].blocks[0]
+    check patchStep.stepKind == StepEdit
+    check patchStep.subtitle == "4 files"
+    require patchStep.files.len == 4
+    check (patchStep.files[0].path, patchStep.files[0].added, patchStep.files[0].removed,
+      patchStep.files[0].line) == ("src/a.nim", 3, 2, 7)
+    check (patchStep.files[1].path, patchStep.files[1].change, patchStep.files[1].added) ==
+      ("b.txt", FileAdded, 2)
+    check (patchStep.files[2].change, patchStep.files[2].added) == (FileDeleted, -1)
+    check (patchStep.files[3].path, patchStep.files[3].oldPath, patchStep.files[3].change) ==
+      ("d.nim", "c.nim", FileRenamed)
+    check patchStep.text.startsWith("Input:\n*** Begin Patch")
+    let diffStep = messages[2].blocks[0]
+    check diffStep.stepKind == StepEdit
+    check diffStep.subtitle == "2 files"
+    check (diffStep.files[0].added, diffStep.files[0].removed) == (2, 1)
+    check (diffStep.files[1].change, diffStep.files[1].added, diffStep.files[1].removed) ==
+      (FileAdded, 2, 0)
+    check messages[3].blocks[0].stepKind == StepRead
+    check messages[3].blocks[0].subtitle == "r.nim"
+    check messages[3].blocks[0].files[0].added == -1
+    check messages[4].blocks[0].stepKind == StepExecute
+    check messages[4].blocks[0].subtitle == "echo hi there"
+    check messages[5].blocks[0].stepKind == StepPlan
+
   test "replays ordered messages and patches tool calls before completing":
     let (provider, peer) = fixture(@[initWithLoad,
       update("user_message_chunk", %*{"content": {"type": "text", "text": "Question"}}),
@@ -882,7 +933,7 @@ suite "ACP history replay":
 
   test "plan updates replace the prior checklist and unsupported media is visible":
     let (provider, _) = fixture(@[initWithLoad,
-      update("user_message_chunk", %*{"content": {"type": "image", "data": "ignored"}}),
+      update("user_message_chunk", %*{"content": {"type": "image", "mimeType": "image/png", "data": onePixelPng}}),
       update("plan", %*{"entries": [{"content": "first", "status": "pending"}]}),
       update("plan", %*{"entries": [{"content": "second", "status": "completed"}]}),
       """{"jsonrpc":"2.0","id":2,"result":{}}"""])
@@ -890,8 +941,63 @@ suite "ACP history replay":
       AgentChatSessionRef(sessionId: "session", location: firstCwd)))
     require result.isOk
     require result.value.messages.len == 2
-    check result.value.messages[0].blocks[0].text == "[Image not displayed]"
+    check result.value.messages[0].blocks[0].kind == Image
+    check result.value.messages[0].blocks[0].owned.state == ImagePending
+    check result.value.messages[0].blocks[0].text == "image/png, 1x1"
     check result.value.messages[1].blocks[0].text == "[completed] second"
+
+  test "inline images are validated before decoding and release their budget":
+    let before = retainedImageBytes()
+    var image = newChatImage("image/png", onePixelPng)
+    check image.state == ImagePending
+    check (image.width, image.height) == (1, 1)
+    check retainedImageBytes() > before
+    image = nil
+    check retainedImageBytes() == before
+    check newChatImage("image/jpeg", onePixelPng).error.contains("does not match")
+    check newChatImage("image/png", "AAAA").error.contains("unsupported")
+    check newChatImage("image/png", "!!!").state == ImageFailed
+    check newChatImage("image/png", "").state == ImageFailed
+    check newChatImage("image/png", 'A'.repeat(MaxChatImageEncodedBytes * 2)).error.contains("larger")
+    var huge = decode(onePixelPng)
+    huge[19] = '\xFF'
+    huge[18] = '\xFF'
+    check newChatImage("image/png", encode(huge)).error.contains("dimensions")
+    check retainedImageBytes() == before
+
+  test "mixed content keeps order, bounds resources and flags unsupported types":
+    let (provider, _) = fixture(@[initWithLoad,
+      update("agent_message_chunk", %*{"messageId": "m", "content": {"type": "text", "text": "before "}}),
+      update("agent_message_chunk", %*{"messageId": "m", "content": {"type": "text", "text": "image"}}),
+      update("agent_message_chunk", %*{"messageId": "m", "content": {"type": "image",
+        "mimeType": "image/png", "data": onePixelPng, "uri": "file:///a.png"}}),
+      update("agent_message_chunk", %*{"messageId": "m", "content": {"type": "text", "text": "after"}}),
+      update("agent_message_chunk", %*{"messageId": "m", "content": {"type": "resource_link",
+        "uri": "file:///doc.pdf", "name": "doc.pdf", "mimeType": "application/pdf", "size": 2048}}),
+      update("agent_message_chunk", %*{"messageId": "m", "content": {"type": "resource",
+        "resource": {"uri": "file:///big.txt", "text": 'x'.repeat(20_000)}}}),
+      update("agent_message_chunk", %*{"messageId": "m", "content": {"type": "resource",
+        "resource": {"uri": "file:///b.bin", "blob": "AAAA"}}}),
+      update("agent_message_chunk", %*{"messageId": "m", "content": {"type": "audio",
+        "mimeType": "audio/wav", "data": "AAAA"}}),
+      update("agent_message_chunk", %*{"messageId": "m", "content": {"type": "video"}}),
+      """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let result = waitFor(provider.loadSession(
+      AgentChatSessionRef(sessionId: "session", location: firstCwd)))
+    require result.isOk
+    require result.value.messages.len == 1
+    let blocks = result.value.messages[0].blocks
+    require blocks.len == 8
+    check blocks[0].text == "before image"
+    check blocks[1].kind == Image
+    check blocks[1].text == "image/png, 1x1, file:///a.png"
+    check blocks[2].text == "after"
+    check blocks[3].text == "[Resource] doc.pdf\nfile:///doc.pdf\napplication/pdf, 2 KB"
+    check blocks[4].text.contains("[Truncated]")
+    check blocks[4].text.len < 17_000
+    check blocks[5].text.startsWith("[Embedded binary resource not displayed]")
+    check blocks[6].text == "[Audio not displayed: audio/wav]"
+    check blocks[7].text == "[Unsupported content: video]"
 
 suite "ACP live updates":
   test "stdio peer delivers unsolicited updates after loading":

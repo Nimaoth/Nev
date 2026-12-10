@@ -1294,7 +1294,7 @@ suite "Chat history":
       b.themeStyle(UiStyleIndexPanel).fillColor = rgba(0.4, 0.5, 0.6, 1)
       let history = ChatHistoryView.new()
       let message = ChatMessage(id: "reply", role: Assistant)
-      let content = ChatBlock(id: "thought", kind: Output,
+      let content = ChatBlock(id: "thought", kind: Output, stepStatus: StepPending,
         title: "Thinking\nacross multiple lines", text: "monospaced details")
       discard b.beginUiFrame(400, 300, UiInputSnapshot())
       b.layoutVertical:
@@ -1494,6 +1494,80 @@ suite "Chat history":
         check b.textPresent("Details")
         check shortWidth > 0 and shortWidth < longWidth
 
+  test "steps open while running, close when done and keep an explicit choice":
+    for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
+      var b = newBuilder(measureChatText)
+      b.backendType = backend
+      let history = ChatHistoryView.new()
+      history.setActivity(ChatActivityActive)
+      proc conversation(status: ChatStepStatus): seq[ChatMessage] =
+        @[ChatMessage(id: "prompt", role: User, blocks: @[ChatBlock(id: "q", text: "Question")]),
+          ChatMessage(id: "reply", role: Assistant, blocks: @[
+            ChatBlock(id: "tool", kind: Output, title: "Edit", subtitle: "a.nim",
+              stepKind: StepEdit, text: "Tool output", isThinking: true, stepStatus: status)])]
+      history.setMessages(conversation(StepPending))
+      b.historyFrame(history, height = 800)
+      check b.textPresent("Edit  /  a.nim")
+      check b.textPresent("Tool output")
+      history.setMessages(conversation(StepCompleted))
+      b.historyFrame(history, height = 800)
+      check b.textPresent("Edit  /  a.nim")
+      check not b.textPresent("Tool output")
+      var target = -1
+      for index in 0 ..< b.frame.nodes.len:
+        if b.nodeText(index).text == "Edit  /  a.nim".uiString:
+          target = index
+      require target >= 0
+      let mouse = b.absoluteNodePos(target) + b.frame.nodes[target].size * 0.5'f32
+      b.historyFrame(history, input = UiInputSnapshot(mouse: mouse,
+        mousePressed: {MouseLeft}, mouseDown: {MouseLeft}), height = 800)
+      b.historyFrame(history, input = UiInputSnapshot(mouse: mouse,
+        mouseReleased: {MouseLeft}), height = 800)
+      b.historyFrame(history, height = 800)
+      b.historyFrame(history, height = 800)
+      check b.textPresent("Tool output")
+      check history.updateMessage("reply", conversation(StepCompleted)[1])
+      b.historyFrame(history, height = 800)
+      check b.textPresent("Tool output")
+
+  test "file links show counts and only resolve inside the session directory":
+    var b = newBuilder(measureChatText)
+    let history = ChatHistoryView.new()
+    history.sessionIdentity.location = "C:\\Work\\proj"
+    let message = ChatMessage(id: "reply", role: Assistant)
+    let content = ChatBlock(id: "patch", kind: Output, stepStatus: StepPending, title: "apply_patch",
+      text: "raw patch", files: @[
+        ChatFileRef(path: "C:\\Work\\proj\\src\\a.nim", added: 3, removed: 1, line: 4),
+        ChatFileRef(path: "new.nim", change: FileAdded, added: 2, removed: 0)])
+    discard b.beginUiFrame(400, 300, UiInputSnapshot())
+    b.layoutVertical:
+      discard b.size(400, 300)
+      history.renderChatBlock(b, message, content, step = true)
+    b.endUiFrame()
+    check b.textPresent("src/a.nim")
+    var nameNode, plusNode = -1
+    for index in 0 ..< b.frame.nodes.len:
+      if DrawText in b.frame.nodes[index].flags:
+        if b.nodeText(index).text == "src/a.nim".uiString: nameNode = index
+        if b.nodeText(index).text == "+3".uiString: plusNode = index
+    require nameNode >= 0 and plusNode >= 0
+    check b.absoluteNodePos(plusNode).y == b.absoluteNodePos(nameNode).y
+    check b.absoluteNodePos(plusNode).x >=
+      b.absoluteNodePos(nameNode).x + b.frame.nodes[nameNode].size.x
+    check b.textPresent("+3")
+    check b.textPresent("-1")
+    check b.textPresent("new.nim")
+    check b.textPresent("new")
+    check b.textPresent("Details")
+    check not b.textPresent("raw patch")
+    check resolveFilePath("C:\\Work\\proj", "src\\..\\a.nim") == "C:/Work/proj/a.nim"
+    check resolveFilePath("/work/proj", "/work/proj/x/y.nim") == "/work/proj/x/y.nim"
+    check resolveFilePath("/work/proj", "../other/x.nim") == ""
+    check resolveFilePath("/work/proj", "/work/project/x.nim") == ""
+    check resolveFilePath("/work/proj", "https://example.com/x") == ""
+    check resolveFilePath("/work/proj", "file:///work/proj/x") == ""
+    check resolveFilePath("", "x.nim") == ""
+
   test "completed runs collapse into a summary with independently expandable steps":
     for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
       var b = newBuilder(measureChatText)
@@ -1515,7 +1589,8 @@ suite "Chat history":
       history.setMessages(messages)
       b.historyFrame(history, height = 800)
       check b.textPresent("Working: 4 steps")
-      check b.textPresent("First reasoning")
+      check b.textPresent("Tool output")
+      check not b.textPresent("First reasoning")
       history.setActivity(ChatActivityIdle)
       b.historyFrame(history, height = 800)
       check b.textPresent("Completed 4 steps")
@@ -2374,6 +2449,43 @@ suite "Chat history":
           check command.premultipliedAlpha
     check found
     check b.textPresent("Custom payload")
+
+  test "owned images upload lazily, render, and release their texture with the last reference":
+    let previousServices = gServices
+    gServices = Services()
+    let platformService = PlatformService()
+    gServices.addService(platformService)
+    var destroyed: seq[uint64]
+    let platform = Platform(backend: Backend.Gui)
+    platform.loadImageImpl = proc(self: Platform, data: string): LoadedImage =
+      LoadedImage(image: UiImageId(77), width: 1, height: 1)
+    platform.destroyImageImpl = proc(self: Platform, image: UiImageId) =
+      {.cast(gcsafe).}:
+        destroyed.add image.uint64
+    platformService.setPlatform(platform)
+    gServices.waitForServices()
+    defer: gServices = previousServices
+    let before = retainedImageBytes()
+    var image = newChatImage("image/png",
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
+    require image.state == ImagePending
+    block:
+      var b = newBuilder(measureChatText)
+      let history = ChatHistoryView.new()
+      history.setMessages(@[ChatMessage(role: Assistant, blocks: @[
+        ChatBlock(kind: Image, text: "Inline", owned: image)])])
+      b.historyFrame(history, 200)
+      check image.state == ImageLoaded
+      var found = false
+      for index in 0 ..< b.frame.nodes.len:
+        for command in b.nodeCustomCommands(index)[]:
+          found = found or (command.kind == CmdImage and command.imageId.uint64 == 77)
+      check found
+      check retainedImageBytes() == before + 4
+    image = nil
+    GC_fullCollect()
+    check destroyed == @[77'u64]
+    check retainedImageBytes() == before
 
   test "composer submits only through its provider callback and remains within the viewport":
     var b = newBuilder(measureChatText)

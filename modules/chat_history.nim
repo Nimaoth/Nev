@@ -1,7 +1,8 @@
 #use layout command_service text_editor_component input_handler markdown_renderer
-import std/[json, math, options, strutils, tables]
+import std/[base64, json, math, options, strutils, tables]
 from std/unicode import runeLen
-import service, view
+import service, view, platform
+from scripting_api import Backend
 import input_handler/input_handler
 from nuigi import UiBuilder, UiImageId, UiNodeId
 from nuigi/widgets/anchored_virtuallist import UiAnchoredVirtualListStorage, UiListViewportPosition
@@ -51,17 +52,52 @@ type
     cancelled*: bool
     formValues*: JsonNode
 
+  ChatImageState* = enum
+    ImagePending, ImageLoaded, ImageFailed
+
+  ChatImageObj = object
+    data: string ## Encoded bytes until the texture is created.
+    mimeType*: string
+    state*: ChatImageState
+    error*: string
+    image*: UiImageId ## Texture owned by this object; destroyed when the last reference drops.
+    width*, height*: int
+    accounted: int ## Bytes counted against the shared image budget.
+
+  ChatImage* = ref ChatImageObj
+    ## Inline image owned by its blocks. Copies of a block share it, and the texture is
+    ## released when the last snapshot or view referencing it goes away.
+
+  ChatStepKind* = enum
+    StepKindNone, StepRead, StepEdit, StepDelete, StepMove, StepSearch, StepExecute,
+    StepFetch, StepThink, StepSwitchMode, StepPlan, StepOther
+
+  ChatFileChange* = enum
+    FileChangeUnknown, FileModified, FileAdded, FileDeleted, FileRenamed
+
+  ChatFileRef* = object
+    ## A file a step read or changed. Agent supplied, so never fetched or opened implicitly.
+    path*: string ## Absolute, or relative to the session working directory.
+    oldPath*: string ## Previous location of a renamed file.
+    line*: int ## One-based first affected line; zero when unknown.
+    change*: ChatFileChange
+    added*, removed*: int ## Changed line counts; negative when unknown.
+
   ChatBlock* = object
     id*: string ## Stable within its message; generated when omitted.
     kind*: ChatBlockKind
     text*: string ## Body, image description, or custom-renderer payload.
     language*: string
     title*: string
+    subtitle*: string ## Short step detail (file, command, query) shown next to the title.
+    stepKind*: ChatStepKind ## Selects the step icon.
+    files*: seq[ChatFileRef] ## Structured file references shown as links in step details.
     initiallyCollapsed*: bool
     isThinking*: bool ## Reasoning or intermediate work grouped under the run summary.
     stepStatus*: ChatStepStatus
     startedAt*, finishedAt*: float64 ## Unix seconds; zero means unavailable.
     image*: UiImageId ## Borrowed texture; its owner must keep it alive while displayed.
+    owned*: ChatImage ## Owned inline image; takes precedence over `image` when set.
     imageWidth*, imageHeight*: float32
     premultipliedAlpha*: bool
     svgSource*: string ## Optional alternative to a borrowed image.
@@ -260,6 +296,34 @@ type
   ChatPromptAction* = proc(view: ChatHistoryView, messageIndex: int,
     message: ChatMessage) {.gcsafe, raises: [].}
     ## Called at the boundary immediately before the selected user prompt.
+
+const
+  MaxChatImageEncodedBytes* = 8 * 1024 * 1024
+  MaxChatImagePixels* = 16_000_000
+  MaxChatImageDimension* = 8192
+  MaxChatImageBudgetBytes* = 128 * 1024 * 1024 ## Encoded plus texture bytes of all live images.
+
+{.push rtl.}
+proc chatImageCreate(mimeType, base64Data: string): ChatImage
+proc chatImageRelease(image: var ChatImageObj)
+proc chatImageLoad(image: ChatImage)
+proc chatImageRetainedBytes(): int
+{.pop.}
+
+proc `=destroy`(image: var ChatImageObj) =
+  chatImageRelease(image)
+
+proc newChatImage*(mimeType, base64Data: string): ChatImage =
+  ## Validates the encoded image against the format, size, dimension and shared budget
+  ## limits without decoding it. A rejected image has state `ImageFailed` and an `error`.
+  chatImageCreate(mimeType, base64Data)
+
+proc load*(image: ChatImage) =
+  ## Decodes and uploads a pending image. Does nothing without a GPU backend.
+  chatImageLoad(image)
+
+proc retainedImageBytes*(): int =
+  chatImageRetainedBytes()
 
 proc compareIntegerToFloat(value: BiggestInt, bound: float64): int =
   let rounded = value.float64
@@ -755,8 +819,11 @@ when implModule:
     for message in self.messages & self.connectionInteractions:
       for content in message.blocks:
         let key = (message.id, content.id)
+        let rawKey = (message.id, content.id & "#raw")
         if self.expanded.hasKey(key):
           activeExpansion[key] = self.expanded[key]
+        if self.expanded.hasKey(rawKey):
+          activeExpansion[rawKey] = self.expanded[rawKey]
         if self.interactionDrafts.hasKey(key):
           activeDrafts[key] = self.interactionDrafts[key]
         if self.formDrafts.hasKey(key) and content.isForm:
@@ -796,6 +863,121 @@ when implModule:
       if message.id == messageId:
         return index
     -1
+
+  var gChatImageBytes: int
+
+  proc beUint(data: string, offset, count: int): int =
+    for i in 0 ..< count:
+      result = (result shl 8) or data[offset + i].ord
+
+  proc leUint(data: string, offset, count: int): int =
+    for i in countdown(count - 1, 0):
+      result = (result shl 8) or data[offset + i].ord
+
+  proc probeImage(data: string): tuple[mime: string, width, height: int] =
+    ## Reads the dimensions from the header of PNG, JPEG, GIF and BMP data only.
+    if data.len >= 24 and data.startsWith("\x89PNG\r\n\x1a\n") and data[12 .. 15] == "IHDR":
+      return ("image/png", data.beUint(16, 4), data.beUint(20, 4))
+    if data.len >= 10 and (data.startsWith("GIF87a") or data.startsWith("GIF89a")):
+      return ("image/gif", data.leUint(6, 2), data.leUint(8, 2))
+    if data.len >= 26 and data.startsWith("BM"):
+      let height = data.leUint(22, 4)
+      return ("image/bmp", data.leUint(18, 4), if height > 0x7fffffff: 0x100000000 - height else: height)
+    if data.len >= 4 and data.startsWith("\xFF\xD8"):
+      var i = 2
+      while i + 9 < data.len:
+        if data[i] != '\xFF':
+          break
+        let marker = data[i + 1].ord
+        if marker == 0xFF:
+          inc i
+        elif marker in 0xC0 .. 0xCF and marker notin [0xC4, 0xC8, 0xCC]:
+          return ("image/jpeg", data.beUint(i + 7, 2), data.beUint(i + 5, 2))
+        elif marker in 0xD0 .. 0xD9 or marker == 0x01:
+          i += 2
+        else:
+          i += 2 + data.beUint(i + 2, 2)
+
+  proc chatImageCreate(mimeType, base64Data: string): ChatImage =
+    result = ChatImage(mimeType: mimeType.toLowerAscii(), state: ImageFailed)
+    if base64Data.len == 0:
+      result.error = "no image data"
+      return
+    if base64Data.len > MaxChatImageEncodedBytes div 3 * 4 + 8:
+      result.error = "image is larger than " & $(MaxChatImageEncodedBytes div (1024 * 1024)) & " MB"
+      return
+    var bytes: string
+    try:
+      bytes = decode(base64Data)
+    except ValueError:
+      result.error = "invalid base64 data"
+      return
+    let probe = probeImage(bytes)
+    if probe.mime.len == 0:
+      result.error = "unsupported image format (PNG, JPEG, GIF and BMP are supported)"
+      return
+    if result.mimeType == "image/jpg":
+      result.mimeType = "image/jpeg"
+    if result.mimeType != probe.mime:
+      result.error = "image data does not match " & mimeType
+      return
+    if probe.width <= 0 or probe.height <= 0 or probe.width > MaxChatImageDimension or
+        probe.height > MaxChatImageDimension or probe.width * probe.height > MaxChatImagePixels:
+      result.error = "image dimensions " & $probe.width & "x" & $probe.height & " are not supported"
+      return
+    let cost = bytes.len + probe.width * probe.height * 4
+    if gChatImageBytes + cost > MaxChatImageBudgetBytes:
+      result.error = "image memory budget exhausted"
+      return
+    gChatImageBytes += cost
+    result.data = move(bytes)
+    result.state = ImagePending
+    result.width = probe.width
+    result.height = probe.height
+    result.accounted = cost
+
+  proc chatImageRelease(image: var ChatImageObj) =
+    gChatImageBytes -= image.accounted
+    image.accounted = 0
+    if image.image.uint64 != 0:
+      let service = getService(PlatformService)
+      if service.isSome and service.get.platform != nil:
+        service.get.platform.destroyImage(image.image)
+      image.image = UiImageId(0)
+
+  proc chatImageLoad(image: ChatImage) =
+    if image == nil or image.state != ImagePending:
+      return
+    let service = getService(PlatformService)
+    if service.isNone or service.get.platform == nil:
+      return
+    let platform = service.get.platform
+    if platform.backend != Backend.Gui or platform.loadImageImpl == nil:
+      return
+    let loaded = platform.loadImage(image.data)
+    if loaded.image.uint64 == 0:
+      image.state = ImageFailed
+      image.error = "the image could not be decoded"
+    elif loaded.width <= 0 or loaded.height <= 0 or loaded.width > MaxChatImageDimension or
+        loaded.height > MaxChatImageDimension or loaded.width * loaded.height > MaxChatImagePixels:
+      platform.destroyImage(loaded.image)
+      image.state = ImageFailed
+      image.error = "decoded image dimensions are not supported"
+    else:
+      image.image = loaded.image
+      image.width = loaded.width
+      image.height = loaded.height
+      image.state = ImageLoaded
+      let cost = loaded.width * loaded.height * 4
+      gChatImageBytes += cost - image.accounted
+      image.accounted = cost
+    image.data = ""
+    if image.state == ImageFailed:
+      gChatImageBytes -= image.accounted
+      image.accounted = 0
+
+  proc chatImageRetainedBytes(): int =
+    gChatImageBytes
 
   proc findBlock(message: ChatMessage, blockId: string): int =
     prof("chatHistory.findBlock")
@@ -1092,19 +1274,31 @@ when implModule:
     if b.backendType == UiBackendType.Terminal:
       b.chatText("[Image: " & content.text & "]", UiStyleIndexMutedText)
       return
+    var texture = content.image
+    var imageWidth = content.imageWidth
+    var imageHeight = content.imageHeight
+    if content.owned != nil:
+      content.owned.load()
+      texture = content.owned.image
+      imageWidth = content.owned.width.float32
+      imageHeight = content.owned.height.float32
+      if content.owned.state == ImageFailed:
+        b.chatText("[Image unavailable: " & content.owned.error & "]", UiStyleIndexErrorText)
+        b.chatText(content.text, UiStyleIndexMutedText)
+        return
     let style = b.nodeStyle(b.currentNode)
     let available = max(1.0'f32, b.currentNode.size.x - style.paddingX * 2)
-    if content.imageWidth <= 0 or content.imageHeight <= 0:
+    if imageWidth <= 0 or imageHeight <= 0:
       b.chatText("Image unavailable: invalid dimensions", UiStyleIndexErrorText)
       return
-    let w = min(available, content.imageWidth)
-    let h = w * content.imageHeight / content.imageWidth
+    let w = min(available, imageWidth)
+    let h = w * imageHeight / imageWidth
     b.node:
-      if content.image.uint64 != 0:
+      if texture.uint64 != 0:
         discard b.size(w, h)
         var commands = b.frame.arena[].allocArray(1, UiRenderCommand)
         commands[0] = UiRenderCommand(
-          kind: CmdImage, imageId: content.image,
+          kind: CmdImage, imageId: texture,
           size: nuiMath.vec2(w, h), uv1: nuiMath.vec2(1, 1),
           color: rgba(1, 1, 1, 1), premultipliedAlpha: content.premultipliedAlpha)
         discard b.customRenderCommands(commands)
@@ -1413,8 +1607,57 @@ when implModule:
       self.lastTimerSecond = second
       self.markDirty()
 
+  const
+    SvgOpen = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">"
+    SvgStroke = "<path fill=\"none\" stroke=\"white\" stroke-width=\"2\" " &
+      "stroke-linecap=\"round\" stroke-linejoin=\"round\" d=\""
+
+  proc stepIconSvg(kind: ChatStepKind): string =
+    case kind
+    of StepKindNone: ""
+    of StepRead:
+      SvgOpen & SvgStroke & "M6 3 H14 L19 8 V21 H6 Z M14 3 V8 H19 M9 13 H16 M9 17 H16\"/></svg>"
+    of StepEdit:
+      SvgOpen & SvgStroke & "M4 20 L5 15 L16 4 L20 8 L9 19 Z M13 7 L17 11\"/></svg>"
+    of StepDelete:
+      SvgOpen & SvgStroke & "M5 7 H19 M9 7 V4 H15 V7 M7 7 L8 20 H16 L17 7\"/></svg>"
+    of StepMove:
+      SvgOpen & SvgStroke & "M4 12 H20 M13 5 L20 12 L13 19\"/></svg>"
+    of StepSearch:
+      SvgOpen & "<circle cx=\"10\" cy=\"10\" r=\"6\" fill=\"none\" stroke=\"white\" " &
+        "stroke-width=\"2\"/>" & SvgStroke & "M15 15 L20 20\"/></svg>"
+    of StepExecute:
+      SvgOpen & SvgStroke & "M4 6 L10 12 L4 18 M12 19 H20\"/></svg>"
+    of StepFetch:
+      SvgOpen & SvgStroke & "M12 4 V15 M7 10 L12 15 L17 10 M5 20 H19\"/></svg>"
+    of StepThink:
+      SvgOpen & "<circle cx=\"5\" cy=\"12\" r=\"2\" fill=\"white\"/>" &
+        "<circle cx=\"12\" cy=\"12\" r=\"2\" fill=\"white\"/>" &
+        "<circle cx=\"19\" cy=\"12\" r=\"2\" fill=\"white\"/></svg>"
+    of StepSwitchMode:
+      SvgOpen & SvgStroke & "M4 8 H20 M16 4 L20 8 L16 12 M20 16 H4 M8 12 L4 16 L8 20\"/></svg>"
+    of StepPlan:
+      SvgOpen & SvgStroke & "M9 6 H20 M9 12 H20 M9 18 H20 M4 6 H5 M4 12 H5 M4 18 H5\"/></svg>"
+    of StepOther:
+      SvgOpen & "<circle cx=\"12\" cy=\"12\" r=\"4\" fill=\"white\"/></svg>"
+
+  proc stepIconFallback(kind: ChatStepKind): string =
+    case kind
+    of StepKindNone: ""
+    of StepRead: "▤"
+    of StepEdit: "✎"
+    of StepDelete: "✕"
+    of StepMove: "→"
+    of StepSearch: "?"
+    of StepExecute: ">"
+    of StepFetch: "↓"
+    of StepThink: "…"
+    of StepSwitchMode: "⇄"
+    of StepPlan: "≡"
+    of StepOther: "•"
+
   proc chatDisclosure(b: var UiBuilder, label: string, expanded: var bool,
-      thinking = false, status = StepUnknown, elapsed = "") =
+      thinking = false, status = StepUnknown, elapsed = "", icon = StepKindNone) =
     b.layoutHorizontal:
       discard b.fillX().fitY().backendGap(4).noChildHover()
         .flexLayout().flexDirection(FlexDirectionRow).alignItems(FlexAlignCenter)
@@ -1452,6 +1695,15 @@ when implModule:
         else:
           discard b.size(14, 14)
             .deferBuild(buildChatChevron, int(expanded))
+      if icon != StepKindNone:
+        b.node:
+          b.debugName("chat-step-icon")
+          discard b.semanticHidden().flex(0, 0).textStyleIndex(int(UiStyleIndexDefaultText))
+          if thinking:
+            discard b.textColor(titleColor)
+          if b.backendType == UiBackendType.Terminal or
+              not b.svg(stepIconSvg(icon), 14, 14, titleColor):
+            discard b.fit().text(stepIconFallback(icon))
       b.node:
         discard b.fitY().flex(1, 1, 0).textStyleIndex(int(titleStyle)).wrapText()
         if thinking:
@@ -1466,6 +1718,139 @@ when implModule:
         expanded = not expanded
       discard b.applySemanticExpanded(id, expanded, activate = true)
       discard b.focusHighlight()
+
+  proc lexicalPath(path: string): string =
+    ## Normalizes `.`/`..` segments without touching the file system; empty if it leaves the root.
+    var text = path.replace('\\', '/')
+    var prefix = ""
+    if text.len >= 2 and text[1] == ':' and text[0].isAlphaAscii:
+      prefix = text[0 .. 1]
+      text = text[2 .. ^1]
+    var parts: seq[string]
+    for part in text.split('/'):
+      case part
+      of "", ".":
+        discard
+      of "..":
+        if parts.len == 0:
+          return ""
+        parts.setLen(parts.high)
+      else:
+        parts.add part
+    prefix & (if text.startsWith("/"): "/" else: "") & parts.join("/")
+
+  proc resolveFilePath*(location, path: string): string =
+    ## Resolves an agent supplied path against the session directory. Returns an empty string
+    ## for other URI schemes, traversal, or paths outside the session directory.
+    if path.len == 0 or location.len == 0 or "://" in path or '\0' in path:
+      return ""
+    let absolute = path.startsWith("/") or path.startsWith("\\") or
+      (path.len >= 3 and path[1] == ':' and path[0].isAlphaAscii and path[2] in {'/', '\\'})
+    let root = lexicalPath(location)
+    let resolved = lexicalPath(if absolute: path else: location & "/" & path)
+    if root.len == 0 or resolved.len == 0:
+      return ""
+    let prefix = if root.endsWith("/"): root else: root & "/"
+    when defined(windows):
+      if resolved.toLowerAscii() != root.toLowerAscii() and
+          not resolved.toLowerAscii().startsWith(prefix.toLowerAscii()):
+        return ""
+    else:
+      if resolved != root and not resolved.startsWith(prefix):
+        return ""
+    resolved
+
+  proc fileDisplayName(location, path: string): string =
+    let resolved = resolveFilePath(location, path)
+    let root = lexicalPath(location)
+    if resolved.len > root.len + 1 and root.len > 0:
+      return resolved[root.len + 1 .. ^1]
+    path
+
+  proc openStepFile(self: ChatHistoryView, file: ChatFileRef) =
+    let path = resolveFilePath(self.sessionIdentity.location, file.path)
+    if path.len == 0:
+      log lvlWarn, "Refusing to open file outside the session directory: ", file.path
+      self.chatHistorySetPresentationStatus(self.presentationStatus,
+        "Cannot open a file outside the session directory.")
+      return
+    let layout = getServiceChecked(LayoutService)
+    let editor = layout.openFile(path)
+    if editor.isNone:
+      self.chatHistorySetPresentationStatus(self.presentationStatus, "Could not open " & path)
+      return
+    if file.line > 0:
+      let textEditor = editor.get.getTextEditorComponent()
+      if textEditor.isSome:
+        let target = point(file.line - 1, 0)
+        textEditor.get.setTargetSelection(target...target)
+        textEditor.get.centerCursor(target)
+
+  proc renderStepFiles(self: ChatHistoryView, b: var UiBuilder, content: ChatBlock) =
+    for index, file in content.files:
+      b.pushId("file-" & $index)
+      defer: b.popId()
+      b.layoutHorizontal:
+        b.debugName("chat-file-link")
+        discard b.fillX().fitY().backendGap(6).noChildHover()
+          .flexLayout().flexDirection(FlexDirectionRow).alignItems(FlexAlignCenter)
+          .alignContent(FlexContentStart)
+          .focusable({FocusTabStop, FocusActivatable}).semanticRole(SemanticButton)
+          .semanticLabel("Open " & file.path)
+        let hovered = b.wasHovered(includeChildren = true)
+        var linkColor = b.themeTextStyle(UiStyleIndexInfoText).textColor
+        if not hovered:
+          linkColor.a *= 0.85'f32
+        b.node:
+          discard b.fit().flex(0, 1).textStyleIndex(int(UiStyleIndexInfoText))
+            .textColor(linkColor)
+            .text(fileDisplayName(self.sessionIdentity.location, file.path))
+        let change = case file.change
+          of FileAdded: "new"
+          of FileDeleted: "deleted"
+          of FileRenamed: "renamed"
+          else: ""
+        if change.len > 0:
+          b.node:
+            discard b.fit().flex(0, 0).textStyleIndex(int(UiStyleIndexMutedText)).text(change)
+        if file.added >= 0:
+          b.node:
+            discard b.fit().flex(0, 0).textStyleIndex(int(UiStyleIndexTerminalAnsiGreenText))
+              .text("+" & $file.added)
+        if file.removed >= 0:
+          b.node:
+            discard b.fit().flex(0, 0).textStyleIndex(int(UiStyleIndexTerminalAnsiRedText))
+              .text("-" & $file.removed)
+        if b.wasClicked() or b.wasFocusActivated():
+          b.requestFocus()
+          let target = file
+          b.enqueueNextFrame(proc() = self.openStepFile(target))
+        discard b.focusHighlight()
+
+  proc relayoutRows(self: ChatHistoryView, b: var UiBuilder) =
+    ## Row heights are cached, so a disclosure toggled inside a row must remeasure the rows.
+    b.enqueueNextFrame(proc() =
+      let anchor = self.captureViewport()
+      self.rebuildRows(anchor))
+
+  proc renderStepBody(self: ChatHistoryView, b: var UiBuilder, message: ChatMessage,
+      content: ChatBlock) =
+    let style = if content.kind == Output: UiStyleIndexMutedText else: UiStyleIndexDefaultText
+    if content.files.len == 0:
+      b.chatText(content.text, style, mono = true)
+      return
+    self.renderStepFiles(b, content)
+    if content.text.len > 0:
+      let key = (message.id, content.id & "#raw")
+      var open = self.expanded.getOrDefault(key, false)
+      let before = open
+      b.chatDisclosure("Details", open)
+      if open:
+        b.chatText(content.text, style, mono = true)
+      if open != before:
+        self.expanded[key] = open
+        self.relayoutRows(b)
+        self.markDirty()
 
   proc renderChatBlock(self: ChatHistoryView, b: var UiBuilder,
       message: ChatMessage, content: ChatBlock, step = false) =
@@ -1482,14 +1867,15 @@ when implModule:
       var details = content
       details.isThinking = false
       let key = (message.id, content.id)
-      var expanded = self.expanded.getOrDefault(key, not content.initiallyCollapsed)
+      var expanded = self.expanded.getOrDefault(key, status == StepPending)
       let before = expanded
       b.chatDisclosure(if content.title.len > 0: content.title else: "Update",
-        expanded, thinking = true, status = status, elapsed = elapsed)
+        expanded, thinking = true, status = status, elapsed = elapsed, icon = content.stepKind)
       if expanded:
         self.renderChatBlock(b, message, details)
       if expanded != before:
         self.expanded[key] = expanded
+        self.relayoutRows(b)
         self.markDirty()
       return
     case content.kind
@@ -1509,11 +1895,15 @@ when implModule:
         let label = if content.title.len > 0: content.title
           elif content.kind == Code: "Code" else: "Output"
         let key = (message.id, content.id)
-        var expanded = self.expanded.getOrDefault(key, not content.initiallyCollapsed)
+        # A step is open while it runs and closes itself when done; an explicit toggle wins.
+        let automatic = if step: status == StepPending else: not content.initiallyCollapsed
+        var expanded = self.expanded.getOrDefault(key, automatic)
         let before = expanded
         b.chatDisclosure(label &
+          (if content.subtitle.len > 0: "  /  " & content.subtitle else: "") &
           (if content.language.len > 0: "  /  " & content.language else: ""), expanded,
-          thinking = step or content.isThinking, status = status, elapsed = elapsed)
+          thinking = step or content.isThinking, status = status, elapsed = elapsed,
+          icon = content.stepKind)
         if expanded:
           if step or content.isThinking:
             b.layoutHorizontal:
@@ -1533,15 +1923,14 @@ when implModule:
                 background.b *= 0.9'f32
                 discard b.fillX().fitY().fillBackground().backgroundColor(background)
                   .backendPadding(8, 0)
-                b.chatText(content.text,
-                  if content.kind == Output: UiStyleIndexMutedText else: UiStyleIndexDefaultText,
-                  mono = true)
+                self.renderStepBody(b, message, content)
           else:
             b.chatText(content.text,
               if content.kind == Output: UiStyleIndexMutedText else: UiStyleIndexDefaultText,
               mono = true)
         if expanded != before:
           self.expanded[key] = expanded
+          self.relayoutRows(b)
           self.markDirty()
     of Image:
       b.renderImage(content)
