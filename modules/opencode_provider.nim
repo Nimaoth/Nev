@@ -347,7 +347,7 @@ proc parseOpenCodeActivity(body, sessionId: string): Result[ChatActivity, AgentC
     openCodeError[ChatActivity]("invalid-json",
       "OpenCode returned invalid session activity JSON.")
 
-when implModule and not defined(emscripten) and false:
+when implModule and not defined(emscripten) and defined(nevOpencodeProvider):
   import std/[base64, os]
   when defined(windows) and defined(clang):
     {.passC: "-DBR_MSC=0".}
