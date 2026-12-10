@@ -172,7 +172,27 @@ type
   ChatPromptHistory* = ref object
     prompts*: seq[string]
 
-  ChatPromptSubmitted* = proc(view: ChatHistoryView, prompt: string)
+  ChatPromptBlockKind* = enum
+    PromptText, PromptImage, PromptFile
+
+  ChatPromptBlock* = object
+    kind*: ChatPromptBlockKind
+    text*: string ## PromptText body.
+    name*: string ## Display name (file name).
+    path*: string ## Absolute path of the source file; may be empty.
+    mimeType*: string
+    data*: string ## Raw image bytes, kept only until the prompt is sent.
+    sizeBytes*: int
+    width*, height*: int ## Image dimensions.
+
+  ChatPrompt* = object
+    ## Provider-independent prompt: text first, then attachments in order.
+    blocks*: seq[ChatPromptBlock]
+
+  ChatAttachmentPolicy* = object
+    allowImages*, allowFiles*: bool
+
+  ChatPromptSubmitted* = proc(view: ChatHistoryView, prompt: ChatPrompt)
     {.gcsafe, raises: [].}
 
   ChatSessionSelected* = proc(view: ChatHistoryView, sessionId: string)
@@ -237,6 +257,8 @@ type
     restoreViewport: bool
     savedViewport: UiListViewportPosition
     draft: string
+    attachments: seq[ChatPromptBlock]
+    attachmentPolicy: ChatAttachmentPolicy
     promptHistory: ChatPromptHistory
     historyEntries: seq[string]
     historyIndex: int
@@ -306,6 +328,9 @@ type
     ## Called at the boundary immediately before the selected user prompt.
 
 const
+  MaxPromptAttachments* = 10
+  MaxPromptFileBytes* = 20 * 1024 * 1024
+  MaxPromptAttachmentBytes* = 30 * 1024 * 1024 ## Total bytes of all attachments.
   MaxChatImageEncodedBytes* = 8 * 1024 * 1024
   MaxChatImagePixels* = 16_000_000
   MaxChatImageDimension* = 8192
@@ -332,6 +357,40 @@ proc load*(image: ChatImage) =
 
 proc retainedImageBytes*(): int =
   chatImageRetainedBytes()
+
+proc textPrompt*(text: string): ChatPrompt =
+  ## One-block text prompt; empty text yields an empty prompt.
+  if text.len > 0:
+    result.blocks.add ChatPromptBlock(kind: PromptText, text: text)
+
+proc hasImages*(prompt: ChatPrompt): bool =
+  for item in prompt.blocks:
+    if item.kind == PromptImage:
+      return true
+
+proc hasAttachments*(prompt: ChatPrompt): bool =
+  for item in prompt.blocks:
+    if item.kind != PromptText:
+      return true
+
+proc isEmpty*(prompt: ChatPrompt): bool =
+  for item in prompt.blocks:
+    if item.kind != PromptText or item.text.strip.len > 0:
+      return false
+  true
+
+proc plainText*(prompt: ChatPrompt): string =
+  ## Text blocks joined by newlines; file blocks become `@path` references.
+  ## Images have no text form and are skipped.
+  for item in prompt.blocks:
+    let part = case item.kind
+      of PromptText: item.text
+      of PromptFile: "@" & (if item.path.len > 0: item.path else: item.name)
+      of PromptImage: ""
+    if part.len > 0:
+      if result.len > 0:
+        result.add '\n'
+      result.add part
 
 proc compareIntegerToFloat(value: BiggestInt, bound: float64): int =
   let rounded = value.float64
@@ -467,6 +526,11 @@ proc chatHistorySetSessionProviders(self: ChatHistoryView, providers: seq[ChatSe
 proc chatHistorySetStoppedSessionProviders(self: ChatHistoryView, providers: seq[ChatSessionProvider])
 proc chatHistorySetSessionCreationStatus(self: ChatHistoryView, creating: bool, error: string)
 proc chatHistorySetPromptHistory(self: ChatHistoryView, history: ChatPromptHistory)
+proc chatHistorySetAttachmentPolicy(self: ChatHistoryView, policy: ChatAttachmentPolicy)
+proc chatHistoryAddAttachment(self: ChatHistoryView, path: string): string
+proc chatHistoryRemoveAttachment(self: ChatHistoryView, index: int)
+proc chatHistoryRestorePrompt(self: ChatHistoryView, prompt: ChatPrompt)
+proc chatHistoryAttachmentCount(self: ChatHistoryView): int
 {.pop.}
 
 proc new*(_: typedesc[ChatHistoryView]): ChatHistoryView =
@@ -562,8 +626,28 @@ proc setCommands*(self: ChatHistoryView, commands: seq[ChatCommand]) =
 proc setPromptHistory*(self: ChatHistoryView, history: ChatPromptHistory) =
   chatHistorySetPromptHistory(self, history)
 
+proc setAttachmentPolicy*(self: ChatHistoryView, policy: ChatAttachmentPolicy) =
+  ## Selects which attachment types the composer accepts; none by default.
+  chatHistorySetAttachmentPolicy(self, policy)
+
+proc addAttachment*(self: ChatHistoryView, path: string): string =
+  ## Validates and attaches a local file. Returns an error message, or "" on success.
+  ## Failures never alter the draft.
+  chatHistoryAddAttachment(self, path)
+
+proc removeAttachment*(self: ChatHistoryView, index: int) =
+  chatHistoryRemoveAttachment(self, index)
+
+proc attachmentCount*(self: ChatHistoryView): int =
+  chatHistoryAttachmentCount(self)
+
+proc restorePrompt*(self: ChatHistoryView, prompt: ChatPrompt) =
+  ## Puts a prompt whose submission failed back into the composer. The text is only
+  ## restored if the draft is still empty; attachments are re-added unless duplicated.
+  chatHistoryRestorePrompt(self, prompt)
+
 when implModule:
-  import std/[json, options, sets, strutils, tables, times]
+  import std/[json, options, os, sets, strutils, tables, times]
   import misc/[custom_logger, id, jsonex, myjsonutils]
   import nuigi/debug/profiler
   import layout/[layout, layouts], command_service, config_provider, platform, view_panel
@@ -2142,6 +2226,7 @@ when implModule:
     result.onSessionCreateRequested = self.onSessionCreateRequested
     result.onSessionCreateCancelled = self.onSessionCreateCancelled
     result.onPromptSubmitted = self.onPromptSubmitted
+    result.attachmentPolicy = self.attachmentPolicy
     result.onSessionSelected = self.onSessionSelected
     result.onCancelRequested = self.onCancelRequested
     result.onModelSelected = self.onModelSelected
@@ -2170,6 +2255,95 @@ when implModule:
     self.historyEntries.setLen(0)
     self.historyDraft.setLen(0)
     self.historyIndex = 0
+    self.markDirty()
+
+  proc chatHistorySetAttachmentPolicy(self: ChatHistoryView, policy: ChatAttachmentPolicy) =
+    if self.attachmentPolicy == policy:
+      return
+    self.attachmentPolicy = policy
+    self.markDirty()
+
+  proc chatHistoryAttachmentCount(self: ChatHistoryView): int =
+    self.attachments.len
+
+  proc chatHistoryRemoveAttachment(self: ChatHistoryView, index: int) =
+    if index in 0 ..< self.attachments.len:
+      self.attachments.delete index
+      self.markDirty()
+
+  proc attachmentBytes(self: ChatHistoryView): int =
+    for item in self.attachments:
+      result += item.sizeBytes
+
+  proc chatHistoryAddAttachment(self: ChatHistoryView, path: string): string =
+    if not self.attachmentPolicy.allowImages and not self.attachmentPolicy.allowFiles:
+      return "This agent does not accept attachments."
+    var absolute = path
+    var size = 0
+    try:
+      absolute = absolutePath(path)
+      if not fileExists(absolute):
+        return "Only regular files can be attached: " & path
+      size = int(getFileSize(absolute))
+    except CatchableError as error:
+      return "Cannot attach " & path & ": " & error.msg
+    for item in self.attachments:
+      if item.path == absolute:
+        return "Already attached: " & item.name
+    if self.attachments.len >= MaxPromptAttachments:
+      return "At most " & $MaxPromptAttachments & " attachments are allowed."
+    let name = extractFilename(absolute)
+    if size > MaxPromptFileBytes:
+      return name & " is larger than " & $(MaxPromptFileBytes div (1024 * 1024)) & " MB."
+    if self.attachmentBytes() + size > MaxPromptAttachmentBytes:
+      return "Attachments exceed " & $(MaxPromptAttachmentBytes div (1024 * 1024)) & " MB in total."
+    var data: string
+    try:
+      data = readFile(absolute)
+    except CatchableError as error:
+      return "Cannot read " & name & ": " & error.msg
+    let probe = probeImage(data)
+    if probe.mime.len > 0:
+      if not self.attachmentPolicy.allowImages:
+        return "This agent does not accept images."
+      if size > MaxChatImageEncodedBytes:
+        return name & " is larger than " & $(MaxChatImageEncodedBytes div (1024 * 1024)) & " MB."
+      if probe.width <= 0 or probe.height <= 0 or probe.width > MaxChatImageDimension or
+          probe.height > MaxChatImageDimension or probe.width * probe.height > MaxChatImagePixels:
+        return name & ": image dimensions " & $probe.width & "x" & $probe.height &
+          " are not supported."
+      self.attachments.add ChatPromptBlock(kind: PromptImage, name: name, path: absolute,
+        mimeType: probe.mime, data: move(data), sizeBytes: size,
+        width: probe.width, height: probe.height)
+    else:
+      if not self.attachmentPolicy.allowFiles:
+        return "This agent does not accept files."
+      self.attachments.add ChatPromptBlock(kind: PromptFile, name: name, path: absolute,
+        sizeBytes: size)
+    self.markDirty()
+    ""
+
+  proc chatHistoryRestorePrompt(self: ChatHistoryView, prompt: ChatPrompt) =
+    var text: string
+    for item in prompt.blocks:
+      case item.kind
+      of PromptText:
+        if text.len > 0:
+          text.add '\n'
+        text.add item.text
+      else:
+        var duplicate = false
+        for existing in self.attachments:
+          if existing.path.len > 0 and existing.path == item.path:
+            duplicate = true
+            break
+        if not duplicate:
+          self.attachments.add item
+    if self.draft.len == 0 and text.len > 0:
+      self.draft = text
+      if self.promptStorage != nil:
+        self.promptStorage.cursorPos = self.draft.len
+        self.promptStorage.selectionActive = false
     self.markDirty()
 
   proc navigatePromptHistory(self: ChatHistoryView, older: bool) =
@@ -2216,17 +2390,20 @@ when implModule:
 
   proc submitPrompt(self: ChatHistoryView, b: var UiBuilder) =
     let value = self.draft.strip
-    if value.len == 0:
+    if value.len == 0 and self.attachments.len == 0:
       return
     if self.onPromptSubmitted != nil:
       let callback = self.onPromptSubmitted
-      if self.promptHistory != nil:
+      var prompt = textPrompt(value)
+      prompt.blocks.add self.attachments
+      if self.promptHistory != nil and value.len > 0:
         self.promptHistory.prompts.add value
       self.historyEntries.setLen(0)
       self.historyDraft.setLen(0)
       self.draft.setLen(0)
+      self.attachments.setLen(0)
       self.markDirty()
-      b.enqueueNextFrame(proc() = callback(self, value))
+      b.enqueueNextFrame(proc() = callback(self, prompt))
     else:
       log lvlError, "Cannot submit chat prompt without a provider callback"
 
@@ -2543,6 +2720,31 @@ when implModule:
         self.markDirty()
     b.popId()
 
+  proc handleExternalDrop(self: ChatHistoryView, b: var UiBuilder) =
+    ## Makes the whole chat a target for files dragged in from the OS. A drop over
+    ## the chat is always claimed so it is not opened as an editor file.
+    if not b.beginDrop(includeChildren = true):
+      return
+    let external = b.externalDragData()
+    if external == nil:
+      return
+    let allowed = self.onPromptSubmitted != nil and
+      (self.attachmentPolicy.allowImages or self.attachmentPolicy.allowFiles)
+    if allowed:
+      discard b.borderWidth(2).borderColor(b.themeStyle(UiStyleIndexAccent)[].fillColor)
+    if b.endDrop(allowed):
+      var errors: seq[string]
+      for path in external.files:
+        let error = self.chatHistoryAddAttachment(path)
+        if error.len > 0:
+          errors.add error
+      if errors.len > 0:
+        self.notice = errors.join(" ")
+      self.markDirty()
+    elif b.dragReleased():
+      self.notice = "This agent does not accept attachments."
+      self.markDirty()
+
   proc buildChatContent(self: ChatHistoryView, b: var UiBuilder) =
     prof("chatHistory.buildContent")
     if self.hoveredGuide != self.hoveredGuideNext:
@@ -2561,6 +2763,7 @@ when implModule:
       self.commandFollowSelection = true
     b.node("chat-history-body"):
       discard b.fill().flexLayout().flexDirection(FlexDirectionColumn).backendGap(4)
+      self.handleExternalDrop(b)
       var interactionOverlay = -1
       var commandOverlay = -1
       b.node("chat-history-list"):
@@ -2616,6 +2819,30 @@ when implModule:
               .backendPadding(0)
               .maskChildren()
       b.layoutVertical("chat-composer"):
+        if self.attachments.len > 0:
+          b.node("chat-attachments"):
+            discard b.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow)
+              .flexWrap(FlexWrap).backendGap(4, 2).alignItems(FlexAlignCenter)
+            var removeIndex = -1
+            for index, item in self.attachments:
+              b.pushId(index.uint64)
+              defer: b.popId()
+              b.node("chat-attachment"):
+                discard b.fit().flex(0, 0).flexLayout().flexDirection(FlexDirectionRow)
+                  .backendGap(4).alignItems(FlexAlignCenter)
+                let kb = max(1, (item.sizeBytes + 1023) div 1024)
+                b.node:
+                  discard b.fit().flex(0, 0).textStyleIndex(int(UiStyleIndexMutedText))
+                    .text((if item.kind == PromptImage: "[image] " else: "[file] ") &
+                      item.name & " (" & $kb & " KB)")
+                let removeNode = b.nodes.len
+                if b.button("x"):
+                  removeIndex = index
+                b.withParent(removeNode):
+                  discard b.semanticLabel("Remove " & item.name)
+            if removeIndex >= 0:
+              self.attachments.delete removeIndex
+              self.markDirty()
         self.chatInputPanel(b)
         discard b.backendGap(4).backendPadding(8, 0)
         if self.selectionReference.len > 0 and b.button("Add selection"):
@@ -3063,6 +3290,14 @@ when implModule:
       view.onSessionsRequested(view, false)
     view.markDirty()
     getServiceChecked(LayoutService).showView(view, focus = true)
+
+  proc chatHistoryAttachFile(path: string) =
+    let view = getChatHistoryView()
+    let error = view.chatHistoryAddAttachment(path)
+    if error.len > 0:
+      log lvlWarn, error
+      view.notice = error
+      view.markDirty()
 
   include generated/chat_history_commands
 

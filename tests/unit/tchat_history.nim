@@ -4,7 +4,7 @@ discard """
 """
 
 include ../../modules/chat_history
-import std/[math, unittest]
+import std/[base64, math, os, strutils, tempfiles, unittest]
 import misc/input_api
 import misc/custom_async
 import vfs_service
@@ -239,8 +239,8 @@ suite "Chat history":
     var b = newBuilder(measureChatText)
     let history = ChatHistoryView.new()
     var submitted = ""
-    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: string) =
-      {.cast(gcsafe).}: submitted = prompt
+    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: ChatPrompt) =
+      {.cast(gcsafe).}: submitted = prompt.plainText
     history.setCommands(@[ChatCommand(name: "plan", description: "Plan work",
       inputHint: "task"), ChatCommand(name: "ping", description: "Ping")])
     history.draft = "/p"
@@ -280,7 +280,7 @@ suite "Chat history":
           style.paddingX = 0
           style.paddingY = 0
       let history = ChatHistoryView.new()
-      history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: string) = discard
+      history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: ChatPrompt) = discard
       history.setCommands(@[ChatCommand(name: "plan", description: "Plan", inputHint: "task")])
       history.draft = "/"
       b.historyFrame(history)
@@ -319,7 +319,7 @@ suite "Chat history":
   test "clicking a completion inserts it without submitting":
     var b = newBuilder(measureChatText)
     let history = ChatHistoryView.new()
-    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: string) =
+    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: ChatPrompt) =
       raiseAssert("Completion must not submit")
     history.setCommands(@[ChatCommand(name: "plan", description: "Plan", inputHint: "task")])
     history.draft = "/"
@@ -349,7 +349,7 @@ suite "Chat history":
           style.paddingX = 0
           style.paddingY = 0
       let history = ChatHistoryView.new()
-      history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: string) = discard
+      history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: ChatPrompt) = discard
       history.setCommands(@[ChatCommand(name: "one", description: "First"),
         ChatCommand(name: "two", description: "Second"),
         ChatCommand(name: "three", description: "Third"),
@@ -374,7 +374,7 @@ suite "Chat history":
   test "command rows keep padding and right-align details when selection changes":
     var b = newBuilder(measureChatText)
     let history = ChatHistoryView.new()
-    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: string) = discard
+    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: ChatPrompt) = discard
     history.setCommands(@[ChatCommand(name: "first", description: "First detail"),
       ChatCommand(name: "second", description: "Second detail")])
     history.draft = "/"
@@ -405,7 +405,7 @@ suite "Chat history":
   test "command list virtualizes and follows keyboard selection":
     var b = newBuilder(measureChatText)
     let history = ChatHistoryView.new()
-    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: string) = discard
+    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: ChatPrompt) = discard
     var commands: seq[ChatCommand]
     for index in 0 ..< 100:
       commands.add ChatCommand(name: "command" & $index, description: "Description")
@@ -443,7 +443,7 @@ suite "Chat history":
       style.paddingX = 0
       style.paddingY = 0
     let history = ChatHistoryView.new()
-    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: string) = discard
+    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: ChatPrompt) = discard
     var commands: seq[ChatCommand]
     for index in 0 ..< 100:
       commands.add ChatCommand(name: "command" & $index, description: "Description")
@@ -467,7 +467,7 @@ suite "Chat history":
   test "control arrows navigate attempted prompts and restore the unfinished draft":
     var b = newBuilder(measureChatText)
     let history = ChatHistoryView.new()
-    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: string) =
+    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: ChatPrompt) =
       view.setPresentationStatus(ChatFailed, "Send failed")
     history.draft = "first"
     history.submitPrompt(b)
@@ -499,10 +499,89 @@ suite "Chat history":
     b.historyFrame(history, input = up)
     check history.draft == "unfinished\nprompt"
 
+  test "attachments are validated, submitted after the text and restored after a failure":
+    var b = newBuilder(measureChatText)
+    let history = ChatHistoryView.new()
+    let dir = createTempDir("chat-attach", "")
+    defer: removeDir(dir)
+    let png = dir / "pixel.png"
+    let note = dir / "note.txt"
+    writeFile(png, decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="))
+    writeFile(note, "hello")
+    check history.addAttachment(png).len > 0 # no policy yet
+    history.setAttachmentPolicy(ChatAttachmentPolicy(allowFiles: true))
+    check history.addAttachment(png) == "This agent does not accept images."
+    check history.addAttachment(dir).len > 0
+    check history.addAttachment(note) == ""
+    check history.addAttachment(note).startsWith("Already attached")
+    history.setAttachmentPolicy(ChatAttachmentPolicy(allowFiles: true, allowImages: true))
+    check history.addAttachment(png) == ""
+    check history.attachmentCount == 2
+    history.removeAttachment(0)
+    check history.attachmentCount == 1
+    var submitted: ChatPrompt
+    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: ChatPrompt) =
+      {.cast(gcsafe).}: submitted = prompt
+    history.draft = "see this"
+    history.submitPrompt(b)
+    b.historyFrame(history)
+    check history.attachmentCount == 0
+    check history.draft == ""
+    require submitted.blocks.len == 2
+    check submitted.blocks[0].kind == PromptText
+    check submitted.blocks[1].kind == PromptImage
+    check submitted.hasImages
+    history.draft = "newer"
+    history.restorePrompt(submitted)
+    check history.draft == "newer"
+    check history.attachmentCount == 1
+    history.restorePrompt(submitted)
+    check history.attachmentCount == 1
+    history.draft = ""
+    history.submitPrompt(b)
+    b.historyFrame(history)
+    check submitted.blocks.len == 1 # image-only prompts are valid
+
+  test "an OS drop over the chat attaches files and claims the drop":
+    var b = newBuilder(measureChatText)
+    let history = ChatHistoryView.new()
+    let dir = createTempDir("chat-drop", "")
+    defer: removeDir(dir)
+    let note = dir / "note.txt"
+    writeFile(note, "hello")
+    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: ChatPrompt) = discard
+    history.setAttachmentPolicy(ChatAttachmentPolicy(allowFiles: true))
+    let over = nuiMath.vec2(100, 100)
+    b.historyFrame(history)
+    b.historyFrame(history, input = UiInputSnapshot(mouse: over, externalDragActive: true))
+    b.historyFrame(history, input = UiInputSnapshot(mouse: over, externalDragActive: true))
+    b.historyFrame(history, input = UiInputSnapshot(mouse: over, externalDropped: true,
+      droppedFiles: @[note]))
+    check b.externalDropConsumed
+    check history.attachmentCount == 1
+    history.setAttachmentPolicy(ChatAttachmentPolicy())
+    b.historyFrame(history, input = UiInputSnapshot(mouse: over, externalDragActive: true))
+    b.historyFrame(history, input = UiInputSnapshot(mouse: over, externalDropped: true,
+      droppedFiles: @[note]))
+    check b.externalDropConsumed
+    check history.attachmentCount == 1
+    b.historyFrame(history)
+    check not b.externalDropConsumed
+
+  test "prompt flattening keeps text and file references":
+    let prompt = ChatPrompt(blocks: @[
+      ChatPromptBlock(kind: PromptText, text: "a"),
+      ChatPromptBlock(kind: PromptImage, name: "x.png"),
+      ChatPromptBlock(kind: PromptFile, name: "f.txt", path: "/p/f.txt")])
+    check prompt.plainText == "a\n@/p/f.txt"
+    check prompt.hasImages and prompt.hasAttachments and not prompt.isEmpty
+    check textPrompt("").isEmpty
+    check textPrompt("x").plainText == "x"
+
   test "prompt history switches preserve drafts and copied views share entries":
     var b = newBuilder(measureChatText)
     let history = ChatHistoryView.new()
-    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: string) = discard
+    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: ChatPrompt) = discard
     history.draft = "one"
     history.submitPrompt(b)
     let copied = history.copyChat()
@@ -547,7 +626,7 @@ suite "Chat history":
       discard
     globalHandler.handleAction = proc(action, arg: string): EventResponse = Handled
     let history = ChatHistoryView.new()
-    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: string) = discard
+    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: ChatPrompt) = discard
     check history.getEventHandlers(initTable[string, EventHandler]()).len == 0
     b.historyFrame(history)
     check history.getEventHandlers(initTable[string, EventHandler]()).len == 0
@@ -666,8 +745,8 @@ suite "Chat history":
       b.backendType = backend
       let history = ChatHistoryView.new()
       var submitted = ""
-      history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: string) =
-        {.cast(gcsafe).}: submitted = prompt
+      history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: ChatPrompt) =
+        {.cast(gcsafe).}: submitted = prompt.plainText
       b.historyFrame(history)
       check not b.textPresent("Add selection")
       history.selectionReference = "file.nim:2:3-4:6"
@@ -813,7 +892,7 @@ suite "Chat history":
           let history = ChatHistoryView.new()
           history.managedByAgentChat = true
           history.setActivity(activity)
-          history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: string) = discard
+          history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: ChatPrompt) = discard
           b.historyFrame(history, width)
           var fieldFound = false
           var sendFound = false
@@ -841,7 +920,7 @@ suite "Chat history":
           b.rasterizeSvgFn = composerSvg
         b.themeStyle(UiStyleIndexPanel).fillColor = rgba(0.2, 0.3, 0.4, 1)
         let history = ChatHistoryView.new()
-        history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: string) = discard
+        history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: ChatPrompt) = discard
         history.onCancelRequested = proc(view: ChatHistoryView) = discard
         history.setCancelAvailable(true)
         b.historyFrame(history, width = 240)
@@ -1675,10 +1754,10 @@ suite "Chat history":
     let history = ChatHistoryView.new()
     var submitted = ""
     var cancelled = false
-    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: string)
+    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: ChatPrompt)
         {.gcsafe, raises: [].} =
       {.cast(gcsafe).}:
-        submitted = prompt
+        submitted = prompt.plainText
     history.onCancelRequested = proc(view: ChatHistoryView) {.gcsafe, raises: [].} =
       cancelled = true
     history.draft = "  hello agent  "
@@ -2493,10 +2572,10 @@ suite "Chat history":
     history.managedByAgentChat = true
     history.setActivity(ChatActivityIdle)
     var submittedPrompt = ""
-    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: string)
+    history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: ChatPrompt)
         {.gcsafe, raises: [].} =
       {.cast(gcsafe).}:
-        submittedPrompt = prompt
+        submittedPrompt = prompt.plainText
     b.historyFrame(history)
     var focused = false
     for node in b.frame.nodes:
@@ -2535,9 +2614,9 @@ suite "Chat history":
             ChatBlock(id: "three", text: "Third step")]),
           ChatMessage(id: "answer", role: Assistant,
             blocks: @[ChatBlock(id: "text", text: "Answer")])])
-        history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: string) =
+        history.onPromptSubmitted = proc(view: ChatHistoryView, prompt: ChatPrompt) =
           view.appendMessage(ChatMessage(id: "next", role: User,
-            blocks: @[ChatBlock(id: "text", text: prompt)]))
+            blocks: @[ChatBlock(id: "text", text: prompt.plainText)]))
         history.onCancelRequested = proc(view: ChatHistoryView) =
           view.appendMessage(ChatMessage(id: "next", role: User,
             blocks: @[ChatBlock(id: "text", text: "Cancelled")]))

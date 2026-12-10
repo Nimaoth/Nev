@@ -1501,6 +1501,77 @@ suite "ACP prompt submission":
     provider.detachSessionImpl(provider, second)
     provider.shutdownImpl(provider)
 
+suite "ACP typed prompts":
+  const initWithImages = """{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,
+    "agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{}},
+    "promptCapabilities":{"image":true}}}}"""
+  let image = ChatPromptBlock(kind: PromptImage, name: "pixel.png", mimeType: "image/png",
+    data: decode(onePixelPng), sizeBytes: 70, width: 1, height: 1)
+  let file = ChatPromptBlock(kind: PromptFile, name: "a b.txt", path: "C:\\dir\\a b.txt")
+
+  test "images are rejected unless advertised and nothing is sent":
+    let (provider, peer) = fixture(@[initWithLoad, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    check provider.attachmentPolicy == ChatAttachmentPolicy(allowFiles: true)
+    let sent = peer.sent.len
+    let result = waitFor(provider.sendPrompt(session,
+      ChatPrompt(blocks: @[ChatPromptBlock(kind: PromptText, text: "look"), image])))
+    check result.error.code == "unsupported-attachment"
+    check peer.sent.len == sent
+    provider.disconnect()
+    check provider.attachmentPolicy == ChatAttachmentPolicy()
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
+  test "mixed prompts are sent as typed blocks and the echo is suppressed":
+    let (provider, peer) = fixture(@[initWithImages, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    check provider.attachmentPolicy == ChatAttachmentPolicy(allowImages: true, allowFiles: true)
+    let pending = provider.sendPrompt(session, ChatPrompt(blocks: @[
+      ChatPromptBlock(kind: PromptText, text: "look"), image, file]))
+    let wire = parseJson(peer.sent[^1])["params"]["prompt"]
+    require wire.len == 3
+    check wire[0] == %*{"type": "text", "text": "look"}
+    check wire[1]["type"].getStr() == "image"
+    check wire[1]["mimeType"].getStr() == "image/png"
+    check wire[1]["data"].getStr() == onePixelPng
+    check wire[2]["type"].getStr() == "resource_link"
+    check wire[2]["uri"].getStr() == "file:///C:/dir/a%20b.txt"
+    peer.enqueue(update("user_message_chunk", %*{"content": {"type": "text", "text": "lo"}}))
+    peer.enqueue(update("user_message_chunk", %*{"content": {"type": "text", "text": "ok"}}))
+    peer.enqueue(update("user_message_chunk", %*{"content": wire[1]}))
+    peer.enqueue(update("user_message_chunk", %*{"content": wire[2]}))
+    peer.enqueue("""{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}""")
+    require waitFor(pending).isOk
+    let snapshot = waitFor(provider.loadSession(session)).value
+    require snapshot.messages.len == 1
+    let blocks = snapshot.messages[0].blocks
+    require blocks.len == 3
+    check blocks[0].text == "look"
+    check blocks[1].kind == Image
+    check blocks[2].text == "[file: a b.txt]"
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
+  test "an image-only prompt is valid and a mismatched echo is kept":
+    let (provider, peer) = fixture(@[initWithImages, """{"jsonrpc":"2.0","id":2,"result":{}}"""])
+    let session = AgentChatSessionRef(sessionId: "session", location: firstCwd)
+    provider.attachSessionImpl(provider, session)
+    require waitFor(provider.loadSession(session)).isOk
+    let pending = provider.sendPrompt(session, ChatPrompt(blocks: @[image]))
+    check parseJson(peer.sent[^1])["params"]["prompt"].len == 1
+    peer.enqueue(update("user_message_chunk", %*{"content": {"type": "text", "text": "other"}}))
+    peer.enqueue("""{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}""")
+    require waitFor(pending).isOk
+    let snapshot = waitFor(provider.loadSession(session)).value
+    check snapshot.messages.len == 2
+    provider.detachSessionImpl(provider, session)
+    provider.shutdownImpl(provider)
+
 suite "ACP steering":
   test "steering is disabled unless advertised in initialize metadata":
     let wrongPlace = initWithLoad.replace(

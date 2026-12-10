@@ -308,7 +308,11 @@ proc removeDemoInteraction(provider: DemoChatProvider, conversation: DemoConvers
       break
 
 proc sendPrompt(provider: AgentChatProvider, session: AgentChatSessionRef,
-    prompt: string): AgentChatFuture[void] =
+    typedPrompt: ChatPrompt): AgentChatFuture[void] =
+  if typedPrompt.hasAttachments:
+    return toFuture(Result[void, AgentChatError].err(AgentChatError(
+      code: "unsupported-attachment", message: "The demo provider does not accept attachments.")))
+  let prompt = typedPrompt.plainText
   let demo = provider.DemoChatProvider
   let conversation = demo.findConversation(session)
   if conversation == nil:

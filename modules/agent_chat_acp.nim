@@ -1,5 +1,5 @@
 #use agent_chat chat_history event_service toast
-import std/[json, math, monotimes, options, os, strutils, tables, times]
+import std/[base64, hashes, json, math, monotimes, options, os, strutils, tables, times]
 import results
 import agent_chat, chat_history, config_provider, service, event_service, toast
 import misc/jsonex as jsonex
@@ -89,6 +89,8 @@ type
   AcpSteeringEcho = ref object
     prompt: string
     text: string
+    keys: seq[string]
+    index: int
     updates: seq[JsonNode]
     matched: bool
     confirmed: bool
@@ -119,6 +121,9 @@ type
     allowedPermissions: seq[JsonNode]
     echoPrompt: string
     echoText: string
+    echoKeys: seq[string]
+    echoIndex: int
+    echoActive: bool
     echoUpdates: seq[JsonNode]
     messages: seq[ChatMessage]
     toolIndices: Table[string, int]
@@ -182,6 +187,99 @@ proc stringField(node: JsonNode, key: string): string =
     node[key].getStr()
   else:
     ""
+
+proc fileUri(path: string): string =
+  let normalized = path.replace('\\', '/')
+  result = if normalized.startsWith("/"): "file://" else: "file:///"
+  for c in normalized:
+    if c in {'a'..'z', 'A'..'Z', '0'..'9', '-', '.', '_', '~', '/', ':'}:
+      result.add c
+    else:
+      result.add '%'
+      result.add toHex(ord(c), 2)
+
+proc promptText(prompt: ChatPrompt): string =
+  for item in prompt.blocks:
+    if item.kind == PromptText:
+      result.add item.text
+
+proc promptBlocksJson(prompt: ChatPrompt): JsonNode =
+  ## Images are base64 encoded here, at send time only.
+  result = newJArray()
+  for item in prompt.blocks:
+    case item.kind
+    of PromptText:
+      if item.text.strip().len > 0:
+        result.add %*{"type": "text", "text": item.text}
+    of PromptImage:
+      result.add %*{"type": "image", "data": encode(item.data), "mimeType": item.mimeType}
+    of PromptFile:
+      var link = %*{"type": "resource_link", "uri": fileUri(item.path), "name": item.name}
+      if item.mimeType.len > 0:
+        link["mimeType"] = %item.mimeType
+      result.add link
+
+proc echoKey(content: JsonNode): string =
+  ## Identity of a non-text prompt block, used to recognize the agent echoing it back.
+  case content.stringField("type")
+  of "image":
+    let data = content{"data"}
+    let text = if data != nil and data.kind == JString: data.getStr() else: ""
+    "image:" & content.stringField("mimeType") & ":" & $text.len & ":" & $hash(text)
+  of "resource_link":
+    "link:" & content.stringField("uri")
+  else:
+    ""
+
+proc echoKeys(blocks: JsonNode): seq[string] =
+  for item in blocks:
+    let key = echoKey(item)
+    if key.len > 0:
+      result.add key
+
+proc echoAdvance(prompt: string, text: var string, keys: seq[string], index: var int,
+    content: JsonNode): bool =
+  ## Consumes one echoed user chunk if it continues the expected prompt: text first,
+  ## then the attachments in order.
+  if content == nil or content.kind != JObject:
+    return false
+  case content.stringField("type")
+  of "text":
+    if index > 0 or content{"text"} == nil or content["text"].kind != JString:
+      return false
+    let joined = text & content["text"].getStr()
+    if prompt.startsWith(joined):
+      text = joined
+      return true
+  of "image", "resource_link":
+    if text == prompt and index < keys.len and echoKey(content) == keys[index]:
+      inc index
+      return true
+  else:
+    discard
+  false
+
+proc localPromptBlocks(id: string, prompt: ChatPrompt, blocks: JsonNode): seq[ChatBlock] =
+  ## Local echo of a sent prompt. Never fails: unusable images become text placeholders.
+  var wire = 0
+  for item in prompt.blocks:
+    let blockId = id & "-content" & (if result.len == 0: "" else: "-" & $result.len)
+    case item.kind
+    of PromptText:
+      if item.text.strip().len > 0:
+        result.add ChatBlock(id: blockId, kind: Text, text: item.text)
+    of PromptImage:
+      let image = newChatImage(item.mimeType, blocks[wire]["data"].getStr())
+      if image.state == ImageFailed:
+        result.add ChatBlock(id: blockId, kind: Text, text: "[image: " & item.name & "]")
+      else:
+        result.add ChatBlock(id: blockId, kind: Image, owned: image, text: item.name)
+    of PromptFile:
+      result.add ChatBlock(id: blockId, kind: Text, text: "[file: " & item.name & "]")
+    if item.kind != PromptText or item.text.strip().len > 0:
+      inc wire
+  if result.len == 0:
+    result.add ChatBlock(id: id & "-content", kind: Text)
 
 proc parseAcpForm(schema: JsonNode): Result[seq[ChatFormField], AgentChatError] =
   template invalid(): untyped =
@@ -1156,6 +1254,7 @@ when implModule:
     self.supportsList = false
     self.supportsLoad = false
     self.supportsSteering = false
+    self.attachmentPolicy = ChatAttachmentPolicy()
     self.pendingLine = nil
     self.readerRunning = false
     self.writeBusy = false
@@ -1250,41 +1349,31 @@ when implModule:
     let kind = update.stringField("sessionUpdate")
     let steeringEcho = state.steeringEcho
     if steeringEcho != nil and not steeringEcho.matched and kind == "user_message_chunk":
-      let content = update{"content"}
-      if content != nil and content.kind == JObject and
-          content.stringField("type") == "text" and content{"text"} != nil and
-          content["text"].kind == JString:
-        let text = steeringEcho.text & content["text"].getStr()
-        if steeringEcho.prompt.startsWith(text):
-          steeringEcho.text = text
-          steeringEcho.updates.add params
-          if text == steeringEcho.prompt:
-            steeringEcho.matched = true
-            if steeringEcho.confirmed:
-              state.steeringEcho = nil
-          return Result[void, AgentChatError].ok()
+      if echoAdvance(steeringEcho.prompt, steeringEcho.text, steeringEcho.keys,
+          steeringEcho.index, update{"content"}):
+        steeringEcho.updates.add params
+        if steeringEcho.text == steeringEcho.prompt and
+            steeringEcho.index == steeringEcho.keys.len:
+          steeringEcho.matched = true
+          if steeringEcho.confirmed:
+            state.steeringEcho = nil
+        return Result[void, AgentChatError].ok()
       state.steeringEcho = nil
       for item in steeringEcho.updates:
         let applied = self.handleUpdate(item, nil)
         if applied.isErr:
           return applied
-    if state.echoPrompt.len > 0:
-      if kind == "user_message_chunk":
-        let content = update{"content"}
-        if content != nil and content.kind == JObject and
-            content.stringField("type") == "text" and content{"text"} != nil and
-            content["text"].kind == JString:
-          let text = state.echoText & content["text"].getStr()
-          if state.echoPrompt.startsWith(text):
-            state.echoText = text
-            state.echoUpdates.add params
-            if text == state.echoPrompt:
-              state.echoPrompt = ""
-              state.echoUpdates.setLen(0)
-            return Result[void, AgentChatError].ok()
+    if state.echoActive:
+      if kind == "user_message_chunk" and echoAdvance(state.echoPrompt, state.echoText,
+          state.echoKeys, state.echoIndex, update{"content"}):
+        state.echoUpdates.add params
+        if state.echoText == state.echoPrompt and state.echoIndex == state.echoKeys.len:
+          state.echoActive = false
+          state.echoUpdates.setLen(0)
+        return Result[void, AgentChatError].ok()
       if kind notin ["available_commands_update", "current_mode_update",
           "config_option_update", "session_info_update", "usage_update"]:
-        state.echoPrompt = ""
+        state.echoActive = false
         let buffered = move(state.echoUpdates)
         state.echoUpdates = @[]
         for item in buffered:
@@ -2033,6 +2122,10 @@ when implModule:
       self.supportsLoad = load != nil and load.kind == JBool and load.getBool()
       let steering = value{"_meta", "steering", "supported"}
       self.supportsSteering = steering != nil and steering.kind == JBool and steering.getBool()
+      let image = value{"agentCapabilities", "promptCapabilities", "image"}
+      self.attachmentPolicy = ChatAttachmentPolicy(
+        allowImages: image != nil and image.kind == JBool and image.getBool(),
+        allowFiles: true) # resource_link is always allowed by the protocol
       self.initialized = true
     return Result[void, AgentChatError].ok()
 
@@ -2178,15 +2271,18 @@ when implModule:
         self.loads.del(session.sessionId)
 
   proc steerAcpPrompt(self: AcpProvider, session: AgentChatSessionRef, state: AcpReplay,
-      prompt: string): Future[Result[void, AgentChatError]] {.async: (raises: []).}
+      prompt: ChatPrompt): Future[Result[void, AgentChatError]] {.async: (raises: []).}
 
   proc sendAcpPrompt(provider: AgentChatProvider, session: AgentChatSessionRef,
-      prompt: string): Future[Result[void, AgentChatError]] {.async: (raises: []).} =
+      prompt: ChatPrompt): Future[Result[void, AgentChatError]] {.async: (raises: []).} =
     let self = AcpProvider(provider)
     if not self.available or self.needsRestore:
       return acpError[void]("disconnected", "Copilot ACP is disconnected.")
-    if session.sessionId.len == 0 or prompt.strip().len == 0:
+    if session.sessionId.len == 0 or prompt.isEmpty:
       return acpError[void]("invalid-prompt", "A session and nonempty prompt are required.")
+    if self.unsupportedAttachment(prompt):
+      return acpError[void]("unsupported-attachment",
+        "The agent does not accept the attached content.")
     let state = self.snapshots.getOrDefault(session.sessionId)
     if state == nil or state.location != session.location or
         self.sessionAttachments.getOrDefault(session.sessionId) == 0:
@@ -2209,17 +2305,21 @@ when implModule:
         return acpError[void]("disconnected", "Copilot session was detached before prompt submission.")
       if state.cancelRequested:
         return Result[void, AgentChatError].ok()
+      let wireBlocks = promptBlocksJson(prompt)
       let response = await self.request("session/prompt", %*{
-        "sessionId": session.sessionId, "prompt": [{"type": "text", "text": prompt}]},
+        "sessionId": session.sessionId, "prompt": wireBlocks},
         timed = false, onSent = proc() =
           state.turnStarted = true
           let id = "acp-replay-" & $state.messages.len
           state.messages.add ChatMessage(id: id, role: User, author: "You",
-            blocks: @[ChatBlock(id: id & "-content", kind: Text, text: prompt)])
+            blocks: localPromptBlocks(id, prompt, wireBlocks))
           state.lastChunkKind = ""
           state.planIndex = -1
-          state.echoPrompt = prompt
+          state.echoPrompt = promptText(prompt)
           state.echoText = ""
+          state.echoKeys = echoKeys(wireBlocks)
+          state.echoIndex = 0
+          state.echoActive = true
           state.echoUpdates = @[]
           inc state.revision
           self.publishUpdate(AgentChatUpdate(sessionId: session.sessionId,
@@ -2244,7 +2344,7 @@ when implModule:
         return permissionsCancelled
       if self.snapshots.getOrDefault(session.sessionId) != state:
         return acpError[void]("disconnected", "Copilot ACP disconnected during the prompt.")
-      state.echoPrompt = ""
+      state.echoActive = false
       let buffered = move(state.echoUpdates)
       state.echoUpdates = @[]
       for item in buffered:
@@ -2281,7 +2381,7 @@ when implModule:
         state.cancelRequested = false
 
   proc steerAcpPrompt(self: AcpProvider, session: AgentChatSessionRef, state: AcpReplay,
-      prompt: string): Future[Result[void, AgentChatError]] {.async: (raises: []).} =
+      prompt: ChatPrompt): Future[Result[void, AgentChatError]] {.async: (raises: []).} =
     let flushed = self.flushSteeringEcho(state)
     if flushed.isErr:
       self.disconnect(flushed.error.message)
@@ -2291,10 +2391,11 @@ when implModule:
     let epoch = self.attachmentEpochs.getOrDefault(session.sessionId)
     let cancelEpoch = state.cancelEpoch
     let generation = self.generation
-    let echo = AcpSteeringEcho(prompt: prompt)
+    let wireBlocks = promptBlocksJson(prompt)
+    let echo = AcpSteeringEcho(prompt: promptText(prompt), keys: echoKeys(wireBlocks))
     try:
       let response = await self.request("_session/steering", %*{
-        "sessionId": session.sessionId, "prompt": [{"type": "text", "text": prompt}],
+        "sessionId": session.sessionId, "prompt": wireBlocks,
         "_meta": {"steering": {"idleBehavior": "promptRequired"}}},
         onSent = proc() = state.steeringEcho = echo,
         allowed = proc(): bool =
@@ -2318,7 +2419,7 @@ when implModule:
       if outcome in ["injected", "startedNewTurn"]:
         let id = "acp-replay-" & $state.messages.len
         state.messages.add ChatMessage(id: id, role: User, author: "You",
-          blocks: @[ChatBlock(id: id & "-content", kind: Text, text: prompt)])
+          blocks: localPromptBlocks(id, prompt, wireBlocks))
         state.lastChunkKind = ""
         inc state.revision
         self.publishUpdate(AgentChatUpdate(sessionId: session.sessionId,
@@ -2730,7 +2831,7 @@ when implModule:
           session: AgentChatSessionRef): AgentChatFuture[AgentChatSnapshot] =
         loadAcpSession(provider, session),
       sendPromptImpl: proc(provider: AgentChatProvider, session: AgentChatSessionRef,
-          prompt: string): AgentChatFuture[void] =
+          prompt: ChatPrompt): AgentChatFuture[void] =
         sendAcpPrompt(provider, session, prompt),
       cancelTurnImpl: proc(provider: AgentChatProvider,
           session: AgentChatSessionRef): AgentChatFuture[void] =

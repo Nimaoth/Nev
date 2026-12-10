@@ -709,8 +709,12 @@ when implModule and not defined(emscripten) and false:
     state.refresh
 
   proc openCodeSendPrompt(provider: AgentChatProvider, session: AgentChatSessionRef,
-      prompt: string): Future[Result[void, AgentChatError]] {.async: (raises: []).} =
+      typedPrompt: ChatPrompt): Future[Result[void, AgentChatError]] {.async: (raises: []).} =
     let openCode = provider.OpenCodeProvider
+    if typedPrompt.hasAttachments:
+      return openCodeError[void]("unsupported-attachment",
+        "OpenCode does not accept attachments.")
+    let prompt = typedPrompt.plainText
     if not provider.available:
       return openCodeError[void]("disconnected", "OpenCode provider was disconnected.")
     if session.sessionId.len == 0 or prompt.strip().len == 0:
@@ -870,7 +874,7 @@ when implModule and not defined(emscripten) and false:
           session: AgentChatSessionRef): AgentChatFuture[AgentChatSnapshot] =
         openCodeLoadSession(provider, session),
       sendPromptImpl: proc(provider: AgentChatProvider,
-          session: AgentChatSessionRef, prompt: string): AgentChatFuture[void] =
+          session: AgentChatSessionRef, prompt: ChatPrompt): AgentChatFuture[void] =
         openCodeSendPrompt(provider, session, prompt),
       respondToInteractionImpl: proc(provider: AgentChatProvider,
           session: AgentChatSessionRef, messageId, blockId: string,

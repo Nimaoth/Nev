@@ -11,7 +11,7 @@ proc emptySnapshot(provider: AgentChatProvider, session: AgentChatSessionRef):
   toFuture(Result[AgentChatSnapshot, AgentChatError].ok(AgentChatSnapshot()))
 
 proc acceptPrompt(provider: AgentChatProvider, session: AgentChatSessionRef,
-    prompt: string): AgentChatFuture[void] =
+    prompt: ChatPrompt): AgentChatFuture[void] =
   toFuture(Result[void, AgentChatError].ok())
 
 proc recordingProvider(): tuple[provider: AgentChatProvider,
@@ -638,9 +638,9 @@ suite "Agent chat capability routing":
     let firstPending = newFuture[Result[void, AgentChatError]]()
     let secondPending = newFuture[Result[void, AgentChatError]]()
     provider.sendPromptImpl = proc(provider: AgentChatProvider, session: AgentChatSessionRef,
-        prompt: string): AgentChatFuture[void] =
+        prompt: ChatPrompt): AgentChatFuture[void] =
       {.cast(gcsafe).}:
-        sent[].add (session.sessionId, prompt)
+        sent[].add (session.sessionId, prompt.plainText)
         if session.sessionId == "first": firstPending else: secondPending
     let service = AgentChatService(providers: @[provider])
     let first = ChatHistoryView.new()
@@ -649,8 +649,8 @@ suite "Agent chat capability routing":
     service.openSession(second, AgentChatSessionRef(providerId: "concurrent", sessionId: "second"))
     require first.onPromptSubmitted != nil
     require second.onPromptSubmitted != nil
-    first.onPromptSubmitted(first, "one")
-    second.onPromptSubmitted(second, "two")
+    first.onPromptSubmitted(first, textPrompt("one"))
+    second.onPromptSubmitted(second, textPrompt("two"))
     check sent[] == @[("first", "one"), ("second", "two")]
     provider.publishUpdate(AgentChatUpdate(sessionId: "second", revision: 1,
       kind: ChatMessageInserted, message: ChatMessage(id: "m", role: Assistant,

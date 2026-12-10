@@ -74,6 +74,10 @@ when implModule:
       keysRepeated: UiKeys
       modsDown: UiModifiers
       textInput: string
+      externalDragActive: bool
+      externalDropped: bool
+      droppedFiles: seq[string]
+      droppedTexts: seq[string]
 
     SdlSettings = object
       msaaSelected*: int
@@ -146,6 +150,7 @@ when implModule:
       debugPanel2: DebugPanel
       themeEditor: ThemeEditor
       inputAccum: SdlInputAccum
+      pendingDropFiles: seq[string] ## Dropped files not yet claimed by a UI drop target.
       hadInput: bool
       redrawingUi: bool
       fps: float
@@ -938,6 +943,10 @@ when implModule:
     self.inputAccum.keysReleased = {}
     self.inputAccum.keysRepeated = {}
     self.inputAccum.textInput.setLen(0)
+    if self.inputAccum.externalDropped:
+      self.inputAccum.externalDropped = false
+      self.inputAccum.droppedFiles.setLen(0)
+      self.inputAccum.droppedTexts.setLen(0)
     self.hadInput = false
 
   proc makeInputSnapshot(self: SdlPlatform): UiInputSnapshot =
@@ -956,6 +965,10 @@ when implModule:
       keysRepeated: self.inputAccum.keysRepeated,
       modsDown: self.inputAccum.modsDown,
       textInput: self.inputAccum.textInput,
+      externalDragActive: self.inputAccum.externalDragActive,
+      externalDropped: self.inputAccum.externalDropped,
+      droppedFiles: self.inputAccum.droppedFiles,
+      droppedTexts: self.inputAccum.droppedTexts,
     )
 
   proc accumulateNuiInput(self: SdlPlatform, ev: var sdl3.Event) =
@@ -1004,6 +1017,34 @@ when implModule:
       if ev.text.text != nil:
         self.inputAccum.textInput.add($ev.text.text)
         self.hadInput = true
+    of EVENT_DROP_BEGIN:
+      self.inputAccum.externalDragActive = true
+      self.inputAccum.externalDropped = false
+      self.inputAccum.droppedFiles.setLen(0)
+      self.inputAccum.droppedTexts.setLen(0)
+      self.hadInput = true
+    of EVENT_DROP_POSITION:
+      self.inputAccum.externalDragActive = true
+      let pos = nuiMath.vec2(ev.drop.x, ev.drop.y)
+      self.inputAccum.mouseDelta.x += pos.x - self.inputAccum.mouse.x
+      self.inputAccum.mouseDelta.y += pos.y - self.inputAccum.mouse.y
+      self.inputAccum.mouse = pos
+      self.hadInput = true
+    of EVENT_DROP_FILE:
+      if ev.drop.data != nil:
+        self.inputAccum.droppedFiles.add($ev.drop.data)
+      self.hadInput = true
+    of EVENT_DROP_TEXT:
+      if ev.drop.data != nil:
+        self.inputAccum.droppedTexts.add($ev.drop.data)
+      self.hadInput = true
+    of EVENT_DROP_COMPLETE:
+      self.inputAccum.externalDragActive = false
+      self.inputAccum.externalDropped =
+        self.inputAccum.droppedFiles.len > 0 or self.inputAccum.droppedTexts.len > 0
+      if self.inputAccum.externalDropped:
+        self.pendingDropFiles.add self.inputAccum.droppedFiles
+      self.hadInput = true
     else:
       discard
 
@@ -1467,7 +1508,12 @@ when implModule:
         when defined(windows):
           self.updateTitleBarColor(self.nui.themeStyle(UiStyleIndexWindowTitleBar)[].fillColor)
         self.nui.endUiFrame(buildMeshRenderCommands = true)
-
+        if self.pendingDropFiles.len > 0:
+          let files = move(self.pendingDropFiles)
+          self.pendingDropFiles = @[]
+          if not self.nui.externalDropConsumed:
+            for path in files:
+              self.onDropFile.invoke((path, ""))
         if self.window == nil or self.redrawingUi:
           return
         when defined(emscripten):
@@ -2101,9 +2147,8 @@ when implModule:
                 consumedPending = true
               self.onRune.invoke((r.int64, self.currentModifiers))
         of sdl3.EVENT_DROP_FILE:
-          if ev.drop.data != nil:
-            let path = $ev.drop.data
-            self.onDropFile.invoke((path, ""))
+          # Deferred to the end of the UI frame so a drop target can claim it first.
+          discard
         else:
           discard
       # Flush a deferred printable that never produced text and never got a

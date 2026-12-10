@@ -85,7 +85,8 @@ type
     loadSessionImpl*: proc(self: AgentChatProvider, session: AgentChatSessionRef):
       Future[Result[AgentChatSnapshot, AgentChatError]] {.gcsafe, raises: [].}
     sendPromptImpl*: proc(self: AgentChatProvider, session: AgentChatSessionRef,
-      prompt: string): Future[Result[void, AgentChatError]] {.gcsafe, raises: [].}
+      prompt: ChatPrompt): Future[Result[void, AgentChatError]] {.gcsafe, raises: [].}
+    attachmentPolicy*: ChatAttachmentPolicy ## Attachment types the provider accepts.
     cancelTurnImpl*: proc(self: AgentChatProvider, session: AgentChatSessionRef):
       Future[Result[void, AgentChatError]] {.gcsafe, raises: [].}
     respondToInteractionImpl*: proc(self: AgentChatProvider,
@@ -201,11 +202,27 @@ proc loadSession*(provider: AgentChatProvider,
   provider.loadSessionImpl(provider, session)
 
 proc sendPrompt*(provider: AgentChatProvider, session: AgentChatSessionRef,
-    prompt: string): AgentChatFuture[void] =
+    prompt: ChatPrompt): AgentChatFuture[void] =
   if provider == nil or provider.sendPromptImpl == nil:
     return failedAgentChatFuture[void]("unsupported",
       "Prompt submission is not supported")
   provider.sendPromptImpl(provider, session, prompt)
+
+proc sendPrompt*(provider: AgentChatProvider, session: AgentChatSessionRef,
+    prompt: string): AgentChatFuture[void] =
+  provider.sendPrompt(session, textPrompt(prompt))
+
+proc unsupportedAttachment*(provider: AgentChatProvider, prompt: ChatPrompt): bool =
+  ## True if the prompt contains an attachment the provider's policy does not allow.
+  for item in prompt.blocks:
+    case item.kind
+    of PromptText: discard
+    of PromptImage:
+      if not provider.attachmentPolicy.allowImages:
+        return true
+    of PromptFile:
+      if not provider.attachmentPolicy.allowFiles:
+        return true
 
 proc cancelTurn*(provider: AgentChatProvider,
     session: AgentChatSessionRef): AgentChatFuture[void] =
@@ -706,10 +723,12 @@ when implModule:
     binding.view.setCommands(snapshot.commands)
     self.setPromptSubmission(binding.view,
       SendPrompt in binding.provider.capabilities and binding.provider.sendPromptImpl != nil)
+    if binding.view.onPromptSubmitted != nil:
+      binding.view.setAttachmentPolicy(binding.provider.attachmentPolicy)
     self.drainUpdates(binding)
 
   proc submitPromptAsync(self: AgentChatService, binding: SessionBinding,
-      prompt: string): Future[void] {.async: (raises: []).}
+      prompt: ChatPrompt): Future[void] {.async: (raises: []).}
 
   proc openSession(self: AgentChatService, view: ChatHistoryView,
       session: AgentChatSessionRef) =
@@ -786,19 +805,26 @@ when implModule:
     self.openSession(view, reference.get)
 
   proc submitPrompt(self: AgentChatService, view: ChatHistoryView,
-      prompt: string) =
+      prompt: ChatPrompt) =
     for binding in self.bindings:
       if binding.view == view and binding.active:
+        if binding.provider.unsupportedAttachment(prompt):
+          view.restorePrompt(prompt)
+          view.setPresentationStatus(ChatFailed,
+            "This agent does not accept the attached content.")
+          return
         asyncSpawn self.submitPromptAsync(binding, prompt)
         return
+    view.restorePrompt(prompt)
     view.setPresentationStatus(ChatDisconnected, "No session is open.")
 
   proc setPromptSubmission(self: AgentChatService, view: ChatHistoryView,
       available: bool) =
     if not available:
       view.onPromptSubmitted = nil
+      view.setAttachmentPolicy(ChatAttachmentPolicy())
       return
-    view.onPromptSubmitted = proc(v: ChatHistoryView, prompt: string)
+    view.onPromptSubmitted = proc(v: ChatHistoryView, prompt: ChatPrompt)
         {.gcsafe, raises: [].} =
       {.cast(gcsafe).}:
         self.submitPrompt(v, prompt)
@@ -974,7 +1000,7 @@ when implModule:
           sessionId: saved.sessionId, title: saved.sessionName, location: saved.location, context: saved.context))
 
   proc submitPromptAsync(self: AgentChatService, binding: SessionBinding,
-      prompt: string) {.async: (raises: []).} =
+      prompt: ChatPrompt) {.async: (raises: []).} =
     var result = Result[void, AgentChatError].err(
       AgentChatError(code: "provider-error", message: "Prompt submission failed"))
     try:
@@ -985,6 +1011,8 @@ when implModule:
     if not binding.active:
       return
     if result.isErr:
+      if result.error.code notin ["timeout", "untracked-turn"]:
+        binding.view.restorePrompt(prompt)
       if result.error.code == "disconnected":
         binding.view.onPromptSubmitted = nil
       binding.view.setPresentationStatus(

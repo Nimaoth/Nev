@@ -35,6 +35,16 @@ proc chatHistorySessionsWrapper(args: string): string {.gcsafe.} =
     except CatchableError:
       return "Failed to execute command chat-history.sessions: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()
 
+proc chatHistoryAttachFileWrapper(args: string): string {.gcsafe.} =
+  ## Attach a file to the prompt of the current chat
+  {.gcsafe.}:
+    try:
+      let args {.used.} = args.parseJsonexArgs()
+      chatHistoryAttachFile(getArg[string](args.unnamed, args.named, 0, "path"))
+      return ""
+    except CatchableError:
+      return "Failed to execute command chat-history.attach-file: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()
+
 proc registerCommands(commands: CommandService) =
   const namespace = "chat-history"
   discard commands.registerCommand(command_service.Command(
@@ -46,3 +56,6 @@ proc registerCommands(commands: CommandService) =
   discard commands.registerCommand(command_service.Command(
     namespace: namespace, name: "sessions", execute: chatHistorySessionsWrapper, active: false,
     description: """Show the chat session list""",))
+  discard commands.registerCommand(command_service.Command(
+    namespace: namespace, name: "attach-file", execute: chatHistoryAttachFileWrapper, active: false,
+    description: """Attach a file to the prompt of the current chat""",))
