@@ -830,9 +830,9 @@ when implModule:
         b.renderRun(word[0], scale, bold)
       else:
         # Keep the runs of one word together so wrapping only happens between words.
-        # Mixed fonts in one line: flex has no baseline alignment, so center instead.
+        # Align baselines since runs may use different fonts.
         b.node:
-          discard b.fit().flexLayout().flexDirection(FlexDirectionRow).alignItems(FlexAlignCenter)
+          discard b.fit().flexLayout().flexDirection(FlexDirectionRow).alignItems(FlexAlignBaseline)
           for run in word:
             b.renderRun(run, scale, bold)
 
@@ -856,7 +856,7 @@ when implModule:
             discard b.minHeight(b.themeTextStyle(UiStyleIndexDefaultText).fontSize)
             b.node:
               discard b.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow)
-                .flexWrap(FlexWrap).alignItems(FlexAlignCenter)
+                .flexWrap(FlexWrap).alignItems(FlexAlignBaseline)
                 .justifyContent(blk.alignments[columnIndex]).backendGap(0, 2)
               b.renderWords(words, bold = rowIndex == 0)
 
@@ -978,7 +978,7 @@ when implModule:
         of Paragraph, Heading:
           b.node:
             discard b.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow)
-              .flexWrap(FlexWrap).alignItems(FlexAlignCenter).backendGap(0, 2)
+              .flexWrap(FlexWrap).alignItems(FlexAlignBaseline).backendGap(0, 2)
             if info.kind == Heading:
               b.renderWords(blk.words, HeadingScales[clamp(info.level, 1, 6) - 1], bold = true)
             else:
@@ -995,7 +995,7 @@ when implModule:
               b.renderRun(Run(text: "• ", flags: 0))
             b.node:
               discard b.fitY().flex(1, 1, 0).flexLayout().flexDirection(FlexDirectionRow)
-                .flexWrap(FlexWrap).alignItems(FlexAlignCenter).backendGap(0, 2)
+                .flexWrap(FlexWrap).alignItems(FlexAlignBaseline).backendGap(0, 2)
               b.renderWords(blk.words)
 
   proc renderEntry(self: MarkdownRenderer, b: var UiBuilder, entry: Entry, basePath: string) =
