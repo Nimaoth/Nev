@@ -56,6 +56,7 @@ clear
 plugins/pong
 local-nimble.nim
 build.json
+.nev-build-info.json
 test_module.nim
 test_module2.nim
 test_module3
@@ -157,6 +158,11 @@ bin/nev.res
 .vscode/settings.json
 docs/theme_styles.md
 deps2
+tests
+.opencode
+opencode_selection*
+build
+
 
 screenshots/**/*.png
 screenshots/**/*.gif
@@ -164,5 +170,10 @@ screenshots/**/*.jpg
 screenshots/**/*.jpeg
 screenshots/**/*.webp
 screenshots/**/*.bmp
+!screenshots/scenarios/markdown-inline-images/coast.png
+!screenshots/scenarios/markdown-inline-images/route.png
+!screenshots/scenarios/markdown-animated-gif/beacon.gif
 !screenshots/scenarios/**/*.txt
 !screenshots/scenarios/**/.clangd
+node_modules
+build/index.html
