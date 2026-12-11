@@ -18,7 +18,11 @@ type
   DemoConversation = ref object
     sessionId: string
     location: string
+    parentSessionId: string
+    spawnMessageId: string
+    cancelling: bool
     messages: seq[ChatMessage]
+    subagents: seq[ChatSubagent]
     revision: uint64
     nextId: int
     attachedViews: int
@@ -32,6 +36,7 @@ type
   DemoChatProvider = ref object of AgentChatProvider
     conversation: DemoConversation
     conversations: Table[string, DemoConversation]
+    children: Table[string, DemoConversation]
     nextSessionId: int
     rng: Rand
 
@@ -49,6 +54,13 @@ proc thinkingExamples(): array[5, ChatBlock] =
       text: "Demo review:\n  [ok] Clear structure\n  [ok] Useful examples\n  [ok] Ready to summarize")
   ]
 const
+  demoCommands = [
+    ChatCommand(name: "subagent", description: "Launch a simulated subagent",
+      inputHint: "task"),
+    ChatCommand(name: "permission", description: "Request a simulated permission"),
+    ChatCommand(name: "form", description: "Show a demo interaction form"),
+    ChatCommand(name: "interactions", description: "Show a form and permission together")
+  ]
   markdownExamples = [
     """# A small Markdown tour
 
@@ -133,7 +145,9 @@ proc conversationId(conversation: DemoConversation): string =
 proc findConversation(provider: DemoChatProvider, session: AgentChatSessionRef): DemoConversation =
   if session.sessionId == provider.conversation.conversationId:
     return provider.conversation
-  provider.conversations.getOrDefault(session.sessionId)
+  result = provider.conversations.getOrDefault(session.sessionId)
+  if result == nil:
+    result = provider.children.getOrDefault(session.sessionId)
 
 proc publishMessage(provider: DemoChatProvider, conversation: DemoConversation, message: ChatMessage) =
   conversation.messages.add message
@@ -147,9 +161,11 @@ proc publishMessage(provider: DemoChatProvider, conversation: DemoConversation, 
 proc activity(conversation: DemoConversation): ChatActivity =
   if conversation.activeStream.messageId.len > 0 or conversation.queuedStreams.len > 0 or
       conversation.pendingInteractions.len > 0:
-    ChatActivityActive
-  else:
-    ChatActivityIdle
+    return ChatActivityActive
+  for agent in conversation.subagents:
+    if agent.state in {SubagentRunning, SubagentRequiresAction}:
+      return ChatActivityActive
+  ChatActivityIdle
 
 proc publishActivity(provider: DemoChatProvider, conversation: DemoConversation, activity: ChatActivity) =
   inc conversation.revision
@@ -258,8 +274,74 @@ proc loadSession(provider: AgentChatProvider,
   if conversation == nil:
     return toFuture(Result[AgentChatSnapshot, AgentChatError].err(
       AgentChatError(code: "not-found", message: "Demo session not found.")))
-  ready(AgentChatSnapshot(messages: cloneMessages(conversation.messages),
-    revision: conversation.revision, activity: conversation.activity))
+  var snapshot = AgentChatSnapshot(messages: cloneMessages(conversation.messages),
+    revision: conversation.revision, activity: conversation.activity,
+    parentSessionId: conversation.parentSessionId)
+  for agent in conversation.subagents:
+    snapshot.subagents.add agent
+  if conversation.parentSessionId.len == 0:
+    snapshot.commands = @demoCommands
+  else:
+    snapshot.title = "Demo subagent"
+    snapshot.parentTitle = "Demo agent"
+    snapshot.canCancel = conversation.activity == ChatActivityActive
+  ready(snapshot)
+
+proc publishSubagents(provider: DemoChatProvider, conversation: DemoConversation) =
+  inc conversation.revision
+  provider.publishUpdate(AgentChatUpdate(sessionId: conversation.conversationId,
+    revision: conversation.revision, kind: ChatSubagentsUpdated,
+    subagents: conversation.subagents))
+
+proc finishSubagent(provider: DemoChatProvider, child: DemoConversation, cancelled: bool) =
+  let parent = provider.findConversation(AgentChatSessionRef(sessionId: child.parentSessionId))
+  if parent == nil:
+    return
+  for agent in parent.subagents.mitems:
+    if agent.sessionId == child.conversationId and agent.state == SubagentRunning:
+      agent.state = if cancelled: SubagentFailed else: SubagentIdle
+      agent.stopReason = if cancelled: "cancelled" else: "completed"
+      agent.canCancel = false
+      for message in parent.messages.mitems:
+        if message.id == child.spawnMessageId:
+          message.blocks[0].stepStatus = if cancelled: StepFailed else: StepCompleted
+          message.blocks[0].finishedAt = epochTime()
+          inc parent.revision
+          provider.publishUpdate(AgentChatUpdate(sessionId: parent.conversationId,
+            revision: parent.revision, kind: ChatMessageUpdated,
+            messageId: message.id, message: message))
+          break
+      provider.publishSubagents(parent)
+      if not parent.cancelling and parent.activity == ChatActivityIdle:
+        provider.publishActivity(parent, ChatActivityIdle)
+      break
+
+proc launchSubagent(provider: DemoChatProvider, parent: DemoConversation, task: string) =
+  let wasIdle = parent.activity == ChatActivityIdle
+  let id = parent.conversationId & "-" & parent.nextIdentity("subagent-")
+  let messageId = parent.nextIdentity("demo-spawn-")
+  let child = DemoConversation(sessionId: id, location: parent.location,
+    parentSessionId: parent.conversationId, spawnMessageId: messageId)
+  provider.children[id] = child
+  parent.subagents.add ChatSubagent(sessionId: id, parentSessionId: parent.conversationId,
+    agentId: id, title: "Demo subagent", role: "demo", description: task,
+    spawnMessageId: messageId, state: SubagentRunning, canCancel: true)
+  if wasIdle:
+    provider.publishActivity(parent, ChatActivityActive)
+  provider.publishMessage(parent, ChatMessage(id: messageId, role: Assistant,
+    author: "Demo Agent", blocks: @[ChatBlock(id: messageId & "-step", kind: Output,
+      title: "Launching demo subagent", text: task, isThinking: true,
+      stepStatus: StepPending, startedAt: epochTime(), sessionLink: id)]))
+  provider.publishSubagents(parent)
+  let promptId = child.nextIdentity("demo-user-")
+  provider.publishMessage(child, ChatMessage(id: promptId, role: User, author: "Parent agent",
+    blocks: @[ChatBlock(id: promptId & "-text", kind: Text, text: task)]))
+  let examples = thinkingExamples()
+  for i in 0 ..< provider.rng.rand(2 .. 6):
+    let content = examples[provider.rng.rand(examples.high)]
+    provider.queueAssistant(content.text, child, content,
+      duration = provider.rng.rand(800 .. 3200).float / 1000)
+  provider.queueAssistant(markdownExamples[provider.rng.rand(markdownExamples.high)], child)
 
 proc addDemoInteraction(provider: DemoChatProvider, conversation: DemoConversation, form: bool) =
   let id = conversation.nextIdentity("demo-interaction-")
@@ -309,19 +391,29 @@ proc removeDemoInteraction(provider: DemoChatProvider, conversation: DemoConvers
 
 proc sendPrompt(provider: AgentChatProvider, session: AgentChatSessionRef,
     typedPrompt: ChatPrompt): AgentChatFuture[void] =
-  if typedPrompt.hasAttachments:
-    return toFuture(Result[void, AgentChatError].err(AgentChatError(
-      code: "unsupported-attachment", message: "The demo provider does not accept attachments.")))
-  let prompt = typedPrompt.plainText
+  var textOnly: ChatPrompt
+  for item in typedPrompt.blocks:
+    if item.kind == PromptText:
+      textOnly.blocks.add item
+  let prompt = textOnly.plainText
   let demo = provider.DemoChatProvider
   let conversation = demo.findConversation(session)
   if conversation == nil:
     return toFuture(Result[void, AgentChatError].err(
       AgentChatError(code: "not-found", message: "Demo session not found.")))
+  if conversation.parentSessionId.len > 0:
+    return toFuture(Result[void, AgentChatError].err(
+      AgentChatError(code: "read-only", message: "Subagent transcripts are read-only.")))
   let messageId = conversation.nextIdentity("demo-user-")
   demo.publishMessage(conversation, ChatMessage(id: messageId, role: User, author: "You",
     blocks: @[ChatBlock(id: messageId & "-text", kind: Text, text: prompt)]))
-  let command = prompt.strip().toLowerAscii()
+  let trimmed = prompt.strip()
+  let parts = trimmed.splitWhitespace(maxsplit = 1)
+  let command = if parts.len > 0: parts[0].toLowerAscii() else: ""
+  if command == "/subagent":
+    let task = if parts.len > 1: parts[1].strip() else: "Explore a demo task and report back."
+    demo.launchSubagent(conversation, task)
+    return readyVoid()
   if command in ["/form", "/permission", "/interactions"]:
     let wasIdle = conversation.activity == ChatActivityIdle
     if command in ["/form", "/interactions"]:
@@ -348,6 +440,12 @@ proc cancelTurn(provider: AgentChatProvider,
     return toFuture(Result[void, AgentChatError].err(
       AgentChatError(code: "not-found", message: "Demo session not found.")))
   let wasActive = conversation.activity == ChatActivityActive
+  conversation.cancelling = true
+  for agent in conversation.subagents:
+    if agent.state == SubagentRunning:
+      let child = demo.children.getOrDefault(agent.sessionId)
+      if child != nil:
+        discard cancelTurn(provider, AgentChatSessionRef(sessionId: child.sessionId))
   if conversation.activeStream.messageId.len > 0:
     demo.publishStreamContent(conversation, epochTime(), StepFailed)
   conversation.activeStream = DemoStream()
@@ -355,7 +453,10 @@ proc cancelTurn(provider: AgentChatProvider,
   conversation.queuedStreams.setLen(0)
   while conversation.pendingInteractions.len > 0:
     demo.removeDemoInteraction(conversation, conversation.pendingInteractions[0])
-  if wasActive:
+  conversation.cancelling = false
+  if wasActive and conversation.parentSessionId.len > 0:
+    demo.finishSubagent(conversation, true)
+  if wasActive and conversation.activity == ChatActivityIdle:
     demo.publishActivity(conversation, ChatActivityIdle)
   demo.publishStatus(conversation, "Demo turn cancelled.")
   readyVoid()
@@ -421,12 +522,12 @@ proc detachSession(provider: AgentChatProvider, session: AgentChatSessionRef) =
 
 proc tickConversation(demo: DemoChatProvider, conversation: DemoConversation,
     now: float = epochTime()) =
-  if conversation.attachedViews == 0:
+  if conversation.attachedViews == 0 and conversation.parentSessionId.len == 0:
     return
 
   demo.startNextStream(conversation, now)
-  if conversation.activeStream.messageId.len == 0 and
-      conversation.pendingInteractions.len == 0 and now >= conversation.nextAutonomousUpdate:
+  if conversation.parentSessionId.len == 0 and conversation.activity == ChatActivityIdle and
+      now >= conversation.nextAutonomousUpdate:
     demo.queueAssistant(
       "Live update: the demo provider is still connected and can stream changes.", conversation)
     conversation.nextAutonomousUpdate = now + 12.0
@@ -448,18 +549,43 @@ proc tickConversation(demo: DemoChatProvider, conversation: DemoConversation,
     conversation.nextAutonomousUpdate = now + 12.0
     if conversation.activity == ChatActivityIdle:
       demo.publishActivity(conversation, ChatActivityIdle)
+      if conversation.parentSessionId.len > 0:
+        demo.finishSubagent(conversation, false)
 
 proc tick(provider: AgentChatProvider) =
   let demo = provider.DemoChatProvider
   demo.tickConversation(demo.conversation)
   for conversation in demo.conversations.values:
     demo.tickConversation(conversation)
+  for child in demo.children.values:
+    demo.tickConversation(child)
 
 proc shutdown(provider: AgentChatProvider) =
   let demo = provider.DemoChatProvider
   demo.conversation.attachedViews = 0
   for conversation in demo.conversations.values:
     conversation.attachedViews = 0
+
+proc newDemoProvider(conversation: DemoConversation): DemoChatProvider =
+  DemoChatProvider(
+    rng: initRand(),
+    instanceId: "nev-demo",
+    source: "Demo",
+    available: true,
+    capabilities: {ListSessions, CreateSession, LoadSession, SendPrompt, CancelTurn,
+      RespondToInteraction},
+    attachmentPolicy: ChatAttachmentPolicy(allowImages: true, allowFiles: true),
+    conversation: conversation,
+    listSessionsImpl: listSessions,
+    createSessionImpl: createSession,
+    loadSessionImpl: loadSession,
+    sendPromptImpl: sendPrompt,
+    cancelTurnImpl: cancelTurn,
+    respondToInteractionImpl: respondToInteraction,
+    attachSessionImpl: attachSession,
+    detachSessionImpl: detachSession,
+    tickImpl: tick,
+    shutdownImpl: shutdown)
 
 when implModule:
   import misc/custom_logger
@@ -482,24 +608,7 @@ when implModule:
       ],
       revision: 1,
       queuedStreams: @[])
-    let provider = DemoChatProvider(
-      rng: initRand(),
-      instanceId: "nev-demo",
-      source: "Demo",
-      available: true,
-      capabilities: {ListSessions, CreateSession, LoadSession, SendPrompt, CancelTurn,
-        RespondToInteraction},
-      conversation: conversation,
-      listSessionsImpl: listSessions,
-      createSessionImpl: createSession,
-      loadSessionImpl: loadSession,
-      sendPromptImpl: sendPrompt,
-      cancelTurnImpl: cancelTurn,
-      respondToInteractionImpl: respondToInteraction,
-      attachSessionImpl: attachSession,
-      detachSessionImpl: detachSession,
-      tickImpl: tick,
-      shutdownImpl: shutdown)
+    let provider = newDemoProvider(conversation)
     if not provider.registerProvider():
       log lvlError, "Failed to register the streaming demo chat provider"
       return
