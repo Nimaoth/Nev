@@ -18,7 +18,8 @@ when implModule:
     text, padding, gap, layoutVertical, layoutHorizontal,
     layoutHorizontalReverse, node, wasClicked, size, alignCenter,
     UiBackendType, svg, themeTextStyle,
-    height, currentNode, UiColor, rgba
+    height, currentNode, UiColor, rgba, position, getTextArrangement,
+    UiTextLayoutOptions, textLayout
   from nuigi/widgets import button, tableColumnFill,
     tableColumnFit
   import nuigi/widgets/tree_table
@@ -439,23 +440,40 @@ when implModule:
 
       b.layoutHorizontal:
         discard b.fillX().fitY().backendGap(4)
+        var rowHeight = 14.0'f32
+        var layout: UiTextLayoutOptions
+        let terminal = b.backendType == UiBackendType.Terminal
+        if not terminal:
+          # Integer line height and baseline so the icon and the text snap to the same pixels.
+          let textStyle = b.themeTextStyle(UiStyleIndexDefaultText)[]
+          let metrics = b.getTextArrangement("M", textStyle.fontId, textStyle.fontSize, -1.0'f32, {})
+          rowHeight = max(14.0'f32, ceil(metrics.ascent - metrics.descent))
+          layout = UiTextLayoutOptions(lineHeight: rowHeight,
+            baseline: round(metrics.ascent + (rowHeight - (metrics.ascent - metrics.descent)) * 0.5'f32))
         b.node:
-          if b.backendType == UiBackendType.Terminal:
+          if terminal:
             discard b.size(1, 1).alignCenter()
           else:
-            discard b.size(14, 14).alignCenter()
+            discard b.size(14, rowHeight)
           discard b.textStyleIndex(int(UiStyleIndexMutedText))
           let icon = fileExplorerIcon(cursor.fieldName, fileCursor.kind)
           let tint = fileExplorerIconColor(icon,
             b.themeTextStyle(UiStyleIndexMutedText).textColor)
-          if not b.svg(icon, 14, 14, tint, pixelSnap = true):
+          if terminal:
             discard b.text(if fileCursor.kind == FileKind.Directory: "📁" else: "📄")
+          else:
+            b.node:
+              discard b.position(0, floor((rowHeight - 14.0'f32) * 0.5'f32))
+              if not b.svg(icon, 14, 14, tint, pixelSnap = true):
+                discard b.text(if fileCursor.kind == FileKind.Directory: "📁" else: "📄")
         b.node:
-          discard b.fillX().fitY()
-            .textStyleIndex(int(UiStyleIndexDefaultText))
-            .text(cursor.fieldName)
+          discard b.fillX().textStyleIndex(int(UiStyleIndexDefaultText))
+          if terminal:
+            discard b.fitY()
+          else:
+            discard b.height(rowHeight).textLayout(layout)
+          discard b.text(cursor.fieldName)
       b.node:
-        prof("rrrrrrrrrrr")
         let childCount = if fileCursor.kind == FileKind.Directory:
           cursor.childCount()
         else:
