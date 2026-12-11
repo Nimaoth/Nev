@@ -69,6 +69,7 @@ proc setTheme*(self: ThemeService, theme: Theme) =
 when implModule:
   import std/[json]
   import misc/[myjsonutils]
+  import ../tools/convert_vscode_theme
 
   logCategory "theme"
 
@@ -263,27 +264,63 @@ when implModule:
           if settings.hasKey("fontScale"):
             result.tokenColors[scope].fontScale = settings["fontScale"].jsonTo float
 
-  proc loadFromString*(input: string, path: string = "string"): Option[Theme] =
+  proc loadThemeJson(json: JsonNode, path: string): Option[Theme] =
     try:
-      let json = input.parseJson
-      var newTheme = json.jsonToTheme
-      if newTheme.name == "":
+      let converted = convertVsCodeTheme(json)
+      if converted.error.len > 0:
+        log lvlError, "Failed to convert theme from ", path, ": ", converted.error
+        return Theme.none
+      let newTheme = converted.theme.jsonToTheme
+      if json{"name"}.getStr == "":
         newTheme.name = path
       newTheme.path = path
       return some(newTheme)
     except CatchableError:
-      debugf"Failed to load theme from {path}: {getCurrentExceptionMsg()}"
+      log lvlError, "Failed to load theme from ", path, ": ", getCurrentExceptionMsg()
       debugf"{getCurrentException().getStackTrace()}"
       return Theme.none
 
-  proc themeLoadFromFile(vfs: VFS, path: string): Future[Option[Theme]] {.async: (raises: []).} =
-    try:
-      let jsonText = await vfs.read(path)
-      return loadFromString(jsonText, path)
-    except CatchableError:
-      debugf"Failed to load theme from {path}: {getCurrentExceptionMsg()}"
-      debugf"{getCurrentException().getStackTrace()}"
+  proc loadFromString*(input: string, path: string = "string"): Option[Theme] =
+    let parsed = parseThemeSource(input)
+    if parsed.error.len > 0:
+      log lvlError, "Failed to parse theme from ", path, ": ", parsed.error
       return Theme.none
+    return loadThemeJson(parsed.theme, path)
+
+  proc readThemeSource(vfs: VFS, path: string, stack: seq[string]): Future[ThemeConversion] {.async: (raises: []).} =
+    try:
+      let unixPath = path.replace('\\', '/')
+      let scheme = unixPath.find("://")
+      let normalized = if scheme >= 0:
+        unixPath[0 .. scheme + 2] & unixPath[scheme + 3 .. ^1].normalizePathUnix
+      else:
+        unixPath.normalizePathUnix
+      if normalized in stack or stack.len >= 64:
+        return ThemeConversion(error: "Cyclic or excessively deep theme include: " & normalized)
+      let parsed = parseThemeSource(await vfs.read(normalized))
+      if parsed.error.len > 0:
+        return ThemeConversion(error: normalized & ": " & parsed.error)
+      let source = parsed.theme
+      if source.isNevTheme or not source.hasKey("include"):
+        return parsed
+      let includePath = source["include"].getStr
+      let parentPath = if includePath.isVfsPath or includePath.isAbsolute:
+        includePath
+      else:
+        normalized.parentDirectory // includePath
+      let parent = await readThemeSource(vfs, parentPath, stack & normalized)
+      if parent.error.len > 0:
+        return parent
+      return mergeThemeSources(parent.theme, source)
+    except CatchableError as e:
+      return ThemeConversion(error: path & ": " & e.msg)
+
+  proc themeLoadFromFile(vfs: VFS, path: string): Future[Option[Theme]] {.async: (raises: []).} =
+    let parsed = await readThemeSource(vfs, path, @[])
+    if parsed.error.len > 0:
+      log lvlError, "Failed to load theme from ", path, ": ", parsed.error
+      return Theme.none
+    return loadThemeJson(parsed.theme, path)
 
   proc defaultTheme(): Theme =
     new result
