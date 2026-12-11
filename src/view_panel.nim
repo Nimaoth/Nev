@@ -1,6 +1,7 @@
-import std/options
+import std/[math, options, strutils]
 import platform, core_settings, nuigi
 from nuigi/widgets import button
+from nuigi/layout/flex import flex
 
 type
   ViewPanelCloseAction* = proc(keepHidden: bool) {.closure, gcsafe, raises: [].}
@@ -37,6 +38,43 @@ proc enqueueViewPanelAction(builder: var UiBuilder, action: ViewPanelCloseAction
 proc enqueueViewPanelAction(builder: var UiBuilder, action: ViewPanelAction)
     {.gcsafe, raises: [].} =
   builder.enqueueNextFrame(action)
+
+const
+  ViewPanelIconSize = 14.0'f32
+  ViewPanelSvgOpen = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">" &
+    "<path fill=\"none\" stroke=\"white\" stroke-width=\"1.8\" " &
+    "stroke-linecap=\"round\" stroke-linejoin=\"round\" d=\""
+  ViewPanelSvgClose = "\"/></svg>"
+  SplitVerticalIcon = ViewPanelSvgOpen & "M3 4 H21 V20 H3 Z M12 4 V20" & ViewPanelSvgClose
+  SplitHorizontalIcon = ViewPanelSvgOpen & "M3 4 H21 V20 H3 Z M3 12 H21" & ViewPanelSvgClose
+  HideIcon = ViewPanelSvgOpen & "M5 18 H19" & ViewPanelSvgClose
+  CloseIcon = ViewPanelSvgOpen & "M6 6 L18 18 M18 6 L6 18" & ViewPanelSvgClose
+
+proc viewPanelIconButton(builder: var UiBuilder, label, svgSource, fallback: string): bool
+    {.gcsafe, raises: [].} =
+  ## Icon-only button: transparent until hovered, icon centered in a fixed-size hit area.
+  if builder.backendType == UiBackendType.Terminal:
+    return builder.button(fallback)
+  const
+    ButtonWidth = ViewPanelIconSize + 8
+    ButtonHeight = ViewPanelIconSize + 4
+  builder.node("view-panel-" & label.toLowerAscii().replace(' ', '-')):
+    discard builder.size(ButtonWidth, ButtonHeight).flex(0, 0).semanticLabel(label)
+      .noChildHover().cornerRadius(3)
+    let hovered = builder.wasHovered()
+    if hovered:
+      discard builder.fillBackground().backgroundColor(
+        builder.themeStyle(UiStyleIndexMenuItemHover)[].fillColor)
+    let textStyle = if hovered: UiStyleIndexMenuItemHoverText else: UiStyleIndexDefaultText
+    builder.node:
+      discard builder.textStyleIndex(int(textStyle))
+      if builder.svg(svgSource, ViewPanelIconSize, ViewPanelIconSize,
+          builder.themeTextStyle(textStyle).textColor):
+        discard builder.position(floor((ButtonWidth - ViewPanelIconSize) * 0.5'f32),
+          floor((ButtonHeight - ViewPanelIconSize) * 0.5'f32))
+      else:
+        discard builder.fit().text(fallback)
+    result = builder.wasClicked()
 
 type ViewPanelCacheStorage = ref object of UiNodeStorageData
   hovered: bool
@@ -156,15 +194,15 @@ template viewPanel*(builder: var UiBuilder, key: string, active: bool,
                   .anchorsY(0.5, 0.5).pivotY(0.5).finishAnchors()
                 buttons
                 if viewPanelOptions.onSplitVertical != nil:
-                  if builder.button("|"):
+                  if builder.viewPanelIconButton("Split vertical", SplitVerticalIcon, "|"):
                     builder.enqueueViewPanelAction(viewPanelOptions.onSplitVertical)
                 if viewPanelOptions.onSplitHorizontal != nil:
-                  if builder.button("="):
+                  if builder.viewPanelIconButton("Split horizontal", SplitHorizontalIcon, "="):
                     builder.enqueueViewPanelAction(viewPanelOptions.onSplitHorizontal)
                 if viewPanelOptions.onClose != nil:
-                  if builder.button("-"):
+                  if builder.viewPanelIconButton("Hide", HideIcon, "-"):
                     builder.enqueueViewPanelAction(viewPanelOptions.onClose, true)
-                  if builder.button("x"):
+                  if builder.viewPanelIconButton("Close", CloseIcon, "x"):
                     builder.enqueueViewPanelAction(viewPanelOptions.onClose, false)
             builder.layoutHorizontal(viewPanelKey & "-header-content"):
               discard builder.fillX().fitY().backendGap(viewPanelOptions.headerContentGap)
