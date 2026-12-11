@@ -334,6 +334,7 @@ type
     onForkRequested*: ChatPromptAction
     onRestoreCheckpointRequested*: ChatPromptAction
     selectionReference: string
+    selectionLabel: string
     inputHandler: EventHandler
     promptNodeId: UiNodeId
     interactionInputNodes: seq[UiNodeId]
@@ -686,27 +687,34 @@ when implModule:
 
   var gChatHistoryView: ChatHistoryView
 
-  proc selectionReference(path: string, selection: Range[Point]): string =
-    if path.len == 0 or selection.a == selection.b:
-      return ""
+  proc selectionReference(path: string, selection: Range[Point]): (string, string) =
+    if path.len == 0:
+      return ("", "")
+    let name = path.splitPath.tail
+    if selection.a == selection.b:
+      return (path, name)
     let first = min(selection.a, selection.b)
     let last = max(selection.a, selection.b)
-    path & ":" & $(int(first.row) + 1) & ":" & $(int(first.column) + 1) &
+    let reference = path & ":" & $(int(first.row) + 1) & ":" & $(int(first.column) + 1) &
       "-" & $(int(last.row) + 1) & ":" & $(int(last.column) + 1)
+    var label = name & ":" & $(int(first.row) + 1)
+    if last.row != first.row:
+      label.add "-" & $(int(last.row) + 1)
+    (reference, label)
 
-  proc editorSelectionReference(editor: DocumentEditor): string =
+  proc editorSelectionReference(editor: DocumentEditor): (string, string) =
     if editor == nil or editor.currentDocument == nil:
-      return ""
+      return ("", "")
     let doc = editor.currentDocument
     if doc.filename.len == 0:
-      return ""
+      return ("", "")
     let textEditor = editor.getTextEditorComponent()
     if textEditor.isNone or textEditor.get.selections.len == 0:
-      return ""
+      return ("", "")
     let path = if not doc.vfs.isNil: doc.localizedPath() else: doc.filename
     selectionReference(path, textEditor.get.selections[^1])
 
-  proc currentSelectionReference(layout: LayoutService): string =
+  proc currentSelectionReference(layout: LayoutService): (string, string) =
     let current = layout.getActiveEditor(includeCommandLine = false, includePopups = false)
     if current.isSome:
       return editorSelectionReference(current.get)
@@ -715,11 +723,13 @@ when implModule:
       let view = views[i]
       if view of EditorView:
         return editorSelectionReference(view.EditorView.editor)
+    ("", "")
 
   proc updateSelectionReference(self: ChatHistoryView, layout: LayoutService) =
-    let reference = currentSelectionReference(layout)
-    if self.selectionReference != reference:
+    let (reference, label) = currentSelectionReference(layout)
+    if self.selectionReference != reference or self.selectionLabel != label:
       self.selectionReference = reference
+      self.selectionLabel = label
       self.markDirty()
 
   proc addSelectionReference(self: ChatHistoryView) =
@@ -3235,7 +3245,7 @@ when implModule:
           self.thumbnails.clear()
         self.chatInputPanel(b)
         discard b.backendGap(4).backendPadding(8, 0)
-        if self.selectionReference.len > 0 and b.button("Add selection"):
+        if self.selectionReference.len > 0 and b.button(self.selectionLabel):
           self.addSelectionReference()
         b.node:
           discard b.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow).backendGap(4)
