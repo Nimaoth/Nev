@@ -66,7 +66,7 @@ when implModule:
           prof("process")
           process(local.watcher)
         except Exception as e:
-          log lvlError, &"Failed to process file watcher: {e.msg}"
+          log lvlWarn, &"Failed to process file watcher: {e.msg}"
 
   type
     BomKind = enum
