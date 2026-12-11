@@ -1236,6 +1236,17 @@ when implModule:
               else: self.fontRender.flags = lcdFlags
               self.requestRender()
 
+            var hintingSelected = self.fontRender.hinting.ord
+            b.node():
+              discard b.fit()
+              discard b.copyTextStyleIndex(UiStyleIndexLabelText)
+              discard b.text("Glyph Hinting")
+            if b.dropdown(["None", "Light", "Full"], hintingSelected):
+              self.fontRender.setHinting(FontHinting(hintingSelected))
+              self.clearFontCaches()
+              self.nui.clearWidgetCaches()
+              self.requestRender()
+
             when not defined(emscripten):
               b.node():
                 discard b.fit()
@@ -2295,6 +2306,22 @@ when implModule:
   proc charWidthSdlPlatform(self: SdlPlatform): float = self.charWidthVal
   proc charGapSdlPlatform(self: SdlPlatform): float = self.charGapVal
 
+  proc setFontHintingSdlPlatform(self: SdlPlatform, hinting: string) {.gcsafe, raises: [].} =
+    let mode = case hinting.toLowerAscii
+      of "none": FontHinting.None
+      of "full": FontHinting.Full
+      of "light": FontHinting.Light
+      else:
+        log lvlWarn, &"Invalid ui.font-hinting '{hinting}', expected none, light or full; using light"
+        FontHinting.Light
+    if mode == self.fontRender.hinting:
+      return
+    self.fontRender.setHinting(mode)
+    self.clearFontCaches()
+    if self.nuiInitialized:
+      self.nui.clearWidgetCaches()
+    self.requestRender()
+
   proc setVsyncSdlPlatform(self: SdlPlatform, enabled: bool) {.gcsafe, raises: [].} =
     when defined(emscripten):
       if self.renderer != nil and not self.renderer.setRenderVSync(0):
@@ -2554,6 +2581,7 @@ when implModule:
     res.charGapImpl = proc(self: Platform): float = self.SdlPlatform.charGapSdlPlatform()
     res.getStatisticsStringImpl = proc(self: Platform): string = self.SdlPlatform.getStatisticsStringSdlPlatform()
     res.setVsyncImpl = proc(self: Platform, enabled: bool) = self.SdlPlatform.setVsyncSdlPlatform(enabled)
+    res.setFontHintingImpl = proc(self: Platform, hinting: string) = self.SdlPlatform.setFontHintingSdlPlatform(hinting)
     res.moveToMonitorImpl = proc(self: Platform, index: int) = self.SdlPlatform.moveToMonitorSdlPlatform(index)
     res.focusWindowImpl = proc(self: Platform) = self.SdlPlatform.focusWindowSdlPlatform()
     res.setClipboardTextImpl = proc(self: Platform, str: string) = self.SdlPlatform.setClipboardTextSdlPlatform(str)

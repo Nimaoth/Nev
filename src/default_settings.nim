@@ -37,6 +37,7 @@ proc fillDefaultSettings*(s: ConfigStore) =
   s.set("ui.ui-font-family-bold", "app://fonts/Ubuntu/Ubuntu-Bold.ttf")
   s.set("ui.ui-font-family-italic", "app://fonts/Ubuntu/Ubuntu-Italic.ttf")
   s.set("ui.ui-font-family-bold-italic", "app://fonts/Ubuntu/Ubuntu-BoldItalic.ttf")
+  s.set("ui.font-hinting", "light")
   s.set("ui.which-key-delay", 250)
   s.set("ui.which-key-show-when-mod", false)
   s.set("ui.which-key-no-progress", false)

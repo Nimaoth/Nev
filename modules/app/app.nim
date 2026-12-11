@@ -727,6 +727,8 @@ when implModule:
         self.applyFontSettings()
       if key == "" or key == "ui" or key == "ui.vsync":
         self.platform.setVsync(self.config.runtime.getUiVsync())
+      if key == "" or key == "ui" or key == "ui.font-hinting":
+        self.platform.setFontHinting(self.config.runtime.getUiFontHinting())
 
       if key == "" or key == "finder" or key == "finder.scoring":
         finderFuzzyMatchConfig.stateScores[StartMatch] =
@@ -821,6 +823,7 @@ when implModule:
     self.runConfigCommands("startup-commands")
 
     self.platform.setVsync(self.config.runtime.getUiVsync())
+    self.platform.setFontHinting(self.config.runtime.getUiFontHinting())
     self.configuredTheme = self.config.runtime.getUiTheme()
     await self.setTheme(self.configuredTheme)
 

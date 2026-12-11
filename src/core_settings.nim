@@ -182,6 +182,11 @@ proc getUiUiFontFamilyBoldItalic*(s: ConfigStore, def = string.default): string 
 proc setUiUiFontFamilyBoldItalic*(s: ConfigStore, value: string) =
   s.set("ui.ui-font-family-bold-italic", value)
 
+proc getUiFontHinting*(s: ConfigStore, def = string.default): string =
+  s.get("ui.font-hinting", def)
+proc setUiFontHinting*(s: ConfigStore, value: string) =
+  s.set("ui.font-hinting", value)
+
 proc getUiWhichKeyDelay*(s: ConfigStore, def = int.default): int =
   s.get("ui.which-key-delay", def)
 proc setUiWhichKeyDelay*(s: ConfigStore, value: int) =

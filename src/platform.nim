@@ -61,6 +61,7 @@ type
   GetStatisticsStringImpl* = proc(self: Platform): string {.gcsafe, raises: [].}
   LayoutTextImpl* = proc(self: Platform, text: string): seq[Rect] {.gcsafe, raises: [].}
   SetVsyncImpl* = proc(self: Platform, enabled: bool) {.gcsafe, raises: [].}
+  SetFontHintingImpl* = proc(self: Platform, hinting: string) {.gcsafe, raises: [].}
   MoveToMonitorImpl* = proc(self: Platform, index: int) {.gcsafe, raises: [].}
   FocusWindowImpl* = proc(self: Platform) {.gcsafe, raises: [].}
   SetClipboardTextImpl* = proc(self: Platform, str: string) {.gcsafe, raises: [].}
@@ -133,6 +134,7 @@ type
     preventDefaultImpl*: PreventDefaultImpl
     getStatisticsStringImpl*: GetStatisticsStringImpl
     setVsyncImpl*: SetVsyncImpl
+    setFontHintingImpl*: SetFontHintingImpl
     moveToMonitorImpl*: MoveToMonitorImpl
     focusWindowImpl*: FocusWindowImpl
     setClipboardTextImpl*: SetClipboardTextImpl
@@ -250,6 +252,10 @@ proc getStatisticsString*(self: Platform): string =
 proc setVsync*(self: Platform, enabled: bool) =
   if self.setVsyncImpl != nil:
     self.setVsyncImpl(self, enabled)
+
+proc setFontHinting*(self: Platform, hinting: string) =
+  if self.setFontHintingImpl != nil:
+    self.setFontHintingImpl(self, hinting)
 
 proc moveToMonitor*(self: Platform, index: int) =
   if self.moveToMonitorImpl != nil:

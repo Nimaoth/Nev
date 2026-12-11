@@ -115,6 +115,9 @@
     (setting ui-font-family-bold-italic "string" "app://fonts/Ubuntu/Ubuntu-BoldItalic.ttf"
       "Full path to the bold italic UI font file.")
 
+    (setting font-hinting "string" "light"
+      "Glyph hinting mode: \"none\" (smooth stroke weight across sizes), \"light\" (vertical snapping only) or \"full\" (the font's native hinting).")
+
     (setting which-key-delay "int" 250
       "After how many milliseconds the which key window opens.")
 
