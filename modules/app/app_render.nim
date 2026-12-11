@@ -196,6 +196,8 @@ proc updateWidgetTreeNui*(self: App, nui: var UiBuilder, frameIndex: int) {.rais
     prof("updateWidgetTreeNui")
     let themes = getServiceChecked(ThemeService)
     nui.syncThemeStyles(themes.theme)
+    if nui.backendType != UiBackendType.Terminal:
+      nui.syncThemeFontSizes(self.platform.fontSize.float32)
     let commands = getServiceChecked(CommandLineService)
     let layout = getServiceChecked(LayoutService)
     let runtimeConfig = self.config.runtime

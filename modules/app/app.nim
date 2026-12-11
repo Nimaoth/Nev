@@ -78,7 +78,9 @@ when implModule:
       settings*: JsonNode
 
   type EditorState = object
-    fontSize: float32 = 14
+    fontSize: float32
+    settingsFontSize: float32
+    theme: string
     lineDistance: float32 = 4
     fontRegular: string
     fontBold: string
@@ -138,6 +140,8 @@ when implModule:
 
       loadedFontSize: float
       loadedLineDistance: float
+      configuredFontSize: float
+      configuredTheme: string
 
       editors*: DocumentEditorService
 
@@ -197,9 +201,9 @@ when implModule:
     self.previewer = previewer
 
   proc setTheme*(self: App, path: string, force: bool = false) {.async: (raises: []).} =
+    self.reloadThemeFromConfig = false
     if not force and self.themes.theme.isNotNil and self.themes.theme.path == path:
       return
-    self.reloadThemeFromConfig = false
     let theme = theme.loadFromFile(self.vfs, path).await
     if theme.isSome:
       log(lvlInfo, fmt"Loaded theme {path}")
@@ -321,9 +325,6 @@ when implModule:
 
       log(lvlInfo, fmt"Restoring session {self.sessionFile}")
 
-      let fontSize = if state.fontSize == 0: 14.0 else: max(state.fontSize.float, 10.0)
-      self.loadedFontSize = fontSize
-      self.platform.fontSize = fontSize
       self.loadedLineDistance = state.lineDistance.float
       self.platform.lineDistance = state.lineDistance.float
       if state.fontRegular.len > 0: self.fontRegular = state.fontRegular
@@ -345,6 +346,15 @@ when implModule:
         self.workspace.addWorkspaceFolder(getCurrentDir().normalizePathUnix)
         self.config.groups.add(workspaceConfigDir)
         await self.loadConfigFrom(workspaceConfigDir, "workspace")
+
+      if stateJson.hasKey("fontSize") and state.fontSize > 0 and
+          (not stateJson.hasKey("settingsFontSize") or
+           state.settingsFontSize == self.configuredFontSize.float32):
+        self.loadedFontSize = state.fontSize.float
+        if self.backend != Backend.Terminal:
+          self.platform.fontSize = self.loadedFontSize
+      if state.theme.len > 0:
+        await self.setTheme(state.theme)
 
       if self.config.runtime.getEditorWatchWorkspaceConfig():
         log lvlInfo, &"Watch workspace config files: {workspaceConfigDir}"
@@ -615,7 +625,20 @@ when implModule:
       log lvlInfo, &"Set {setting}"
       self.config.runtime.set(path, value)
 
+  proc applyFontSizeSetting(self: App) =
+    let requestedSize = self.config.runtime.getUiFontSize()
+    if requestedSize < 1:
+      log lvlWarn, &"Invalid ui.font-size {requestedSize}; using 1"
+    let configuredSize = max(1.0, requestedSize)
+    if configuredSize != self.configuredFontSize:
+      self.configuredFontSize = configuredSize
+      self.loadedFontSize = configuredSize
+      if self.backend != Backend.Terminal:
+        self.platform.fontSize = configuredSize
+      self.platform.requestRender(true)
+
   proc applyFontSettings(self: App) =
+    self.applyFontSizeSetting()
     let runtimeConfig = self.config.runtime
     let fontRegular = runtimeConfig.getUiFontFamily()
     let fontBold = runtimeConfig.getUiFontFamilyBold()
@@ -695,9 +718,12 @@ when implModule:
   proc setupConfigChangeHandlers(self: App) =
     discard self.config.runtime.onConfigChanged.subscribe proc(key: string) =
       if key == "" or key == "ui" or key == "ui.theme":
-        self.reloadThemeFromConfig = true
+        let configuredTheme = self.config.runtime.getUiTheme()
+        if configuredTheme != self.configuredTheme:
+          self.configuredTheme = configuredTheme
+          self.reloadThemeFromConfig = true
       if key == "" or key == "ui" or key.startsWith("ui.font-family") or
-          key.startsWith("ui.ui-font-family"):
+          key.startsWith("ui.ui-font-family") or key == "ui.font-size":
         self.applyFontSettings()
       if key == "" or key == "ui" or key == "ui.vsync":
         self.platform.setVsync(self.config.runtime.getUiVsync())
@@ -777,13 +803,13 @@ when implModule:
     self.themes = services.getServiceChecked(ThemeService)
     self.vfs = self.vfsService.vfs
 
-    self.platform.fontSize = 14
     self.platform.lineDistance = 4
 
     self.fallbackFonts.add "app://fonts/Noto_Sans_Symbols_2/NotoSansSymbols2-Regular.ttf"
     self.fallbackFonts.add "app://fonts/NotoEmoji/NotoEmoji.otf"
 
     self.setupDefaultKeybindings()
+    self.applyFontSizeSetting()
     self.applySettingsFromAppOptions()
     self.runEarlyCommandsFromAppOptions()
 
@@ -791,11 +817,12 @@ when implModule:
     await self.loadAppAndUserSettings()
 
     self.applySettingsFromAppOptions()
+    self.applyFontSettings()
     self.runConfigCommands("startup-commands")
 
     self.platform.setVsync(self.config.runtime.getUiVsync())
-    self.applyFontSettings()
-    asyncSpawn self.setTheme(self.config.runtime.getUiTheme())
+    self.configuredTheme = self.config.runtime.getUiTheme()
+    await self.setTheme(self.configuredTheme)
 
     self.commands.defaultCommandHandler = proc(command: Option[string]): Option[string] =
       if command.isSome:
@@ -1045,12 +1072,14 @@ when implModule:
 
   proc captureAppState(self: App): EditorState =
     var state = EditorState()
+    state.fontSize = self.loadedFontSize.float32
+    state.settingsFontSize = self.configuredFontSize.float32
+    if self.themes.theme != nil:
+      state.theme = self.themes.theme.path
 
     if self.backend == Backend.Terminal:
-      state.fontSize = self.loadedFontSize
       state.lineDistance = self.loadedLineDistance
     else:
-      state.fontSize = self.platform.fontSize
       state.lineDistance = self.platform.lineDistance
 
     state.fontRegular = self.fontRegular
@@ -1159,9 +1188,16 @@ when implModule:
     discard self.layout.createAndAddView(textDocument)
 
   proc changeFontSize*(self: App, amount: float32) =
-    self.platform.fontSize = self.platform.fontSize + amount.float
-    log lvlInfo, fmt"current font size: {self.platform.fontSize}"
-    self.toast.showToast("Info", &"Font Size: {self.platform.fontSize}", "info")
+    self.loadedFontSize = max(1.0, self.loadedFontSize + amount.float)
+    if self.backend != Backend.Terminal:
+      self.platform.fontSize = self.loadedFontSize
+    log lvlInfo, fmt"current font size: {self.loadedFontSize}"
+    self.toast.showToast("Info", &"Font Size: {self.loadedFontSize}", "info")
+    self.platform.requestRender(true)
+
+  proc changeFontScale*(self: App, amount: float32) =
+    self.platform.nui.fontScale = max(0.1'f32, self.platform.nui.fontScale + amount)
+    self.toast.showToast("Info", &"Font Scale: {self.platform.nui.fontScale}", "info")
     self.platform.requestRender(true)
 
   proc changeLineDistance*(self: App, amount: float32) =

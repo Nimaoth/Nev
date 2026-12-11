@@ -14,6 +14,10 @@ proc measureThemeText(text: openArray[char], fontId: UiFontId,
     fontSize, maxWidth: float32, textFlags: UiTextFlags): UiTextArrangement {.raises: [].} =
   discard
 
+proc measureScaledText(text: openArray[char], fontId: UiFontId,
+    fontSize, maxWidth: float32, textFlags: UiTextFlags): UiTextArrangement {.raises: [].} =
+  result.fontSize = fontSize
+
 proc uiColor(c: Color): UiColor = rgba(c.r, c.g, c.b, c.a)
 
 proc gruvboxTheme(): Theme =
@@ -29,6 +33,32 @@ proc checkDefaultColors(nui: UiBuilder) =
     check nui.themeTextStyle(index)[].textColor == defaults.themeTextStyle(index)[].textColor
 
 suite "Nuigi application theme synchronization":
+  test "base size controls all text roles without compounding":
+    var nui = newBuilder(measureThemeText)
+    let defaults = initDefaultThemeTextStyles()
+    discard nui.beginUiFrame(UiFrameContext())
+    nui.syncThemeFontSizes(20)
+    for index in UiStyleIndexDefaultText .. UiTextStyleIndex.high:
+      let expected = 20 * defaults[index.int - 1].fontSize /
+        defaults[UiStyleIndexDefaultText.int - 1].fontSize
+      check nui.themeTextStyle(index)[].fontSize == expected
+      check nui.frame.texts[index.int - 1].fontSize == expected
+    check nui.defaultText.fontSize == 20
+    check nui.themeTextStyle(UiStyleIndexDefaultMono)[].fontSize == 20
+    nui.syncThemeFontSizes(10)
+    check nui.themeTextStyle(UiStyleIndexDefaultText)[].fontSize == 10
+    check nui.themeTextStyle(UiStyleIndexDefaultMono)[].fontSize == 10
+    nui.endUiFrame()
+
+  test "global scale applies independently to both font roles":
+    var nui = newBuilder(measureScaledText)
+    nui.syncThemeFontSizes(20)
+    nui.fontScale = 1.5
+    for index in [UiStyleIndexDefaultText, UiStyleIndexDefaultMono]:
+      let style = nui.themeTextStyle(index)[]
+      check style.fontSize == 20
+      check nui.getTextArrangement("text", style.fontId, style.fontSize).fontSize == 30
+
   test "every named style reaches persistent and current-frame slots":
     let theme = Theme()
     for index in UiStyleIndexDefault .. UiStyleIndex.high:

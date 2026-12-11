@@ -131,6 +131,17 @@ proc changeFontSizeWrapper(args: string): string {.gcsafe.} =
     except CatchableError:
       return "Failed to execute command .change-font-size: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()
 
+proc changeFontScaleWrapper(args: string): string {.gcsafe.} =
+  ## Adjust the temporary global font scale.
+  {.gcsafe.}:
+    try:
+      let args {.used.} = args.parseJsonexArgs()
+      let self: App = ({.gcsafe.}: gApp)
+      changeFontScale(self, getArg[float32](args.unnamed, args.named, 0, "amount"))
+      return ""
+    except CatchableError:
+      return "Failed to execute command .change-font-scale: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()
+
 proc changeLineDistanceWrapper(args: string): string {.gcsafe.} =
   {.gcsafe.}:
     try:
@@ -672,6 +683,9 @@ proc registerCommands(commands: CommandService) =
     name: "help", execute: helpWrapper, active: false,))
   discard commands.registerCommand(command_service.Command(
     name: "change-font-size", execute: changeFontSizeWrapper, active: false,))
+  discard commands.registerCommand(command_service.Command(
+    name: "change-font-scale", execute: changeFontScaleWrapper, active: false,
+    description: """Adjust the temporary global font scale.""",))
   discard commands.registerCommand(command_service.Command(
     name: "change-line-distance", execute: changeLineDistanceWrapper, active: false,))
   discard commands.registerCommand(command_service.Command(

@@ -137,6 +137,11 @@ proc getUiTheme*(s: ConfigStore, def = string.default): string =
 proc setUiTheme*(s: ConfigStore, value: string) =
   s.set("ui.theme", value)
 
+proc getUiFontSize*(s: ConfigStore, def = float.default): float =
+  s.get("ui.font-size", def)
+proc setUiFontSize*(s: ConfigStore, value: float) =
+  s.set("ui.font-size", value)
+
 proc getUiFontFamily*(s: ConfigStore, def = string.default): string =
   s.get("ui.font-family", def)
 proc setUiFontFamily*(s: ConfigStore, value: string) =

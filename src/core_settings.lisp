@@ -88,6 +88,9 @@
     (setting theme "string" "app://themes/gruvbox-dark.json"
       "VFS path of the theme.")
 
+    (setting font-size "float" 15.0
+      "Base font size for monospace and UI text. Runtime changes are saved in the session until this setting changes.")
+
     (setting font-family "string" "app://fonts/DejaVuSansMono.ttf"
       "Full path to the monospace regular font file used by editors and terminals.")
 

@@ -28,6 +28,7 @@ proc fillDefaultSettings*(s: ConfigStore) =
   s.set("ui.command-line.floating-y", 0.2)
   s.set("ui.command-line.floating-width", 0.4)
   s.set("ui.theme", "app://themes/gruvbox-dark.json")
+  s.set("ui.font-size", 15)
   s.set("ui.font-family", "app://fonts/DejaVuSansMono.ttf")
   s.set("ui.font-family-bold", "app://fonts/DejaVuSansMono-Bold.ttf")
   s.set("ui.font-family-italic", "app://fonts/DejaVuSansMono-Oblique.ttf")

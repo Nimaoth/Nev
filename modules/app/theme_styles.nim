@@ -39,6 +39,20 @@ proc styleColor(theme: Theme, key: string, fallback: UiColor): UiColor =
     return rgba(tint.r, tint.g, tint.b, tint.a)
   fallback
 
+proc syncThemeFontSizes*(nui: var UiBuilder, baseSize: float32) =
+  let defaults = initDefaultThemeTextStyles()
+  let defaultSize = defaults[UiStyleIndexDefaultText.int - 1].fontSize
+  for index in UiStyleIndexDefaultText .. UiTextStyleIndex.high:
+    var style = nui.themeTextStyle(index)[]
+    style.fontSize = baseSize * defaults[index.int - 1].fontSize / defaultSize
+    nui.setThemeTextStyle(index.uint16, style)
+    if index.int <= nui.frame.texts.len:
+      nui.frame.texts[index.int - 1] = style
+  for i in UiTextStyleIndex.high.int ..< nui.themeTextStyles.len:
+    nui.themeTextStyles[i].fontSize = baseSize
+    if i < nui.frame.texts.len:
+      nui.frame.texts[i].fontSize = baseSize
+
 proc syncThemeStyles*(nui: var UiBuilder, theme: Theme) =
   prof("syncThemeStyles")
   let defaultStyles = initDefaultThemeStyles()

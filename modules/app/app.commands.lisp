@@ -15,6 +15,7 @@
   (command quitImmediately [(exitCode int 0)] () "")
   (command help [(about string "")] () "")
   (command changeFontSize [(amount float32)] () "")
+  (command changeFontScale [(amount float32)] () "Adjust the temporary global font scale.")
   (command changeLineDistance [(amount float32)] () "")
   (command toggleStatusBarLocation [] () "")
   (command logs [(slot string "")] () "")
