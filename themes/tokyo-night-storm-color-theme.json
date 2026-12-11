@@ -34,6 +34,7 @@
     },
     "semanticClass": "tokyo-night-storm",
     "colors": {
+        "whitespace.foreground": "#363249FF",
         "foreground": "#7982a9",
         "descriptionForeground": "#545c7e",
         "focusBorder": "#545c7e33",

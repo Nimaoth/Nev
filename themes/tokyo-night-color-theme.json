@@ -34,6 +34,7 @@
     },
     "semanticClass": "tokyo-night",
     "colors": {
+        "whitespace.foreground": "#2C2931FF",
         "matching-text-highlight": "#79494956",
         "foreground": "#787c99",
         "descriptionForeground": "#515670",

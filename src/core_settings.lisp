@@ -148,8 +148,8 @@
     (setting whitespace-char "string" "·"
       "Character to use when rendering whitespace. If this is the empty string or not set then spaces are not rendered.")
 
-    (setting whitespace-color "string" "comment"
-      "Color of rendered whitespace. Can be a theme key or hex color (e.g #ff00ff).")
+    (setting whitespace-color "string" "&whitespace.foreground"
+      "Color of rendered whitespace. Can be a token theme key, a color theme key prefixed with & (e.g &whitespace.foreground), or hex color (e.g #ff00ff).")
 
     (setting scroll-speed "float" 50.0
       "How many pixels (or rows in the terminal) to scroll per scroll wheel tick.")

@@ -48,7 +48,7 @@ proc fillDefaultSettings*(s: ConfigStore) =
   s.set("ui.rainbow-parentheses", false)
   s.set("ui.indent-guide", true)
   s.set("ui.whitespace-char", "·")
-  s.set("ui.whitespace-color", "comment")
+  s.set("ui.whitespace-color", "&whitespace.foreground")
   s.set("ui.scroll-speed", 50)
   s.set("ui.smooth-scroll", true)
   s.set("ui.smooth-scroll-speed", 25)

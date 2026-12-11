@@ -7,6 +7,7 @@
     ],
     "type": "dark",
     "colors": {
+        "whitespace.foreground": "#403E3EFF",
         "default.background": "#00000000",
         "default.border": "#00000000",
         "window.background": "#32302FFF",

@@ -2552,8 +2552,13 @@ proc createUINui*(self: TextDocumentEditor, nui: var UiBuilder) {.gcsafe, raises
           discard
         try:
           let foreground = nui.themeTextStyle(UiStyleIndexDefaultText)[].textColor.toColor
+          let colorName = self.config.getUiWhitespaceColor()
           storage.whitespaceColor = if storage.theme != nil:
-            storage.theme.tokenColor(self.config.getUiWhitespaceColor(), foreground)
+            if colorName.startsWith("&"):
+              storage.theme.colors.getOrDefault(colorName[1..^1],
+                storage.theme.tokenColor("comment", foreground))
+            else:
+              storage.theme.tokenColor(colorName, foreground)
           else:
             foreground
         except:

@@ -7,6 +7,7 @@
     ],
     "type": "dark",
     "colors": {
+        "whitespace.foreground": "#283136FF",
         "titleBar.background": "#0F1919",
         "titleBar.foreground": "#ABB2BF",
         "list.activeSelectionBackground": "#2D4545",

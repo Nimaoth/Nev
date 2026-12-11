@@ -511,6 +511,7 @@ when implModule:
     result.colors["editorWarning.border"] = parseHexVarTemp "00000000"
     result.colors["editorWarning.foreground"] = parseHexVarTemp "fc9867"
     result.colors["editorWhitespace.foreground"] = parseHexVarTemp "5b595c"
+    result.colors["whitespace.foreground"] = parseHexVarTemp "3a373b"
     result.colors["editorWidget.background"] = parseHexVarTemp "403e41"
     result.colors["editorWidget.border"] = parseHexVarTemp "403e41"
     result.colors["errorForeground"] = parseHexVarTemp "ff6188"

@@ -117,6 +117,28 @@ proc shifted(value: string, light: bool, amount = 0.08): string =
   channels[3] = 255
   hexColor(channels)
 
+proc translucentOver(value, background: string): string =
+  ## Converts an opaque highlight to a translucent color that composites to the
+  ## same color over `background`, so stacked text highlights stay visible.
+  let color = colorChannels(value)
+  if color[3] < 255:
+    return hexColor(color)
+  let bg = colorChannels(background)
+  for alpha in countup(128, 255, 8):
+    var channels = color
+    var valid = true
+    for i in 0 .. 2:
+      channels[i] = int(round(bg[i].float + (color[i] - bg[i]).float * 255 / alpha.float))
+      valid = valid and channels[i] in 0 .. 255
+    channels[3] = alpha
+    if valid:
+      return hexColor(channels)
+  var channels = color
+  for i in 0 .. 2:
+    channels[i] = clamp(int(round(bg[i].float + (color[i] - bg[i]).float * 255 / 224)), 0, 255)
+  channels[3] = 224
+  hexColor(channels)
+
 const MinWindowContrast = 10.0
 
 proc luminance(channels: array[4, int]): float =
@@ -185,6 +207,7 @@ proc convertPalette(source: JsonNode, light: bool): JsonNode =
   widget("window-content stage", window, border)
   widget("panel panel-active", view, border)
   widget("panel-active", view, sourceColor(colors, "panelTitle.activeBorder", border))
+  set("whitespace.foreground", shifted(view, light, 0.07))
   widget("panel2 panel2-active", secondary, border)
   widget("card", sourceColor(colors, "editorWidget.background", secondary), border)
   widget("button", sourceColor(colors, "button.background", accent),
@@ -218,12 +241,14 @@ proc convertPalette(source: JsonNode, light: bool): JsonNode =
   widget("row-alt", sourceColor(colors, "list.inactiveSelectionBackground", secondary))
   widget("tooltip context", sourceColor(colors, "editorHoverWidget.background", secondary),
     sourceColor(colors, "editorHoverWidget.border", border))
-  widget("cursor", sourceColor(colors, "editor.lineHighlightBackground", shifted(view, light, 0.03)),
+  proc highlight(name, background: string, outline = TRANSPARENT) =
+    widget(name, translucentOver(background, view), outline)
+  highlight("cursor", sourceColor(colors, "editor.lineHighlightBackground", shifted(view, light, 0.03)),
     sourceColor(colors, "editor.lineHighlightBorder", TRANSPARENT))
-  widget("selection", sourceColor(colors, "editor.selectionBackground selection.background", selected))
-  widget("search-match", sourceColor(colors, "editor.findMatchBackground", selected),
+  highlight("selection", sourceColor(colors, "editor.selectionBackground selection.background", selected))
+  highlight("search-match", sourceColor(colors, "editor.findMatchBackground", selected),
     sourceColor(colors, "editor.findMatchBorder", TRANSPARENT))
-  widget("matching-text", sourceColor(colors, "editor.wordHighlightBackground editor.selectionHighlightBackground", selected),
+  highlight("matching-text", sourceColor(colors, "editor.wordHighlightBackground editor.selectionHighlightBackground", selected),
     sourceColor(colors, "editor.wordHighlightBorder", TRANSPARENT))
   for kind in ["inserted", "removed", "changed"]:
     let status = case kind
@@ -233,7 +258,7 @@ proc convertPalette(source: JsonNode, light: bool): JsonNode =
     let tint = sourceColor(colors, "editorGutter." & status & "Background", accent)
     for area in ["line", "text"]:
       let key = "diffEditor." & kind & area.capitalizeAscii & "Background"
-      widget("diff-" & kind & "-" & area, sourceColor(colors, key, tint[0 .. 6] & "33"))
+      highlight("diff-" & kind & "-" & area, sourceColor(colors, key, tint[0 .. 6] & "33"))
   text("small muted signature-inactive signature-inactive-param", muted)
   text("button button-hover", sourceColor(colors, "button.foreground", fg))
   text("menu-item", sourceColor(colors, "menu.foreground editorSuggestWidget.foreground", fg))

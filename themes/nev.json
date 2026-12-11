@@ -3,6 +3,7 @@
     "name": "Nev Default",
     "type": "dark",
     "colors": {
+        "whitespace.foreground": "#242427FF",
         "default.background": "#00000000",
         "default.border": "#00000000",
         "window.background": "#121214FF",

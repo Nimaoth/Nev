@@ -4,6 +4,7 @@
     "type": "dark",
     "semanticHighlighting": true,
     "colors": {
+        "whitespace.foreground": "#3A3142FF",
         "focusBorder": "#1f212b",
         "foreground": "#ffffff",
         "widget.shadow": "#2a2139",
