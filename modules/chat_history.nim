@@ -258,6 +258,7 @@ type
     messages: seq[ChatMessage]
     connectionInteractions: seq[ChatMessage]
     rows: seq[ChatHistoryRow] ## content: -1 = prompt actions, -2 = run summary.
+    userRows: seq[int] ## Rendered user blocks, in row order.
     thinkingRuns: seq[ChatThinkingRun]
     expandedRuns: Table[string, bool]
     hoveredGuide: string ## Indent guide highlighted this frame (shared by all rows of a block).
@@ -761,6 +762,7 @@ when implModule:
       previousRuns[run.id] = run.completed
     self.thinkingRuns = @[]
     self.rows.setLen(0)
+    self.userRows.setLen(0)
     var activeRuns = initTable[string, bool]()
     var first = 0
     while first < self.messages.len:
@@ -848,6 +850,9 @@ when implModule:
         self.rows.add ordinary
       runTimings[run.id] = runTiming
       first = last
+    for index, row in self.rows:
+      if row.content >= 0 and self.messages[row.message].role == User:
+        self.userRows.add index
     self.expandedRuns = activeRuns
     self.stepTimings = stepTimings
     self.runTimings = runTimings
@@ -2792,6 +2797,126 @@ when implModule:
       discard b.anchors(1, 1, 1, 1).offsets(-right, -bottom, -right, -bottom)
         .pivot(1, 1).finishAnchors()
 
+  proc pinnedUserRow(self: ChatHistoryView): int =
+    let visible = self.list.visibleItemRange()
+    if visible.last < visible.first:
+      return -1
+    var low = 0
+    var high = self.userRows.len
+    while low < high:
+      let middle = (low + high) div 2
+      if self.userRows[middle] <= visible.first:
+        low = middle + 1
+      else:
+        high = middle
+    if low == 0:
+      return -1
+    var position = low - 1
+    let message = self.rows[self.userRows[position]].message
+    while position > 0 and self.rows[self.userRows[position - 1]].message == message:
+      dec position
+    let first = self.userRows[position]
+    while position < self.userRows.len and
+        self.rows[self.userRows[position]].message == message:
+      if self.userRows[position] >= visible.first and self.userRows[position] <= visible.last:
+        return -1
+      inc position
+    first
+
+  proc pinnedPromptText(b: var UiBuilder, message: ChatMessage, width: float32): string =
+    var value = ""
+    for content in message.blocks:
+      if content.kind == Interaction and content.overlay:
+        continue
+      let part = if content.kind == Image:
+          (if content.text.len > 0: "[Image: " & content.text & "]" else: "[Image]")
+        else:
+          content.text
+      if part.len > 0:
+        if value.len > 0:
+          value.add '\n'
+        value.add part
+      if value.len >= 4096:
+        break
+    if value.len == 0:
+      value = "[Attachment]"
+    let style = b.themeTextStyle(UiStyleIndexDefaultText)
+    let lineHeight = max(1.0'f32, b.getTextArrangement("M", style.fontId, style.fontSize).size.y)
+    let maxHeight = lineHeight * 2
+    let textWidth = max(1.0'f32, width)
+    if value.len <= 4096 and
+        b.getTextArrangement(value, style.fontId, style.fontSize, textWidth).size.y <= maxHeight:
+      return value
+    var boundaries = @[0]
+    for index in 1 ..< min(value.len, 4096):
+      if (value[index].ord and 0xC0) != 0x80:
+        boundaries.add index
+    var low = 0
+    var high = boundaries.len
+    while low < high:
+      let middle = (low + high) div 2
+      let candidate = value[0 ..< boundaries[middle]] & "..."
+      if b.getTextArrangement(candidate, style.fontId, style.fontSize, textWidth).size.y <= maxHeight:
+        low = middle + 1
+      else:
+        high = middle
+    value[0 ..< boundaries[max(0, low - 1)]] & "..."
+
+  proc buildPinnedPromptShadow(b: var UiBuilder, nodeIndex, panelIndex: int) =
+    let panel = b.frame.nodes[panelIndex]
+    b.frame.nodes[nodeIndex].pos.y = panel.pos.y + panel.size.y
+    var commands = b.frame.arena[].allocEmptyArray(5, UiRenderCommand)
+    for y in 0 ..< 5:
+      let opacity = (5 - y).float32 / 5
+      commands.add UiRenderCommand(kind: CmdRectFill,
+        pos: nuiMath.vec2(0, y.float32), size: nuiMath.vec2(panel.size.x, 1),
+        color: rgba(0.0'f32, 0.0'f32, 0.0'f32, 0.24'f32 * opacity * opacity))
+    b.withParent(nodeIndex):
+      discard b.customRenderCommands(commands)
+
+  proc buildPinnedPrompt(b: var UiBuilder, nodeIndex, userData: int) =
+    let self = cast[ChatHistoryView](userData)
+    let rowIndex = self.pinnedUserRow()
+    if rowIndex < 0:
+      return
+    let message = self.messages[self.rows[rowIndex].message]
+    let scrollbar = if b.backendType == UiBackendType.Terminal: 1.0'f32 else: 10.0'f32
+    let padding = if b.backendType == UiBackendType.Terminal: 1.0'f32 else: 8.0'f32
+    let width = max(1.0'f32,
+      (b.frame.nodes[nodeIndex].size.x - scrollbar - padding * 2) * 0.9'f32)
+    let text = b.pinnedPromptText(message, width - padding * 2)
+    let panelIndex = b.nodes.len
+    b.node("chat-pinned-prompt-bar"):
+      discard b.anchorsX(0, 1).offsetsX(0, -scrollbar).finishAnchors().fitY()
+        .fillBackground().styleIndex(if self.active: UiStyleIndexPanelActive else: UiStyleIndexPanel)
+        .backendPadding(8, 0).maskChildren()
+      b.node:
+        discard b.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow)
+          .justifyContent(FlexJustifyEnd)
+        b.node("chat-pinned-prompt"):
+          discard b.width(width).fitY().fillBackground()
+            .styleIndex(b.themeStyleIndices.getOrDefault(
+              "chat-user-message", UiStyleIndexSelection.uint16))
+            .backendPadding(8, 1).cornerRadius(4).noChildHover()
+            .focusable({FocusTabStop, FocusActivatable}).semanticRole(SemanticButton)
+            .textStyleIndex(int(UiStyleIndexDefaultText)).wrapText().text(text)
+          if b.backendType == UiBackendType.Terminal:
+            discard b.paddingY(0)
+          if b.wasClicked() or b.wasFocusActivated():
+            let messageId = message.id
+            b.enqueueNextFrame(proc() =
+              for index in self.userRows:
+                if self.messages[self.rows[index].message].id == messageId:
+                  self.revealLatest = false
+                  discard self.list.scrollToItemAtOffset(index, 0)
+                  self.markDirty()
+                  break)
+    if b.backendType != UiBackendType.Terminal:
+      b.node("chat-pinned-prompt-shadow"):
+        discard b.anchorsX(0, 1).offsetsX(0, -scrollbar).finishAnchors()
+          .height(5).noHover().noChildHover()
+          .deferBuild(buildPinnedPromptShadow, panelIndex)
+
   proc chatInputPanel(self: ChatHistoryView, b: var UiBuilder) =
     var background = b.themeStyle(
       if self.active: UiStyleIndexPanelActive else: UiStyleIndexPanel)[].fillColor
@@ -3046,6 +3171,10 @@ when implModule:
           b.debugName("chat-latest-overlay")
           discard b.anchors(0, 0, 1, 1).finishAnchors().noHover()
           discard b.deferBuild(buildLatestOverlay, cast[int](self))
+        b.node:
+          b.debugName("chat-pinned-prompt-overlay")
+          discard b.anchors(0, 0, 1, 1).finishAnchors().noHover()
+          discard b.deferBuild(buildPinnedPrompt, cast[int](self))
         if self.overlayInteractions().len > 0:
           b.node("chat-interaction-overlay"):
             interactionOverlay = b.currentNodeIndex

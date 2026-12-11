@@ -1218,6 +1218,116 @@ suite "Chat history":
       for node in b.frame.nodes:
         check node.debugName != "chat-latest"
 
+  test "offscreen user prompts pin above history and jump to their original row":
+    for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
+      var b = newBuilder(measureChatText, backendType = backend)
+      if backend == UiBackendType.Terminal:
+        for style in b.themeTextStyles.mitems:
+          style.fontSize = 1
+      let height = if backend == UiBackendType.Terminal: 20.0'f32 else: 180.0'f32
+      let history = ChatHistoryView.new()
+      history.setMessages(@[
+        ChatMessage(id: "first", role: User, blocks: @[
+          ChatBlock(id: "first-text", text: "First prompt")]),
+        ChatMessage(id: "answer1", role: Assistant, blocks: @[
+          ChatBlock(id: "answer", text: repeat("First answer\n", 50))]),
+        ChatMessage(id: "second", role: User, blocks: @[
+          ChatBlock(id: "second-text", text: "Second prompt")]),
+        ChatMessage(id: "answer2", role: Assistant, blocks: @[
+          ChatBlock(id: "answer", text: repeat("Second answer\n", 50))])])
+      proc pinned(b: UiBuilder): int =
+        for index, node in b.frame.nodes:
+          if node.debugName == "chat-pinned-prompt":
+            return index
+        -1
+      b.historyFrame(history, height = height)
+      var pin = b.pinned()
+      require pin >= 0
+      check b.nodeText(pin).text == "Second prompt".uiString
+      var panel = -1
+      var shadow = -1
+      for index, node in b.frame.nodes:
+        if node.debugName == "chat-pinned-prompt-bar":
+          panel = index
+        if node.debugName == "chat-pinned-prompt-shadow":
+          shadow = index
+      if backend == UiBackendType.Terminal:
+        check shadow == -1
+      else:
+        require panel >= 0 and shadow >= 0
+        check b.absoluteNodePos(shadow).y ==
+          b.absoluteNodePos(panel).y + b.frame.nodes[panel].size.y
+        check b.frame.nodes[shadow].size.x == b.frame.nodes[panel].size.x
+        let commands = b.nodeCustomCommands(shadow)[]
+        require commands.len == 5
+        for i in 0 ..< commands.len:
+          check commands[i].kind == CmdRectFill
+          check commands[i].pos.y == i.float32
+          check commands[i].size.y == 1
+          check commands[i].color.a > 0
+          if i > 0:
+            check commands[i].color.a < commands[i - 1].color.a
+      history.list.setViewportPosition(1, 0)
+      history.list.scrollByY(0)
+      b.historyFrame(history, height = height)
+      pin = b.pinned()
+      require pin >= 0
+      check b.nodeText(pin).text == "First prompt".uiString
+      let mouse = b.absoluteNodePos(pin) + b.frame.nodes[pin].size * 0.5'f32
+      let beforeWheel = history.list.getViewportPosition()
+      b.historyFrame(history, height = height, input = UiInputSnapshot(mouse: mouse))
+      b.historyFrame(history, height = height, input = UiInputSnapshot(mouse: mouse,
+        wheel: nuiMath.vec2(0, -2)))
+      for i in 0 ..< 5:
+        b.historyFrame(history, height = height, input = UiInputSnapshot(mouse: mouse))
+      check history.list.getViewportPosition() != beforeWheel
+      b.historyFrame(history, height = height, input = UiInputSnapshot(mouse: mouse,
+        mousePressed: {MouseLeft}, mouseDown: {MouseLeft}))
+      b.historyFrame(history, height = height, input = UiInputSnapshot(mouse: mouse,
+        mouseReleased: {MouseLeft}))
+      b.historyFrame(history, height = height)
+      check history.list.visibleItemRange().first == 0
+      check b.pinned() == -1
+      history.list.setViewportPosition(2, 0)
+      history.list.scrollByY(0)
+      b.historyFrame(history, height = height)
+      check b.pinned() == -1
+      history.list.setViewportPosition(3, 0)
+      history.list.scrollByY(0)
+      b.historyFrame(history, height = height)
+      pin = b.pinned()
+      require pin >= 0
+      check b.nodeText(pin).text == "Second prompt".uiString
+
+  test "a partially visible multi-block prompt is not pinned and long previews are bounded":
+    var b = newBuilder(measureChatText)
+    let history = ChatHistoryView.new()
+    let longPrompt = repeat("A long prompt with unicode café. ", 100)
+    history.setMessages(@[
+      ChatMessage(id: "prompt", role: User, blocks: @[
+        ChatBlock(id: "text", text: longPrompt),
+        ChatBlock(id: "image", kind: Image, text: "diagram")]),
+      ChatMessage(id: "answer", role: Assistant, blocks: @[
+        ChatBlock(id: "text", text: repeat("Response\n", 60))])])
+    b.historyFrame(history, width = 250, height = 180)
+    var pin = -1
+    for index, node in b.frame.nodes:
+      if node.debugName == "chat-pinned-prompt":
+        pin = index
+    require pin >= 0
+    let preview = $b.nodeText(pin).text
+    check preview.endsWith("...")
+    check preview.len < longPrompt.len
+    let style = b.themeTextStyle(UiStyleIndexDefaultText)
+    let textWidth = b.frame.nodes[pin].size.x - b.nodeStyle(pin).paddingX * 2
+    check b.getTextArrangement(preview, style.fontId, style.fontSize, textWidth).size.y <=
+      b.getTextArrangement("M", style.fontId, style.fontSize).size.y * 2
+    history.list.setViewportPosition(1, 0)
+    history.list.scrollByY(0)
+    b.historyFrame(history, width = 250, height = 180)
+    for node in b.frame.nodes:
+      check node.debugName != "chat-pinned-prompt"
+
   test "updates preserve the reading anchor when scrolled away from the bottom":
     var b = newBuilder(measureChatText)
     let history = ChatHistoryView.new()
