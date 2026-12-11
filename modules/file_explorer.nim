@@ -465,8 +465,12 @@ when implModule:
 
       discard b.fitY(false).height(ceil(b.currentNode.size.y))
 
-      if clicked and fileCursor.kind == FileKind.File:
-        discard getServiceChecked(LayoutService).openFile(fileCursor.fullPath)
+      if clicked:
+        if fileCursor.kind == FileKind.File:
+          discard getServiceChecked(LayoutService).openFile(fileCursor.fullPath)
+        else:
+          # The pending toggle is a single slot, so a chevron click doesn't toggle twice.
+          discard b.requestTreeTableToggle(cursor)
     except:
       discard
 

@@ -147,7 +147,7 @@
     "nuigi.Nimaoth.github.com": {
       "dir": "$deps/nuigi",
       "url": "https://github.com/Nimaoth/nuigi",
-      "commit": "d16acc3d65edf67a1ab979896aef5f55deeb7a8b",
+      "commit": "5d1335dc1df1c678019964d8923dfa67e39c2d2d",
       "version": ""
     },
     "vmath": {
@@ -325,7 +325,7 @@
       "requires \"https://github.com/ba0f3/libssh2.nim#a5cf5180cddf864b1bddbb0d35b3b5c499160176\"",
       "requires \"https://github.com/ba0f3/ssh2.nim#b45447fa3892024eb5ceb5d1516beba57bd68d05\"",
       "requires \"https://github.com/Nimaoth/nimtreesitter#f5bc34a47892dd9bab2d975bcad7e2992dd1f858\"",
-      "requires \"https://github.com/Nimaoth/nuigi#d16acc3d65edf67a1ab979896aef5f55deeb7a8b\"",
+      "requires \"https://github.com/Nimaoth/nuigi#5d1335dc1df1c678019964d8923dfa67e39c2d2d\"",
       "",
       "import strformat, strutils",
       "",
