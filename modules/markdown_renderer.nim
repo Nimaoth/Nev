@@ -105,7 +105,7 @@ when implModule:
       kind: BlockKind
       level: int ## Heading level
       indent: int ## Columns before the list marker
-      ordered: bool ## Numbered list item, the marker stays visible as text
+      marker: string ## Original ordered-list marker, including its punctuation
       checkbox: uint8 ## 0 none, 1 unchecked, 2 checked
 
     ImageLink = object
@@ -471,8 +471,9 @@ when implModule:
               node.hide()
             elif nodeType == "list_marker_dot" or nodeType == "list_marker_parenthesis":
               info.kind = ListItem
-              info.ordered = true
+              info.marker = e.text[node.startByte ..< node.endByte].strip()
               info.indent = node.startByte - lineStart
+              node.hide()
             elif nodeType.startsWith("list_marker"):
               info.kind = ListItem
               info.indent = node.startByte - lineStart
@@ -706,7 +707,7 @@ when implModule:
     var currentInfo = LineInfo()
 
     template endParagraph() =
-      if current.len > 0:
+      if current.len > 0 or currentInfo.kind == ListItem:
         result.add MdBlock(info: currentInfo, words: current)
         current = @[]
       currentInfo = LineInfo()
@@ -764,6 +765,8 @@ when implModule:
             (i >= styles.len or (styles[i] and FlagHidden) == 0):
           blank = false
           break
+      if lines.getOrDefault(lineStart).kind == ListItem:
+        blank = false
 
       if blank:
         endParagraph()
@@ -825,6 +828,9 @@ when implModule:
         let mono = b.themeTextStyle(UiStyleIndexDefaultMono)
         discard b.fontId(mono.fontId).fontSize(mono.fontSize * scale)
         discard b.textColor(b.themeStyle(UiStyleIndexAccent)[].fillColor)
+        if b.backendType != UiBackendType.Terminal:
+          discard b.backgroundColor(b.themeStyle(UiStyleIndexHeader)[].fillColor).cornerRadius(4)
+          b.debugName("markdown-inline-code")
       elif scale != 1.0:
         discard b.fontSize(b.themeTextStyle(UiStyleIndexDefaultText).fontSize * scale)
       if (flags and FlagLink) != 0:
@@ -920,17 +926,22 @@ when implModule:
     var styles = newSeqOfCap[InlineStyle](runs.len)
     var ascent = 0.0'f32
     var descent = 0.0'f32
+    var fontSize = 0.0'f32
     for run in runs:
       let style = b.inlineStyle(run.flags, scale)
       let metrics = b.getTextArrangement("M", style.fontId, style.fontSize, -1.0'f32, style.flags)
       ascent = max(ascent, metrics.ascent)
       descent = min(descent, metrics.descent)
+      fontSize = max(fontSize, style.fontSize)
       styles.add style
     var lineHeight = ascent - descent
     if lineHeight <= 0:
       # No font metrics available.
       ascent = styles[0].fontSize
       lineHeight = ascent * 1.25'f32
+    let spacedHeight = max(lineHeight, fontSize * 1.4'f32)
+    ascent += (spacedHeight - lineHeight) * 0.5'f32
+    lineHeight = spacedHeight
 
     var line = 0
     var x = 0.0'f32
@@ -944,6 +955,20 @@ when implModule:
       let emptyFirst = numLines > 1 and arrangement.glyphs.len > 0 and
         arrangement.glyphs[0].pos.y > ascent + 0.5'f32
       let top = line.float32 * lineHeight
+
+      if (run.flags and FlagCode) != 0:
+        for l in 0 ..< numLines:
+          if l == 0 and emptyFirst:
+            continue
+          let x0 = if l == 0: x else: 0.0'f32
+          let x1 = if l < arrangement.lineEnds.len: arrangement.lineEnds[l]
+            elif l == numLines - 1: endX
+            else: width
+          if x1 > x0:
+            b.node:
+              b.debugName("markdown-inline-code")
+              discard b.position(x0, top + l.float32 * lineHeight).size(x1 - x0, lineHeight)
+                .noHover().backgroundColor(b.themeStyle(UiStyleIndexHeader)[].fillColor).cornerRadius(4)
 
       if (run.flags and FlagLink) != 0:
         # The text node overlaps other runs, so links get one hit node per line below the text.
@@ -1055,7 +1080,7 @@ when implModule:
     var chunk = iter.next()
     b.layoutVertical:
       b.debugName("markdown-code")
-      discard b.fillX().fitY().styleIndex(UiStyleIndexPanel).fillBackground()
+      discard b.fillX().fitY().styleIndex(UiStyleIndexHeader).fillBackground()
         .paddingRelative(if b.backendType == UiBackendType.Terminal: 0.0'f32 else: 6.0'f32 / 18.0'f32).gap(0).maskChildren()
       for line in codeLines(text, code, styles):
         let start = content.offsetToPoint(line.first)
@@ -1123,46 +1148,59 @@ when implModule:
       b.renderTable(blk)
     of Paragraph, Heading:
       b.node:
-        discard b.fillX()
-        let width = b.currentWidth()
-        var runs: seq[InlineRun]
-        var height = -1.0'f32
-        if b.canLayoutInline(width) and inlineRuns(blk.words, info.kind == Heading, runs):
-          let scale = if info.kind == Heading: HeadingScales[clamp(info.level, 1, 6) - 1] else: 1.0'f32
-          height = b.renderInline(runs, scale, width)
-        if height >= 0:
-          discard b.height(height)
-        else:
-          discard b.fitY().flexLayout().flexDirection(FlexDirectionRow)
-            .flexWrap(FlexWrap).alignItems(FlexAlignBaseline).backendGap(0, 0)
-          if info.kind == Heading:
-            b.renderWords(blk.words, HeadingScales[clamp(info.level, 1, 6) - 1], bold = true)
+        discard b.fillX().fitY().layout(LayoutVertical).backendGap(0, 0)
+        if info.kind == Heading:
+          discard b.paddingY(if b.backendType == UiBackendType.Terminal: 1.0'f32
+            else: b.themeTextStyle(UiStyleIndexDefaultText).fontSize * 0.6'f32)
+        b.node:
+          discard b.fillX()
+          let width = b.currentWidth()
+          var runs: seq[InlineRun]
+          var height = -1.0'f32
+          if b.canLayoutInline(width) and inlineRuns(blk.words, info.kind == Heading, runs):
+            let scale = if info.kind == Heading: HeadingScales[clamp(info.level, 1, 6) - 1] else: 1.0'f32
+            height = b.renderInline(runs, scale, width)
+          if height >= 0:
+            discard b.height(height)
           else:
-            b.renderWords(blk.words)
+            discard b.fitY().flexLayout().flexDirection(FlexDirectionRow)
+              .flexWrap(FlexWrap).alignItems(FlexAlignBaseline).backendGap(0, 0)
+            if b.backendType != UiBackendType.Terminal:
+              discard b.rowGap(b.themeTextStyle(UiStyleIndexDefaultText).fontSize * 0.4'f32)
+            if info.kind == Heading:
+              b.renderWords(blk.words, HeadingScales[clamp(info.level, 1, 6) - 1], bold = true)
+            else:
+              b.renderWords(blk.words)
+        if info.kind == Heading and info.level <= 2:
+          b.node:
+            b.debugName("markdown-heading-rule")
+            discard b.fillX().height(if b.backendType == UiBackendType.Terminal: 1.0'f32
+              else: max(1.0'f32, b.themeStyle(UiStyleIndexPanel)[].borderWidth))
+              .backgroundColor(b.themeStyle(UiStyleIndexPanel)[].borderColor)
     of ListItem:
       b.node:
         discard b.fillX()
         let width = b.currentWidth()
+        let indentWidth = if b.backendType == UiBackendType.Terminal: 1.0'f32 else: ListIndentWidth
+        let indent = (info.indent.float32 + 1) * indentWidth
+        var markerText = if info.marker.len > 0: info.marker & " "
+          elif info.checkbox == 0: "• "
+          else: ""
+        if info.checkbox != 0:
+          markerText.add(if info.checkbox == 2: "[x] " else: "[ ] ")
+        let marker = Run(text: markerText, flags: 0)
         var runs: seq[InlineRun]
         var height = -1.0'f32
-        if b.canLayoutInline(width) and inlineRuns(blk.words, false, runs):
-          let indent = info.indent.float32 * ListIndentWidth
-          var marker = Run(text: "• ", flags: 0)
-          if info.checkbox != 0:
-            marker = Run(text: if info.checkbox == 2: "[x] " else: "[ ] ", flags: FlagCode)
-          let hasMarker = info.checkbox != 0 or not info.ordered
-          var markerSize = nuiMath.vec2(0, 0)
-          if hasMarker:
-            let style = b.inlineStyle(marker.flags, 1.0'f32)
-            markerSize = b.getTextArrangement(marker.text, style.fontId, style.fontSize,
-              -1.0'f32, style.flags).size
+        if b.canLayoutInline(width) and inlineRuns(blk.words, false, runs) and runs.len > 0:
+          let style = b.inlineStyle(marker.flags, 1.0'f32)
+          let markerSize = b.getTextArrangement(marker.text, style.fontId, style.fontSize,
+            -1.0'f32, style.flags).size
           let contentX = indent + markerSize.x
           let contentWidth = width - contentX
           if contentWidth >= 1.0'f32:
-            if hasMarker:
-              b.node:
-                discard b.position(indent, 0).fit()
-                b.renderRun(marker)
+            b.node:
+              discard b.position(indent, 0).fit()
+              b.renderRun(marker)
             var contentHeight = -1.0'f32
             b.node:
               discard b.position(contentX, 0).width(contentWidth)
@@ -1175,16 +1213,14 @@ when implModule:
           discard b.height(height)
         else:
           discard b.fitY().flexLayout().flexDirection(FlexDirectionRow)
-          if info.indent > 0:
-            b.node:
-              discard b.size(info.indent.float32 * ListIndentWidth, 1)
-          if info.checkbox != 0:
-            b.renderRun(Run(text: if info.checkbox == 2: "[x] " else: "[ ] ", flags: FlagCode))
-          elif not info.ordered:
-            b.renderRun(Run(text: "• ", flags: 0))
+          b.node:
+            discard b.size(indent, 1)
+          b.renderRun(marker)
           b.node:
             discard b.fitY().flex(1, 1, 0).flexLayout().flexDirection(FlexDirectionRow)
               .flexWrap(FlexWrap).alignItems(FlexAlignBaseline).backendGap(0, 0)
+            if b.backendType != UiBackendType.Terminal:
+              discard b.rowGap(b.themeTextStyle(UiStyleIndexDefaultText).fontSize * 0.4'f32)
             b.renderWords(blk.words)
 
   proc renderBlocks(b: var UiBuilder, blocks: seq[MdBlock], text: string,

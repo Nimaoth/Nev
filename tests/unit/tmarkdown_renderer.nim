@@ -803,6 +803,7 @@ proc measureInlineText(text: openArray[char], fontId: UiFontId,
       inc spaces
     let wordWidth = (last - index).float32 * charWidth
     if maxWidth > 0 and x > 0 and x + wordWidth > maxWidth:
+      result.lineEnds.add x
       inc line
       x = 0
     if result.glyphs.len == 0 and wordWidth > 0:
@@ -814,6 +815,7 @@ proc measureInlineText(text: openArray[char], fontId: UiFontId,
   result.descent = ascent - lineHeight
   result.numLines = int32(line + 1)
   result.lastLineWidth = x
+  result.lineEnds.add x
   result.size = nuiMath.vec2(widest, (line + 1).float32 * lineHeight)
 
 proc measureInlineBase(text: openArray[char], fontId: UiFontId,
@@ -822,6 +824,26 @@ proc measureInlineBase(text: openArray[char], fontId: UiFontId,
   measureInlineText(text, fontId, fontSize, maxWidth, textFlags, UiTextLayoutOptions())
 
 suite "Markdown inline layout":
+  test "headings reserve vertical space at different font sizes":
+    let e = tableFixture("Before\n\n# Heading\n\nAfter")
+    for fontSize in [16.0'f32, 24.0'f32]:
+      for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
+        var b = newBuilder(measureInlineBase)
+        b.themeTextStyle(UiStyleIndexDefaultText).fontSize = fontSize
+        b.backendType = backend
+        b.measureTextLayout = measureInlineText
+        b.tableFrame(e, 400, false)
+        var found = false
+        for i, node in b.frame.nodes:
+          if ($b.nodeText(i).text).startsWith("Heading"):
+            let content = b.frame.nodes[int(node.parent)]
+            let heading = b.frame.nodes[int(content.parent)]
+            let padding = b.nodeStyle(heading.unsafeAddr).paddingY
+            check padding >= (if backend == UiBackendType.Terminal: 1.0'f32 else: fontSize * 0.6'f32)
+            check heading.size.y >= content.size.y + 2 * padding
+            found = true
+        check found
+
   test "styled runs continue each other and share one line grid":
     let e = tableFixture("Hello **bold** world and more words that wrap around")
     var b = newBuilder(measureInlineBase)
@@ -838,8 +860,8 @@ suite "Markdown inline layout":
     check abs(b.nodeText(runs[1]).layout.firstLineOffset - 6 * cw) < 0.01
     check abs(b.nodeText(runs[2]).layout.firstLineOffset - 11 * cw) < 0.01
     let last = b.frame.nodes[runs[2]]
-    check abs(last.size.y - 2 * fs) < 0.01
-    check abs(b.frame.nodes[int(last.parent)].size.y - 2 * fs) < 0.01
+    check abs(last.size.y - 2 * fs * 1.4) < 0.01
+    check abs(b.frame.nodes[int(last.parent)].size.y - 2 * fs * 1.4) < 0.01
     for run in runs:
       check b.frame.nodes[run].size.x == 200
       check b.nodeText(run).layout.lineHeight == b.nodeText(runs[0]).layout.lineHeight
@@ -856,8 +878,103 @@ suite "Markdown inline layout":
     check hits.len == 2
     let fs = b.themeTextStyle(UiStyleIndexDefaultText).fontSize
     for hit in hits:
-      check abs(b.frame.nodes[hit].size.y - fs) < 0.01
-    check abs(b.frame.nodes[hits[1]].pos.y - b.frame.nodes[hits[0]].pos.y - fs) < 0.01
+      check abs(b.frame.nodes[hit].size.y - fs * 1.4) < 0.01
+    check abs(b.frame.nodes[hits[1]].pos.y - b.frame.nodes[hits[0]].pos.y - fs * 1.4) < 0.01
     for i, node in b.frame.nodes:
       if b.nodeText(i).layout.lineHeight > 0:
         check NoHover in node.flags
+
+  test "ordered and unordered markers indent wrapped content on both backends":
+    let e = tableFixture("- unordered text with enough words to wrap\n\n" &
+      "12. ordered text with enough words to wrap\n\n- [x] checked")
+    let content = e.blocks()
+    require content.len == 3
+    check content[1].info.marker == "12."
+    check content[1].words.plain == "ordered text with enough words to wrap"
+    for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
+      for external in [false, true]:
+        var b = newBuilder(measureInlineBase)
+        b.backendType = backend
+        b.measureTextLayout = measureInlineText
+        b.tableFrame(e, 120, external)
+        var bullet, number, orderedText, checkbox = -1
+        for i, node in b.frame.nodes:
+          let text = $b.nodeText(i).text
+          if text == "• ": bullet = i
+          elif text == "12. ": number = i
+          elif text.startsWith("ordered "): orderedText = i
+          elif text == "[x] ": checkbox = i
+        require bullet >= 0 and number >= 0 and orderedText >= 0 and checkbox >= 0
+        check b.absoluteNodePos(bullet).x > 0
+        check b.absoluteNodePos(number).x == b.absoluteNodePos(bullet).x
+        check b.absoluteNodePos(orderedText).x >=
+          b.absoluteNodePos(number).x + b.frame.nodes[number].size.x - 0.01
+        if backend == UiBackendType.Graphical:
+          check b.frame.nodes[orderedText].size.y >
+            b.themeTextStyle(UiStyleIndexDefaultText).fontSize
+
+  test "empty numbered list items retain their marker":
+    let e = tableFixture("1.\n2. next\n")
+    let content = e.blocks()
+    require content.len == 2
+    check content[0].info.marker == "1."
+    for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
+      var b = newBuilder(measureInlineBase)
+      b.backendType = backend
+      b.measureTextLayout = measureInlineText
+      b.tableFrame(e, 120, false)
+      check "1. " in b.renderedText
+      check "2. " in b.renderedText
+
+  test "heading rules and code backgrounds are rendered on both APIs":
+    let e = tableFixture("# First\n\n## Second\n\n### Third\n\n" &
+      "Before `inline code that wraps onto several lines` after\n\n```\ncode\n```")
+    for external in [false, true]:
+      var b = newBuilder(measureInlineBase)
+      b.measureTextLayout = measureInlineText
+      b.tableFrame(e, 100, external)
+      var rules, backgrounds, codeBlock: int
+      for node in b.frame.nodes:
+        if node.debugName == "markdown-heading-rule":
+          inc rules
+          check node.size.x == 100
+          check node.size.y > 0
+        elif node.debugName == "markdown-inline-code":
+          inc backgrounds
+          check b.nodeStyle(node.unsafeAddr).cornerRadius > 0
+          check node.size.x > 0 and node.size.x <= 100
+        elif node.debugName == "markdown-code":
+          inc codeBlock
+          check b.nodeStyle(node.unsafeAddr).fillColor == b.themeStyle(UiStyleIndexHeader)[].fillColor
+      check rules == 2
+      check backgrounds >= 2
+      check codeBlock == 1
+
+  test "editor scroll content applies horizontal padding without changing terminal width":
+    let e = tableFixture("Preview")
+    let previous = gRenderer
+    defer: gRenderer = previous
+    gRenderer = MarkdownRenderer()
+    gRenderer.entries[e.text] = e
+    for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
+      var b = newBuilder(measureInlineBase)
+      b.backendType = backend
+      b.measureTextLayout = measureInlineText
+      for frame in 0 .. 1:
+        discard b.beginUiFrame(400, 200, UiInputSnapshot())
+        b.node:
+          discard b.size(400, 200)
+          b.scrollBox:
+            discard b.fillX().fitY().paddingX(
+              if b.backendType == UiBackendType.Terminal: 0.0'f32 else: 50.0'f32)
+            b.renderMarkdown(e.text)
+        b.endUiFrame()
+      var textNode = -1
+      for i in 0 ..< b.frame.nodes.len:
+        if ($b.nodeText(i).text).startsWith("Preview"):
+          textNode = i
+      require textNode >= 0
+      let expected = if backend == UiBackendType.Terminal: 0.0'f32 else: 50.0'f32
+      check abs(b.absoluteNodePos(textNode).x - expected) < 0.01
+      if backend == UiBackendType.Graphical:
+        check abs(b.frame.nodes[textNode].size.x - 300) < 0.01

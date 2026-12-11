@@ -2506,7 +2506,8 @@ proc createUINui*(self: TextDocumentEditor, nui: var UiBuilder) {.gcsafe, raises
           else:
             discard nui.fillY()
           nui.scrollBox:
-            discard nui.fillX().fitY()
+            discard nui.fillX().fitY().paddingX(
+              if nui.backendType == UiBackendType.Terminal: 0.0'f32 else: 50.0'f32)
             nui.renderMarkdownWithSyntaxMap(self.markdownText,
               self.document.treesitterComponent.syntaxMap,
               basePath = self.document.filename.parentDirectory)
