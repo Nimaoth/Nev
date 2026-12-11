@@ -168,6 +168,19 @@ proc sourceColor(colors: JsonNode, keys: string, fallback: string): string =
       return hexColor(colorChannels(colors[key].getStr))
   hexColor(colorChannels(fallback))
 
+proc popupSelectionBackground(value, background: string, light: bool): string =
+  let start = colorChannels(opaqueOver(value, background))
+  let backgroundLuminance = luminance(colorChannels(background))
+  for darker in [light, not light]:
+    let target = if darker: 0 else: 255
+    for step in 0 .. 100:
+      var channels = start
+      for i in 0 .. 2:
+        channels[i] = round(start[i].float + (target - start[i]).float * step.float / 100).int
+      if abs(luminance(channels) - backgroundLuminance) >= 24:
+        return hexColor(channels)
+  raise newException(ValueError, "Unable to distinguish popup selection background")
+
 proc convertPalette(source: JsonNode, light: bool): JsonNode =
   let sourceColors = source{"colors"}
   let colors = if sourceColors == nil: newJObject() else: sourceColors
@@ -184,6 +197,7 @@ proc convertPalette(source: JsonNode, light: bool): JsonNode =
   let input = sourceColor(colors, "input.background", view)
   let hover = sourceColor(colors, "list.hoverBackground toolbar.hoverBackground", shifted(view, light))
   let selected = sourceColor(colors, "list.activeSelectionBackground editor.selectionBackground", shifted(view, light, 0.16))
+  let menu = opaqueOver(sourceColor(colors, "menu.background editorSuggestWidget.background", secondary), view)
   result = newJObject()
   let output = result
   proc set(keys, value: string) =
@@ -202,8 +216,8 @@ proc convertPalette(source: JsonNode, light: bool): JsonNode =
     text(name, fg)
   set("default-mono.foreground", sourceColor(colors, "terminal.foreground", fg))
   widget("window", window, border)
-  widget("window-title-bar", sourceColor(colors, "titleBar.activeBackground", window),
-    sourceColor(colors, "titleBar.border", border))
+  # The main area around views is drawn with the title-bar style.
+  widget("window-title-bar", window, sourceColor(colors, "titleBar.border", border))
   widget("window-content stage", window, border)
   widget("panel panel-active", view, border)
   widget("panel-active", view, sourceColor(colors, "panelTitle.activeBorder", border))
@@ -230,9 +244,10 @@ proc convertPalette(source: JsonNode, light: bool): JsonNode =
   widget("text-field", input, sourceColor(colors, "input.border", border))
   widget("text-field-focused", input, accent)
   widget("text-cursor", sourceColor(colors, "editorCursor.foreground", fg))
-  widget("menu", sourceColor(colors, "menu.background editorSuggestWidget.background", secondary),
+  widget("menu", menu,
     sourceColor(colors, "menu.border editorSuggestWidget.border", border))
-  widget("menu-item-hover", sourceColor(colors, "menu.selectionBackground", selected))
+  widget("menu-item-hover", popupSelectionBackground(sourceColor(colors,
+    "menu.selectionBackground editorSuggestWidget.selectedBackground list.focusBackground", selected), menu, light))
   widget("window-title-bar-collapse-hover", hover)
   widget("menu-bar", window, border)
   widget("header", sourceColor(colors, "sideBarSectionHeader.background", secondary), border)
@@ -262,7 +277,8 @@ proc convertPalette(source: JsonNode, light: bool): JsonNode =
   text("small muted signature-inactive signature-inactive-param", muted)
   text("button button-hover", sourceColor(colors, "button.foreground", fg))
   text("menu-item", sourceColor(colors, "menu.foreground editorSuggestWidget.foreground", fg))
-  text("menu-item-hover", sourceColor(colors, "menu.selectionForeground", fg))
+  text("menu-item-hover", sourceColor(colors,
+    "menu.selectionForeground editorSuggestWidget.selectedForeground list.focusForeground list.activeSelectionForeground", fg))
   text("window-title-bar", sourceColor(colors, "titleBar.activeForeground", fg))
   text("tab-bar-item", sourceColor(colors, "tab.inactiveForeground", muted))
   text("tab-bar-item-active", sourceColor(colors, "tab.activeForeground", fg))
