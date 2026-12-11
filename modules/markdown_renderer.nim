@@ -798,7 +798,7 @@ when implModule:
       min(intrinsic.x, max(1.0'f32, parent.size.x - padding))
     else:
       intrinsic.x
-    let size = nuiMath.vec2(width, width * intrinsic.y / intrinsic.x)
+    let size = nuiMath.vec2(floor(width), round(width * intrinsic.y / intrinsic.x))
     if node.size != size:
       node.size = size
       parent.flags.incl PostProcessChildren
@@ -898,6 +898,12 @@ when implModule:
       return b.previousFrame.nodes[previous].size.x
     return -1.0'f32
 
+  proc pixelPadding(b: var UiBuilder, em: float32): float32 =
+    ## Padding in multiples of the base font size, rounded to whole pixels.
+    if b.backendType == UiBackendType.Terminal:
+      return 0.0'f32
+    return round(b.themeTextStyle(UiStyleIndexDefaultText).fontSize * em)
+
   proc canLayoutInline(b: UiBuilder, width: float32): bool =
     b.backendType != UiBackendType.Terminal and b.measureTextLayout != nil and width > 0
 
@@ -942,6 +948,9 @@ when implModule:
     let spacedHeight = max(lineHeight, fontSize * 1.4'f32)
     ascent += (spacedHeight - lineHeight) * 0.5'f32
     lineHeight = spacedHeight
+    # Integer metrics so every line snaps to the pixel grid at the same scroll offsets.
+    lineHeight = max(1.0'f32, round(lineHeight))
+    ascent = round(ascent)
 
     var line = 0
     var x = 0.0'f32
@@ -1008,12 +1017,26 @@ when implModule:
     return (line + 1).float32 * lineHeight
 
   proc renderTable(b: var UiBuilder, blk: MdBlock) =
-    var columns = newSeq[UiGridTrack](blk.alignments.len)
-    for column in columns.mitems:
-      column = gridFr(1)
+    let terminal = b.backendType == UiBackendType.Terminal
+    let borderColor = b.themeStyle(UiStyleIndexPanel)[].borderColor
     b.node:
       b.debugName("markdown-table")
-      discard b.fillX().fitY().gridLayout().gridTemplateColumns(columns).gridGaps(0, 0)
+      discard b.fillX().fitY().gridLayout().gridGaps(0, 0)
+      # The table draws the left/top border and each cell its right/bottom one, so shared edges
+      # are a single pixel. Columns have whole pixel widths so the borders stay pixel aligned.
+      var columns = newSeq[UiGridTrack](blk.alignments.len)
+      let tableWidth = b.currentWidth()
+      if not terminal:
+        discard b.borderWidths(1, 1, 0, 0).borderColor(borderColor).snapRect()
+      if not terminal and tableWidth > 0 and columns.len > 0:
+        let inner = floor(tableWidth) - 1.0'f32
+        let base = max(1.0'f32, floor(inner / columns.len.float32))
+        for i in 0 ..< columns.len:
+          columns[i] = gridPx(if i == columns.high: max(1.0'f32, inner - base * (columns.len - 1).float32) else: base)
+      else:
+        for column in columns.mitems:
+          column = gridFr(1)
+      discard b.gridTemplateColumns(columns)
       for rowIndex, row in blk.rows:
         for columnIndex, words in row:
           b.node:
@@ -1021,15 +1044,25 @@ when implModule:
             discard b.fitY().fillBackground()
               .styleIndex(if rowIndex == 0: UiStyleIndexHeader else: UiStyleIndexPanel)
               .cornerRadius(0)
-              .paddingRelative(if b.backendType == UiBackendType.Terminal: 0.0'f32 else: 4.0'f32 / 18.0'f32)
-              .borderWidth(if b.backendType == UiBackendType.Terminal: 0.0'f32 else: 1.0'f32)
-              .borderColor(b.themeStyle(UiStyleIndexPanel)[].borderColor)
-            discard b.minHeight(b.themeTextStyle(UiStyleIndexDefaultText).fontSize)
+              .padding(b.pixelPadding(4.0'f32 / 18.0'f32))
+              .borderWidths(0, 0, if terminal: 0.0'f32 else: 1.0'f32, if terminal: 0.0'f32 else: 1.0'f32)
+              .borderColor(borderColor).snapRect()
+            discard b.minHeight(round(b.themeTextStyle(UiStyleIndexDefaultText).fontSize))
             b.node:
-              discard b.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow)
-                .flexWrap(FlexWrap).alignItems(FlexAlignBaseline)
-                .justifyContent(blk.alignments[columnIndex]).backendGap(0, 0)
-              b.renderWords(words, bold = rowIndex == 0)
+              discard b.fillX()
+              let width = b.currentWidth()
+              var runs: seq[InlineRun]
+              var height = -1.0'f32
+              if blk.alignments[columnIndex] == FlexJustifyStart and b.canLayoutInline(width) and
+                  inlineRuns(words, rowIndex == 0, runs) and runs.len > 0:
+                height = b.renderInline(runs, 1.0'f32, width)
+              if height >= 0:
+                discard b.height(height)
+              else:
+                discard b.fitY().flexLayout().flexDirection(FlexDirectionRow)
+                  .flexWrap(FlexWrap).alignItems(FlexAlignBaseline)
+                  .justifyContent(blk.alignments[columnIndex]).backendGap(0, 0)
+                b.renderWords(words, bold = rowIndex == 0)
 
   proc codeLines(text: string, code: MarkdownCode, styles: seq[uint8] = @[]): seq[CellRange] =
     prof("markdown.codeLines")
@@ -1078,16 +1111,20 @@ when implModule:
     iter.setThemeColors(defaultColor, defaultColor, defaultColor, defaultColor, defaultColor, @[])
     iter.seek(content.offsetToPoint(code.content.first))
     var chunk = iter.next()
+    var codeLineHeight = round(mono.fontSize)
+    if b.backendType != UiBackendType.Terminal:
+      let metrics = b.getTextArrangement("M", mono.fontId, mono.fontSize, -1.0'f32, {})
+      codeLineHeight = max(codeLineHeight, ceil(metrics.ascent - metrics.descent))
     b.layoutVertical:
       b.debugName("markdown-code")
       discard b.fillX().fitY().styleIndex(UiStyleIndexHeader).fillBackground()
-        .paddingRelative(if b.backendType == UiBackendType.Terminal: 0.0'f32 else: 6.0'f32 / 18.0'f32).gap(0).maskChildren()
+        .padding(b.pixelPadding(6.0'f32 / 18.0'f32)).gap(0).maskChildren().snapRect()
       for line in codeLines(text, code, styles):
         let start = content.offsetToPoint(line.first)
         let finish = content.offsetToPoint(line.last)
         b.layoutHorizontal:
           b.debugName("markdown-code-line")
-          discard b.fit().gap(0).minHeight(mono.fontSize)
+          discard b.fillX().height(codeLineHeight).gap(0)
           var column = 0
           while chunk.isSome:
             let styled = chunk.get
@@ -1132,13 +1169,13 @@ when implModule:
       b.node:
         b.debugName("markdown-rule")
         discard b.fillX().height(if b.backendType == UiBackendType.Terminal: 1.0'f32
-          else: max(1.0'f32, b.themeStyle(UiStyleIndexPanel)[].borderWidth))
-          .fillBackground().backgroundColor(b.themeStyle(UiStyleIndexPanel)[].borderColor)
+          else: max(1.0'f32, round(b.themeStyle(UiStyleIndexPanel)[].borderWidth)))
+          .fillBackground().backgroundColor(b.themeStyle(UiStyleIndexPanel)[].borderColor).snapRect()
     of QuoteBlock:
       b.node:
         b.debugName("markdown-quote")
         discard b.fillX().fitY().styleIndex(UiStyleIndexPanel).fillBackground()
-          .paddingRelative(if b.backendType == UiBackendType.Terminal: 0.0'f32 else: 6.0'f32 / 18.0'f32)
+          .padding(b.pixelPadding(6.0'f32 / 18.0'f32)).snapRect()
           .borderWidths(if b.backendType == UiBackendType.Terminal: 1.0'f32 else: 3.0'f32,
             0, 0, 0).borderColor(b.themeStyle(UiStyleIndexAccent)[].fillColor)
         b.renderBlocks(blk.children, text, syntaxMap, syntaxTheme, styles)
@@ -1151,7 +1188,7 @@ when implModule:
         discard b.fillX().fitY().layout(LayoutVertical).backendGap(0, 0)
         if info.kind == Heading:
           discard b.paddingY(if b.backendType == UiBackendType.Terminal: 1.0'f32
-            else: b.themeTextStyle(UiStyleIndexDefaultText).fontSize * 0.6'f32)
+            else: round(b.themeTextStyle(UiStyleIndexDefaultText).fontSize * 0.6'f32))
         b.node:
           discard b.fillX()
           let width = b.currentWidth()
@@ -1175,8 +1212,8 @@ when implModule:
           b.node:
             b.debugName("markdown-heading-rule")
             discard b.fillX().height(if b.backendType == UiBackendType.Terminal: 1.0'f32
-              else: max(1.0'f32, b.themeStyle(UiStyleIndexPanel)[].borderWidth))
-              .backgroundColor(b.themeStyle(UiStyleIndexPanel)[].borderColor)
+              else: max(1.0'f32, round(b.themeStyle(UiStyleIndexPanel)[].borderWidth)))
+              .backgroundColor(b.themeStyle(UiStyleIndexPanel)[].borderColor).snapRect()
     of ListItem:
       b.node:
         discard b.fillX()
@@ -1208,7 +1245,7 @@ when implModule:
               if contentHeight >= 0:
                 discard b.height(contentHeight)
             if contentHeight >= 0:
-              height = max(contentHeight, markerSize.y)
+              height = max(contentHeight, ceil(markerSize.y))
         if height >= 0:
           discard b.height(height)
         else:
