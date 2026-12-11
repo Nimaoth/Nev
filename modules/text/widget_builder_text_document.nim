@@ -1633,7 +1633,6 @@ proc restoreScrollAnchorNui(self: TextDocumentEditor, storage: TextDocumentEdito
     let version = displayMap.version
     if version == tec.scrollAnchor.mapVersion:
       return
-
     let buffer {.cursor.} = displayMap.buffer
     var point = tec.scrollAnchor.point
     var resolved = false
@@ -1646,6 +1645,10 @@ proc restoreScrollAnchorNui(self: TextDocumentEditor, storage: TextDocumentEdito
         point = p.get
         resolved = true
         if surviving.isNone:
+          # A deleted anchor resolves to the end of the text replacing it, which
+          # is far away when a large region (e.g. the whole file) was replaced.
+          # Never move past the old position in that case.
+          point = min(point, buffer.visibleText.clipPoint(tec.scrollAnchor.point, Bias.Left))
           let endSurvives = storage.viewportRowEndValid and
             buffer.canResolve(storage.viewportRowEndAnchor) and
             storage.viewportRowEndAnchor.summaryOpt(Point, buffer, resolveDeleted = false).isSome
