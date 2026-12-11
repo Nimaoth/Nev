@@ -171,6 +171,9 @@ proc `$`*(self: SyntaxMapSnapshot): string =
   #   inc i
 
 proc layerIterator(self {.byref.}: SyntaxMapSnapshot): LayerIterator =
+  # A default/reset snapshot has no layer index yet
+  if self.layerIndex.isNil:
+    return LayerIterator()
   let maxDepth = self.layerIndex.summary.depth
   var layers = collect:
     for i in 0..maxDepth:
@@ -366,6 +369,8 @@ proc buildLayerIndex*(layers: openArray[SyntaxLayer], text: Rope): SumTree[Synta
 
 proc layersOverlapping*(self: SyntaxMapSnapshot, range: Range[int], result: var seq[int]) =
   # todo: seek to beginning of each depth, then to byte index to find overlaps more efficiently
+  if self.layerIndex.isNil:
+    return
   var cursor = self.layerIndex.initCursor(SyntaxLayerRefSummary)
   cursor.next()
   var layerStart = 0
