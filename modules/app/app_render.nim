@@ -225,9 +225,19 @@ proc updateWidgetTreeNui*(self: App, nui: var UiBuilder, frameIndex: int) {.rais
       # layoutHorizontalReverse already creates its own node, so we use it directly as the status bar container
       # NUI-GAP: old status bar separates sections with " | " via section()
       # and supports fg/bg theme overloads; new uses gap(8) and DefaultText.
+      # Extra bottom padding for the status line; nuigi only supports symmetric padding,
+      # so it is a separate strip below the bar (first child of the reverse layout).
+      let statusBottomPad = if nui.backendType == UiBackendType.Terminal: 0.0'f32 else: 4.0'f32
+      if statusBottomPad > 0:
+        nui.node("nui-status-line-bottom"):
+          discard nui.fillX().height(statusBottomPad).fillBackground()
+            .styleIndex(UiStyleIndexHeader).noHover()
+          if commandLineActive and
+              commandLineLocation == core_settings.CommandLineLocation.StatusLine:
+            discard nui.backgroundColor(nui.themeStyle(UiStyleIndexTabBarItemActive)[].fillColor)
       nui.layoutHorizontalReverse("nui-status-line"):
         discard nui.fillX().fitY().minHeight(statusLineMinHeight)
-          .fillBackground().styleIndex(UiStyleIndexHeader).backendPadding(0)
+          .fillBackground().styleIndex(UiStyleIndexHeader).backendPaddingX(6).backendPaddingY(1)
           .backendGap(8).cornerRadius(0)
         if commandLineActive and
             commandLineLocation == core_settings.CommandLineLocation.StatusLine:
@@ -287,7 +297,7 @@ proc updateWidgetTreeNui*(self: App, nui: var UiBuilder, frameIndex: int) {.rais
             nui.node("nui-commandline"):
               discard nui.fillX().fitY().maskChildren()
               commandLineEditor.renderNui(nui)
-      statusBarHeight = nui.lastNode.size.y
+      statusBarHeight = nui.lastNode.size.y + statusBottomPad
       let h = nui.currentNode.size.y - statusBarHeight
       nui.layoutHorizontal("nui-main-row"):
         # The row owns the background and padding so the toolbar shares them
