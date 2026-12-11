@@ -2232,7 +2232,8 @@ when implModule:
           b.node:
             discard b.fillX().height(1)
       elif row.run >= 0:
-        discard b.paddingY(4)
+        # Vertical padding goes inside the guided message so the indent line stays continuous.
+        discard b.paddingY(0)
       if row.content == -2:
         let run = self.thinkingRuns[row.run]
         var expanded = self.expandedRuns.getOrDefault(run.id, not run.completed)
@@ -2294,7 +2295,7 @@ when implModule:
                 id: "run:" & self.thinkingRuns[row.run].id,
                 runId: self.thinkingRuns[row.run].id))
               b.layoutVertical("chat-agent-message"):
-                discard b.fillX().fitY()
+                discard b.fillX().fitY().paddingY(4)
                 self.renderChatBlock(b, message, content, step = true)
           else:
             b.layoutVertical("chat-agent-message"):
