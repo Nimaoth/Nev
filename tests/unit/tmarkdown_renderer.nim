@@ -778,3 +778,86 @@ suite "Markdown renderer rules quotes and strikethrough":
         check (run.flags and FlagStrike) == 0
     check content[2].info.kind == CodeBlock
     check e.codeText(content[2].code) == "> quote\n---\n~~strike~~"
+
+proc measureInlineText(text: openArray[char], fontId: UiFontId,
+    fontSize, maxWidth: float32, textFlags: UiTextFlags,
+    layout: UiTextLayoutOptions): UiTextArrangement {.gcsafe, raises: [].} =
+  ## Fixed width characters wrapped at spaces, honoring the line layout options.
+  let charWidth = fontSize * 0.5'f32
+  var lineHeight = fontSize
+  var ascent = fontSize * 0.8'f32
+  if layout.lineHeight > 0:
+    lineHeight = layout.lineHeight
+    if layout.baseline > 0:
+      ascent = layout.baseline
+  var x = layout.firstLineOffset
+  var widest = x
+  var line = 0
+  var index = 0
+  while index < text.len:
+    var last = index
+    while last < text.len and text[last] != ' ':
+      inc last
+    var spaces = 0
+    while last + spaces < text.len and text[last + spaces] == ' ':
+      inc spaces
+    let wordWidth = (last - index).float32 * charWidth
+    if maxWidth > 0 and x > 0 and x + wordWidth > maxWidth:
+      inc line
+      x = 0
+    if result.glyphs.len == 0 and wordWidth > 0:
+      result.glyphs.add UiTextArrangementGlyph(pos: nuiMath.vec2(x, line.float32 * lineHeight + ascent))
+    x += wordWidth + spaces.float32 * charWidth
+    widest = max(widest, x)
+    index = last + spaces
+  result.ascent = ascent
+  result.descent = ascent - lineHeight
+  result.numLines = int32(line + 1)
+  result.lastLineWidth = x
+  result.size = nuiMath.vec2(widest, (line + 1).float32 * lineHeight)
+
+proc measureInlineBase(text: openArray[char], fontId: UiFontId,
+    fontSize, maxWidth: float32, textFlags: UiTextFlags): UiTextArrangement
+    {.gcsafe, raises: [].} =
+  measureInlineText(text, fontId, fontSize, maxWidth, textFlags, UiTextLayoutOptions())
+
+suite "Markdown inline layout":
+  test "styled runs continue each other and share one line grid":
+    let e = tableFixture("Hello **bold** world and more words that wrap around")
+    var b = newBuilder(measureInlineBase)
+    b.measureTextLayout = measureInlineText
+    b.tableFrame(e, 200, false)
+    var runs: seq[int]
+    for i in 0 ..< b.frame.nodes.len:
+      if b.nodeText(i).layout.lineHeight > 0:
+        runs.add i
+    require runs.len == 3
+    let fs = b.themeTextStyle(UiStyleIndexDefaultText).fontSize
+    let cw = fs * 0.5'f32
+    check b.nodeText(runs[0]).layout.firstLineOffset == 0
+    check abs(b.nodeText(runs[1]).layout.firstLineOffset - 6 * cw) < 0.01
+    check abs(b.nodeText(runs[2]).layout.firstLineOffset - 11 * cw) < 0.01
+    let last = b.frame.nodes[runs[2]]
+    check abs(last.size.y - 2 * fs) < 0.01
+    check abs(b.frame.nodes[int(last.parent)].size.y - 2 * fs) < 0.01
+    for run in runs:
+      check b.frame.nodes[run].size.x == 200
+      check b.nodeText(run).layout.lineHeight == b.nodeText(runs[0]).layout.lineHeight
+
+  test "links get one hit node per line and their text does not take hover":
+    let e = tableFixture("[a long link that wraps](https://example.com)")
+    var b = newBuilder(measureInlineBase)
+    b.measureTextLayout = measureInlineText
+    b.tableFrame(e, 100, false)
+    var hits: seq[int]
+    for i, node in b.frame.nodes:
+      if node.debugName == "markdown-link":
+        hits.add i
+    check hits.len == 2
+    let fs = b.themeTextStyle(UiStyleIndexDefaultText).fontSize
+    for hit in hits:
+      check abs(b.frame.nodes[hit].size.y - fs) < 0.01
+    check abs(b.frame.nodes[hits[1]].pos.y - b.frame.nodes[hits[0]].pos.y - fs) < 0.01
+    for i, node in b.frame.nodes:
+      if b.nodeText(i).layout.lineHeight > 0:
+        check NoHover in node.flags

@@ -33,7 +33,7 @@ proc clearMarkdownCache*()
 
 # Implementation
 when implModule:
-  import std/[tables, strutils, algorithm, sets]
+  import std/[tables, strutils, algorithm, sets, hashes]
   import nimsumtree/[rope]
   import misc/[util, custom_logger, custom_async, arena, array_view, event]
   import treesitter/[treesitter, treesitter_types]
@@ -62,6 +62,9 @@ when implModule:
     StyleMask = FlagBold or FlagItalic or FlagCode or FlagLink or FlagStrike
     MaxCachedEntries = 64
     MaxStreamingEntries = 64
+    MaxGeometries = 256
+    MinCulledBlocks = 8 ## Fewer blocks than this are always built in full.
+    CullOverscan = 300.0'f32 ## Minimum extra pixels built above and below the viewport.
     InlineQuerySource = """[
       (emphasis) (strong_emphasis) (code_span) (strikethrough)
       (inline_link) (full_reference_link) (collapsed_reference_link) (shortcut_link)
@@ -123,6 +126,9 @@ when implModule:
       loadedImages: Table[string, CachedImage]
       updatingStyles: bool
       lastUsed: int
+      blocks: seq[MdBlock] ## Cached result of `splitBlocks`, valid while `blocksValid`.
+      blocksValid: bool
+      revision: int ## Incremented whenever `blocks` is rebuilt.
 
     StreamKey = tuple[owner: int32, message, content: string]
 
@@ -147,10 +153,22 @@ when implModule:
       code: MarkdownCode
       children: seq[MdBlock]
 
+    Geometry = ref object
+      ## Block layout measured in a frame where every block was built.
+      signature: int
+      width, height: float32
+      tops, heights: seq[float32]
+      valid: bool
+      lastFull: bool ## Whether the previous frame built all blocks.
+      lastSignature: int
+      lastWidth: float32
+      lastUsed: int
+
     MarkdownRenderer = ref object
       services: Services
       vfs: VFS
       entries: Table[string, Entry]
+      geometries: Table[uint64, Geometry] ## Keyed by the id of the markdown root node.
       externalEntries: Table[int, Entry] ## Keyed by the address of the caller's syntax map.
       streams: Table[StreamKey, StreamEntry]
       tick: int
@@ -473,6 +491,7 @@ when implModule:
     e.codeBlocks = codeBlocks
     e.quoteDepths = quoteDepths
     e.images = images
+    e.blocksValid = false
 
   proc updateStyles(self: MarkdownRenderer, e: Entry) {.async.} =
     if e.updatingStyles:
@@ -568,6 +587,7 @@ when implModule:
       e.codeBlocks.clear()
       e.quoteDepths.clear()
       e.images.clear()
+      e.blocksValid = false
       for image in e.loadedImages.values:
         image.releaseImage()
       e.loadedImages.clear()
@@ -836,6 +856,132 @@ when implModule:
           for run in word:
             b.renderRun(run, scale, bold)
 
+  type
+    InlineRun = object
+      text: string
+      flags: uint8
+
+    InlineStyle = object
+      fontId: UiFontId
+      fontSize: float32
+      flags: UiTextFlags
+      color: UiColor
+      colored: bool
+
+  proc inlineRuns(words: seq[Word], bold: bool, runs: var seq[InlineRun]): bool =
+    ## Merges the runs of all words by style. Returns false if there is something the inline
+    ## layout can't place (loaded images).
+    for word in words:
+      for run in word:
+        if run.image != nil and run.image.loaded:
+          return false
+        let flags = if bold: run.flags or FlagBold else: run.flags
+        if runs.len > 0 and runs[^1].flags == flags:
+          runs[^1].text.add run.text
+        else:
+          runs.add InlineRun(text: run.text, flags: flags)
+    return true
+
+  proc currentWidth(b: var UiBuilder): float32 =
+    ## Width of the current node: known right away for fill nodes under a sized parent, otherwise
+    ## the one from the previous frame.
+    if SizeXKnown in b.currentNode.flags:
+      return b.currentNode.size.x
+    let previous = b.previousNodeIndex(b.currentNode.id)
+    if previous >= 0:
+      return b.previousFrame.nodes[previous].size.x
+    return -1.0'f32
+
+  proc canLayoutInline(b: UiBuilder, width: float32): bool =
+    b.backendType != UiBackendType.Terminal and b.measureTextLayout != nil and width > 0
+
+  proc inlineStyle(b: var UiBuilder, flags: uint8, scale: float32): InlineStyle =
+    let text = b.themeTextStyle(UiStyleIndexDefaultText)
+    result.fontId = text.fontId
+    result.fontSize = text.fontSize * scale
+    result.flags = flags.toTextFlags
+    if (flags and FlagCode) != 0:
+      let mono = b.themeTextStyle(UiStyleIndexDefaultMono)
+      result.fontId = mono.fontId
+      result.fontSize = mono.fontSize * scale
+      result.color = b.themeStyle(UiStyleIndexAccent)[].fillColor
+      result.colored = true
+    if (flags and FlagLink) != 0:
+      result.flags.incl UiTextFlag.Underline
+      result.color = b.themeStyle(UiStyleIndexAccent)[].fillColor
+      result.colored = true
+
+  proc renderInline(b: var UiBuilder, runs: seq[InlineRun], scale, width: float32): float32 =
+    ## Lays out the runs as one wrapped paragraph in the current node, which must be `width` wide.
+    ## Every run is a node covering the whole paragraph whose text starts where the previous run
+    ## ended (`firstLineOffset`), so the text backend does all the wrapping. All runs share one
+    ## line grid. Returns the paragraph height, or a negative value if nothing was built.
+    prof("markdown.renderInline")
+    var styles = newSeqOfCap[InlineStyle](runs.len)
+    var ascent = 0.0'f32
+    var descent = 0.0'f32
+    for run in runs:
+      let style = b.inlineStyle(run.flags, scale)
+      let metrics = b.getTextArrangement("M", style.fontId, style.fontSize, -1.0'f32, style.flags)
+      ascent = max(ascent, metrics.ascent)
+      descent = min(descent, metrics.descent)
+      styles.add style
+    var lineHeight = ascent - descent
+    if lineHeight <= 0:
+      # No font metrics available.
+      ascent = styles[0].fontSize
+      lineHeight = ascent * 1.25'f32
+
+    var line = 0
+    var x = 0.0'f32
+    for i, run in runs:
+      let style = styles[i]
+      let layout = UiTextLayoutOptions(firstLineOffset: x, lineHeight: lineHeight, baseline: ascent)
+      let arrangement = b.getTextArrangement(run.text, style.fontId, style.fontSize, width,
+        style.flags, layout)
+      let numLines = max(1, int(arrangement.numLines))
+      let endX = arrangement.lastLineWidth
+      let emptyFirst = numLines > 1 and arrangement.glyphs.len > 0 and
+        arrangement.glyphs[0].pos.y > ascent + 0.5'f32
+      let top = line.float32 * lineHeight
+
+      if (run.flags and FlagLink) != 0:
+        # The text node overlaps other runs, so links get one hit node per line below the text.
+        var first = true
+        for l in 0 ..< numLines:
+          if l == 0 and emptyFirst:
+            continue
+          let x0 = if l == 0: x else: 0.0'f32
+          let x1 = if l == numLines - 1: endX else: width
+          if x1 <= x0:
+            continue
+          b.node:
+            b.debugName("markdown-link")
+            discard b.position(x0, top + l.float32 * lineHeight).size(x1 - x0, lineHeight)
+            if first:
+              discard b.focusable({FocusTabStop, FocusActivatable})
+                .semanticRole(SemanticButton).semanticLabel(run.text)
+            var activated = b.wasClicked()
+            if first:
+              activated = activated or b.wasFocusActivated() or
+                b.semanticActivateCount(b.currentNode.id) > 0
+            if b.wasHovered() or activated or b.wasPressed():
+              discard b.fillBackground()
+                .backgroundColor(b.themeStyle(UiStyleIndexButtonHover)[].fillColor)
+          first = false
+
+      b.node:
+        discard b.position(0, top).width(width).height(numLines.float32 * lineHeight)
+          .wrapText().noHover().textStyleIndex(int(UiStyleIndexDefaultText))
+        discard b.fontId(style.fontId).fontSize(style.fontSize).textFlags(style.flags)
+        if style.colored:
+          discard b.textColor(style.color)
+        discard b.textLayout(layout).text(run.text)
+
+      line += numLines - 1
+      x = endX
+    return (line + 1).float32 * lineHeight
+
   proc renderTable(b: var UiBuilder, blk: MdBlock) =
     var columns = newSeq[UiGridTrack](blk.alignments.len)
     for column in columns.mitems:
@@ -950,53 +1096,223 @@ when implModule:
             chunk = iter.next()
 
   proc renderBlocks(b: var UiBuilder, blocks: seq[MdBlock], text: string,
-      syntaxMap: SyntaxMap, syntaxTheme: Theme, styles: seq[uint8]) =
+      syntaxMap: SyntaxMap, syntaxTheme: Theme, styles: seq[uint8]) {.gcsafe, raises: [].}
+
+  proc renderBlock(b: var UiBuilder, blk: MdBlock, text: string,
+      syntaxMap: SyntaxMap, syntaxTheme: Theme, styles: seq[uint8]) {.gcsafe, raises: [].} =
+    ## Always creates exactly one top-level node, which the geometry cache relies on.
+    let info = blk.info
+    case info.kind
+    of RuleBlock:
+      b.node:
+        b.debugName("markdown-rule")
+        discard b.fillX().height(if b.backendType == UiBackendType.Terminal: 1.0'f32
+          else: max(1.0'f32, b.themeStyle(UiStyleIndexPanel)[].borderWidth))
+          .fillBackground().backgroundColor(b.themeStyle(UiStyleIndexPanel)[].borderColor)
+    of QuoteBlock:
+      b.node:
+        b.debugName("markdown-quote")
+        discard b.fillX().fitY().styleIndex(UiStyleIndexPanel).fillBackground()
+          .paddingRelative(if b.backendType == UiBackendType.Terminal: 0.0'f32 else: 6.0'f32 / 18.0'f32)
+          .borderWidths(if b.backendType == UiBackendType.Terminal: 1.0'f32 else: 3.0'f32,
+            0, 0, 0).borderColor(b.themeStyle(UiStyleIndexAccent)[].fillColor)
+        b.renderBlocks(blk.children, text, syntaxMap, syntaxTheme, styles)
+    of CodeBlock:
+      b.renderCode(text, blk.code, syntaxMap, syntaxTheme, styles)
+    of TableBlock:
+      b.renderTable(blk)
+    of Paragraph, Heading:
+      b.node:
+        discard b.fillX()
+        let width = b.currentWidth()
+        var runs: seq[InlineRun]
+        var height = -1.0'f32
+        if b.canLayoutInline(width) and inlineRuns(blk.words, info.kind == Heading, runs):
+          let scale = if info.kind == Heading: HeadingScales[clamp(info.level, 1, 6) - 1] else: 1.0'f32
+          height = b.renderInline(runs, scale, width)
+        if height >= 0:
+          discard b.height(height)
+        else:
+          discard b.fitY().flexLayout().flexDirection(FlexDirectionRow)
+            .flexWrap(FlexWrap).alignItems(FlexAlignBaseline).backendGap(0, 0)
+          if info.kind == Heading:
+            b.renderWords(blk.words, HeadingScales[clamp(info.level, 1, 6) - 1], bold = true)
+          else:
+            b.renderWords(blk.words)
+    of ListItem:
+      b.node:
+        discard b.fillX()
+        let width = b.currentWidth()
+        var runs: seq[InlineRun]
+        var height = -1.0'f32
+        if b.canLayoutInline(width) and inlineRuns(blk.words, false, runs):
+          let indent = info.indent.float32 * ListIndentWidth
+          var marker = Run(text: "• ", flags: 0)
+          if info.checkbox != 0:
+            marker = Run(text: if info.checkbox == 2: "[x] " else: "[ ] ", flags: FlagCode)
+          let hasMarker = info.checkbox != 0 or not info.ordered
+          var markerSize = nuiMath.vec2(0, 0)
+          if hasMarker:
+            let style = b.inlineStyle(marker.flags, 1.0'f32)
+            markerSize = b.getTextArrangement(marker.text, style.fontId, style.fontSize,
+              -1.0'f32, style.flags).size
+          let contentX = indent + markerSize.x
+          let contentWidth = width - contentX
+          if contentWidth >= 1.0'f32:
+            if hasMarker:
+              b.node:
+                discard b.position(indent, 0).fit()
+                b.renderRun(marker)
+            var contentHeight = -1.0'f32
+            b.node:
+              discard b.position(contentX, 0).width(contentWidth)
+              contentHeight = b.renderInline(runs, 1.0'f32, contentWidth)
+              if contentHeight >= 0:
+                discard b.height(contentHeight)
+            if contentHeight >= 0:
+              height = max(contentHeight, markerSize.y)
+        if height >= 0:
+          discard b.height(height)
+        else:
+          discard b.fitY().flexLayout().flexDirection(FlexDirectionRow)
+          if info.indent > 0:
+            b.node:
+              discard b.size(info.indent.float32 * ListIndentWidth, 1)
+          if info.checkbox != 0:
+            b.renderRun(Run(text: if info.checkbox == 2: "[x] " else: "[ ] ", flags: FlagCode))
+          elif not info.ordered:
+            b.renderRun(Run(text: "• ", flags: 0))
+          b.node:
+            discard b.fitY().flex(1, 1, 0).flexLayout().flexDirection(FlexDirectionRow)
+              .flexWrap(FlexWrap).alignItems(FlexAlignBaseline).backendGap(0, 0)
+            b.renderWords(blk.words)
+
+  proc renderBlocks(b: var UiBuilder, blocks: seq[MdBlock], text: string,
+      syntaxMap: SyntaxMap, syntaxTheme: Theme, styles: seq[uint8]) {.gcsafe, raises: [].} =
     prof("markdown.renderBlocks")
     b.layoutVertical("markdown"):
       discard b.fillX().fitY().backendGap(8, 0)
       for blk in blocks:
-        let info = blk.info
-        case info.kind
-        of RuleBlock:
-          b.node:
-            b.debugName("markdown-rule")
-            discard b.fillX().height(if b.backendType == UiBackendType.Terminal: 1.0'f32
-              else: max(1.0'f32, b.themeStyle(UiStyleIndexPanel)[].borderWidth))
-              .fillBackground().backgroundColor(b.themeStyle(UiStyleIndexPanel)[].borderColor)
-        of QuoteBlock:
-          b.node:
-            b.debugName("markdown-quote")
-            discard b.fillX().fitY().styleIndex(UiStyleIndexPanel).fillBackground()
-              .paddingRelative(if b.backendType == UiBackendType.Terminal: 0.0'f32 else: 6.0'f32 / 18.0'f32)
-              .borderWidths(if b.backendType == UiBackendType.Terminal: 1.0'f32 else: 3.0'f32,
-                0, 0, 0).borderColor(b.themeStyle(UiStyleIndexAccent)[].fillColor)
-            b.renderBlocks(blk.children, text, syntaxMap, syntaxTheme, styles)
-        of CodeBlock:
-          b.renderCode(text, blk.code, syntaxMap, syntaxTheme, styles)
-        of TableBlock:
-          b.renderTable(blk)
-        of Paragraph, Heading:
-          b.node:
-            discard b.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow)
-              .flexWrap(FlexWrap).alignItems(FlexAlignBaseline).backendGap(0, 0)
-            if info.kind == Heading:
-              b.renderWords(blk.words, HeadingScales[clamp(info.level, 1, 6) - 1], bold = true)
-            else:
-              b.renderWords(blk.words)
-        of ListItem:
-          b.node:
-            discard b.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow)
-            if info.indent > 0:
-              b.node:
-                discard b.size(info.indent.float32 * ListIndentWidth, 1)
-            if info.checkbox != 0:
-              b.renderRun(Run(text: if info.checkbox == 2: "[x] " else: "[ ] ", flags: FlagCode))
-            elif not info.ordered:
-              b.renderRun(Run(text: "• ", flags: 0))
-            b.node:
-              discard b.fitY().flex(1, 1, 0).flexLayout().flexDirection(FlexDirectionRow)
-                .flexWrap(FlexWrap).alignItems(FlexAlignBaseline).backendGap(0, 0)
-              b.renderWords(blk.words)
+        b.renderBlock(blk, text, syntaxMap, syntaxTheme, styles)
+
+  proc visibleRangeY(b: var UiBuilder, nodeId: UiNodeId, nodeIndex: int): Option[tuple[first, last: float32]] {.raises: [].} =
+    ## Visible y-range in the local space of last frame's node, after intersecting the masks of
+    ## all its ancestors with the viewport.
+    let frame = b.previousFrame.addr
+    let origin = b.absoluteNodePosPrev(nodeId, nodeIndex)
+    var top = 0.0'f32
+    var bottom = b.frameCtx.viewportSize.y
+    var current = int(frame.nodes[nodeIndex].parent)
+    while current >= 0 and current < frame.nodes.len:
+      let n = frame.nodes[current].addr
+      if MaskChildren in n.flags:
+        let pos = b.absoluteNodePosPrev(n.id, current)
+        let style = b.nodeStyle(n)
+        top = max(top, pos.y + style.paddingY)
+        bottom = min(bottom, pos.y + n.size.y - style.paddingY)
+      current = int(n.parent)
+    if bottom <= top:
+      return none(tuple[first, last: float32])
+    return some((first: top - origin.y, last: bottom - origin.y))
+
+  proc layoutSignature(b: UiBuilder, entry: Entry): int {.raises: [].} =
+    ## Everything except the width that changes the size of the laid out blocks.
+    prof("markdown.layoutSignature")
+    let text = b.themeTextStyle(UiStyleIndexDefaultText)
+    let mono = b.themeTextStyle(UiStyleIndexDefaultMono)
+    var loaded = 0
+    for link in entry.images.values:
+      if link.image != nil and link.image.loaded:
+        inc loaded
+    var h: Hash = 0
+    h = h !& hash(cast[int](entry))
+    h = h !& hash(entry.revision)
+    h = h !& hash(loaded)
+    h = h !& hash(float(text.fontSize)) !& hash(int(text.fontId))
+    h = h !& hash(float(mono.fontSize)) !& hash(int(mono.fontId))
+    h = h !& hash(float(b.fontScale))
+    h = h !& hash(ord(b.backendType))
+    return !$h
+
+  proc renderRoot(self: MarkdownRenderer, b: var UiBuilder, entry: Entry,
+      syntaxTheme: Theme) {.gcsafe, raises: [].} =
+    ## Renders the top level blocks. Once the geometry of a fully built frame is known, later
+    ## frames with the same width reserve the final height and only build the blocks that
+    ## intersect the viewport (positions come from the previous frame, with some overscan).
+    prof("markdown.renderRoot")
+    let blocks {.cursor.} = entry.blocks
+    if blocks.len < MinCulledBlocks:
+      b.renderBlocks(blocks, entry.text, entry.syntaxMap, syntaxTheme, entry.styles)
+      return
+
+    let signature = b.layoutSignature(entry)
+    b.node("markdown"):
+      discard b.fillX()
+      let id = b.currentNode.id
+      let key = id.uint64
+      let previous = b.previousNodeIndex(id)
+      let width = if SizeXKnown in b.currentNode.flags: b.currentNode.size.x else: -1.0'f32
+
+      var geometry = self.geometries.getOrDefault(key)
+      if geometry == nil:
+        geometry = Geometry()
+        self.geometries[key] = geometry
+      geometry.lastUsed = self.tick
+
+      if previous >= 0 and geometry.lastFull and geometry.lastSignature == signature and
+          b.previousFrame.nodes[previous].size.x == geometry.lastWidth:
+        var childCount = 0
+        for _ in b.children(previous, b.previousFrame.addr):
+          inc childCount
+        if childCount == blocks.len:
+          let root = b.previousFrame.nodes[previous].addr
+          geometry.signature = signature
+          geometry.width = root.size.x
+          geometry.height = root.size.y
+          geometry.tops.setLen(0)
+          geometry.heights.setLen(0)
+          for child in b.children(previous, b.previousFrame.addr):
+            let n = b.previousFrame.nodes[child].addr
+            geometry.tops.add n.pos.y
+            geometry.heights.add n.size.y
+          geometry.valid = true
+
+      var visible = none(tuple[first, last: float32])
+      let culled = geometry.valid and geometry.signature == signature and previous >= 0 and
+        width > 0 and abs(geometry.width - width) < 0.5'f32 and
+        geometry.tops.len == blocks.len
+      if culled:
+        visible = b.visibleRangeY(id, previous)
+
+      geometry.lastFull = not culled
+      geometry.lastSignature = signature
+      geometry.lastWidth = width
+
+      if culled:
+        b.debugName("markdown-culled")
+        discard b.height(geometry.height)
+        if visible.isSome:
+          let margin = max(CullOverscan, (visible.get.last - visible.get.first) * 0.5'f32)
+          let first = visible.get.first - margin
+          let last = visible.get.last + margin
+          for i, blk in blocks:
+            if geometry.tops[i] + geometry.heights[i] < first or geometry.tops[i] > last:
+              continue
+            b.node(uint64(i)):
+              discard b.position(0, geometry.tops[i]).fillX().fitY()
+              b.renderBlock(blk, entry.text, entry.syntaxMap, syntaxTheme, entry.styles)
+      else:
+        discard b.fitY().layout(LayoutVertical).backendGap(8, 0)
+        for blk in blocks:
+          b.renderBlock(blk, entry.text, entry.syntaxMap, syntaxTheme, entry.styles)
+
+    if self.geometries.len > MaxGeometries:
+      var stale: seq[uint64]
+      for key, geometry in self.geometries:
+        if geometry.lastUsed < self.tick - MaxGeometries:
+          stale.add key
+      for key in stale:
+        self.geometries.del key
 
   proc renderEntry(self: MarkdownRenderer, b: var UiBuilder, entry: Entry, basePath: string) =
     prof("markdown.renderEntry")
@@ -1009,9 +1325,15 @@ when implModule:
         let path = self.vfs.resolveCachedImagePath(link.path, basePath)
         if path notin entry.loadedImages:
           entry.loadedImages[path] = acquireImage(self.vfs, path)
-        link.image = entry.loadedImages[path]
-    b.renderBlocks(splitBlocks(entry.text, entry.styles, entry.lines, entry.tables,
-      entry.codeBlocks, entry.quoteDepths, images = entry.images), entry.text, entry.syntaxMap, syntaxTheme, entry.styles)
+        if link.image != entry.loadedImages[path]:
+          link.image = entry.loadedImages[path]
+          entry.blocksValid = false
+    if not entry.blocksValid:
+      entry.blocks = splitBlocks(entry.text, entry.styles, entry.lines, entry.tables,
+        entry.codeBlocks, entry.quoteDepths, images = entry.images)
+      entry.blocksValid = true
+      inc entry.revision
+    self.renderRoot(b, entry, syntaxTheme)
 
   proc renderMarkdown*(b: var UiBuilder, text: string, basePath = "") =
     prof("markdown.renderMarkdown")
@@ -1083,6 +1405,7 @@ when implModule:
           for image in entry.loadedImages.values:
             image.releaseImage()
         gRenderer.entries.clear()
+        gRenderer.geometries.clear()
         gRenderer.externalEntries.clear()
 
   proc init_module_markdown_renderer*() {.cdecl, exportc, dynlib.} =

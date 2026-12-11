@@ -414,6 +414,16 @@ when implModule:
     var fr: FontRender
     return fr.arrangeText(text, fontSize, fontId, maxWidth)
 
+  proc uiSdlArrangeTextLayout(text: openArray[char], fontId: FontId, fontSize: float32,
+      maxWidth: float32, textFlags: UiTextFlags,
+      layout: UiTextLayoutOptions): UiTextArrangement {.gcsafe, raises: [].} =
+    {.cast(gcsafe).}:
+      if activePlatform() != nil:
+        return activePlatform().fontRender.arrangeText(text, fontSize, fontId, maxWidth,
+          textFlags, layout)
+    var fr: FontRender
+    return fr.arrangeText(text, fontSize, fontId, maxWidth, textFlags, layout)
+
   proc uiSdlBuildTextMesh(arrangement: UiTextArrangement, pos, screenOffset: nuiMath.Vec2,
       color: UiColor, transform: UiAffine2, mode: UiTextRenderMode):
       tuple[data: nil ptr UncheckedArray[UiVertex], count: int, mode: UiTextRenderMode] {.gcsafe, raises: [].} =
@@ -890,6 +900,7 @@ when implModule:
     # dedicated blend pipelines, so LCD text is enabled with the font flag.
     self.cacheLcdEnabled = FontRenderFlag.LcdSubpixel in self.fontRender.flags
     self.nui.textLcdEnabled = self.cacheLcdEnabled
+    self.nui.measureTextLayout = uiSdlArrangeTextLayout
     self.nui.openUrlFn = openUrl
     self.nui.readClipboardFn = readClipboard
     self.nui.writeClipboardFn = writeClipboard
