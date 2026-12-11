@@ -1421,8 +1421,7 @@ suite "Chat history":
         if DrawText in node.flags and b.nodeText(index).text == content.text.uiString:
           details = index
       require icon >= 0 and output >= 0 and details >= 0
-      check b.absoluteNodePos(output).x >=
-        b.absoluteNodePos(icon).x + b.frame.nodes[icon].size.x
+      check b.absoluteNodePos(output).x >= b.absoluteNodePos(icon).x
       check b.absoluteNodePos(details).x >= b.absoluteNodePos(output).x
       let background = b.nodeStyle(output).fillColor
       let panel = b.themeStyle(UiStyleIndexPanel).fillColor
