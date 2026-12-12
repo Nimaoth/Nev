@@ -818,6 +818,7 @@ when implModule:
           color: rgba(1, 1, 1, 1), samplerMode: TextureSamplerMode.Linear,
           premultipliedAlpha: true)
         discard b.customRenderCommands(commands)
+        b.currentNode.flags.incl SnapCustomVertices
       return
     b.node:
       discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText))
@@ -1203,11 +1204,14 @@ when implModule:
             discard b.fitY().flexLayout().flexDirection(FlexDirectionRow)
               .flexWrap(FlexWrap).alignItems(FlexAlignBaseline).backendGap(0, 0)
             if b.backendType != UiBackendType.Terminal:
-              discard b.rowGap(b.themeTextStyle(UiStyleIndexDefaultText).fontSize * 0.4'f32)
+              discard b.rowGap(round(b.themeTextStyle(UiStyleIndexDefaultText).fontSize * 0.4'f32))
             if info.kind == Heading:
               b.renderWords(blk.words, HeadingScales[clamp(info.level, 1, 6) - 1], bold = true)
             else:
               b.renderWords(blk.words)
+            if b.backendType != UiBackendType.Terminal:
+              # Flex lines get fractional heights from font metrics, which would offset later blocks.
+              discard b.fitY(false).height(ceil(b.currentNode.size.y))
         if info.kind == Heading and info.level <= 2:
           b.node:
             b.debugName("markdown-heading-rule")
