@@ -220,9 +220,10 @@ suite "View panel header actions":
           for button in ["Custom", "|", "=", "-", "x"]:
             let index = builder.findText(button)
             if index >= 0:
-              let top = builder.absoluteNodePos(index).y
+              let box = int(builder.frame.nodes[index].parent)
+              let top = builder.absoluteNodePos(box).y
               check top >= headerTop
-              check top + builder.frame.nodes[index].size.y <= headerTop + headerHeight
+              check top + builder.frame.nodes[box].size.y <= headerTop + headerHeight
 
   test "actions only appear while hovering the header including its children":
     for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:

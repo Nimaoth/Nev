@@ -720,11 +720,12 @@ suite "Chat history":
 
   test "selection references normalize ranges and use one-based positions":
     check selectionReference("src/file.nim", point(1, 2)...point(3, 5)) ==
-      "src/file.nim:2:3-4:6"
+      ("src/file.nim:2:3-4:6", "file.nim:2-4")
     check selectionReference("src/file.nim", point(3, 5)...point(1, 2)) ==
-      "src/file.nim:2:3-4:6"
-    check selectionReference("src/file.nim", point(1, 2)...point(1, 2)) == ""
-    check selectionReference("", point(1, 2)...point(1, 3)) == ""
+      ("src/file.nim:2:3-4:6", "file.nim:2-4")
+    check selectionReference("src/file.nim", point(1, 2)...point(1, 2)) ==
+      ("src/file.nim", "file.nim")
+    check selectionReference("", point(1, 2)...point(1, 3)) == ("", "")
 
   test "selection follows the most recently focused editor, including hidden views":
     let firstDoc = newDocument()
@@ -758,7 +759,7 @@ suite "Chat history":
     secondText.selection = point(2, 1)...point(2, 1)
     history.resetDirty()
     history.updateSelectionReference(layout)
-    check history.selectionReference == ""
+    check history.selectionReference == "second.nim"
     check history.dirty
     secondText.selection = point(2, 1)...point(2, 3)
     root.children = @[View(firstView), View(history)]
@@ -780,6 +781,7 @@ suite "Chat history":
       b.historyFrame(history)
       check not b.textPresent("Add selection")
       history.selectionReference = "file.nim:2:3-4:6"
+      history.selectionLabel = "Add selection"
       history.draft = "Explain"
       b.historyFrame(history)
       var buttonIndex = -1

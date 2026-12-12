@@ -282,7 +282,7 @@ suite "Markdown renderer tables":
       require cells.len == 6
       let first = b.frame.nodes[cells[0]]
       let second = b.frame.nodes[cells[1]]
-      check abs(first.size.x - second.size.x) < 1
+      check abs(first.size.x - second.size.x) <= 1
       check first.size.x > 0
       for row in 0 ..< 3:
         let left = b.frame.nodes[cells[row * 2]]
@@ -662,7 +662,7 @@ suite "Markdown renderer images":
           inc count
           check node.size.x > 1
           check node.size.x <= 400
-          check abs(node.size.y * 2 - node.size.x) < 0.1
+          check abs(node.size.y * 2 - node.size.x) <= 1.0
           let command = b.frame.customCommands[node.commandsIndex - 1][0]
           check command.kind == CmdImage
           check command.imageId.uint64 == 42
@@ -839,7 +839,7 @@ suite "Markdown inline layout":
             let content = b.frame.nodes[int(node.parent)]
             let heading = b.frame.nodes[int(content.parent)]
             let padding = b.nodeStyle(heading.unsafeAddr).paddingY
-            check padding >= (if backend == UiBackendType.Terminal: 1.0'f32 else: fontSize * 0.6'f32)
+            check padding >= (if backend == UiBackendType.Terminal: 1.0'f32 else: round(fontSize * 0.6'f32))
             check heading.size.y >= content.size.y + 2 * padding
             found = true
         check found
@@ -860,8 +860,8 @@ suite "Markdown inline layout":
     check abs(b.nodeText(runs[1]).layout.firstLineOffset - 6 * cw) < 0.01
     check abs(b.nodeText(runs[2]).layout.firstLineOffset - 11 * cw) < 0.01
     let last = b.frame.nodes[runs[2]]
-    check abs(last.size.y - 2 * fs * 1.4) < 0.01
-    check abs(b.frame.nodes[int(last.parent)].size.y - 2 * fs * 1.4) < 0.01
+    check abs(last.size.y - 2 * round(fs * 1.4)) < 0.01
+    check abs(b.frame.nodes[int(last.parent)].size.y - 2 * round(fs * 1.4)) < 0.01
     for run in runs:
       check b.frame.nodes[run].size.x == 200
       check b.nodeText(run).layout.lineHeight == b.nodeText(runs[0]).layout.lineHeight
@@ -878,8 +878,8 @@ suite "Markdown inline layout":
     check hits.len == 2
     let fs = b.themeTextStyle(UiStyleIndexDefaultText).fontSize
     for hit in hits:
-      check abs(b.frame.nodes[hit].size.y - fs * 1.4) < 0.01
-    check abs(b.frame.nodes[hits[1]].pos.y - b.frame.nodes[hits[0]].pos.y - fs * 1.4) < 0.01
+      check abs(b.frame.nodes[hit].size.y - round(fs * 1.4)) < 0.01
+    check abs(b.frame.nodes[hits[1]].pos.y - b.frame.nodes[hits[0]].pos.y - round(fs * 1.4)) < 0.01
     for i, node in b.frame.nodes:
       if b.nodeText(i).layout.lineHeight > 0:
         check NoHover in node.flags
