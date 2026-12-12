@@ -162,7 +162,7 @@ tests
 .opencode
 opencode_selection*
 build
-
+plans
 
 screenshots/**/*.png
 screenshots/**/*.gif
