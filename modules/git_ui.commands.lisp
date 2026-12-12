@@ -12,6 +12,7 @@
   (command stash-pop gitUiStashPop [] () "Pop latest stash")
   (command commit gitUiCommit [] () "Commit")
   (command commit-amend gitUiCommitAmend [] () "Amend latest commit")
+  (command set-commit-message gitUiSetCommitMessage [(root string) (message string)] () "Set the commit message for an explicit repository without committing")
   (command commit-edit-start gitUiCommitEditStart [] () "Start editing commit message")
   (command commit-edit-cancel gitUiCommitEditCancel [] () "Cancel editing commit message")
   (command commit-edit-confirm gitUiCommitEditConfirm [] () "Confirm commit message")

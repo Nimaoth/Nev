@@ -104,6 +104,18 @@ proc gitUiCommitAmendWrapper(args: string): string {.gcsafe.} =
     except CatchableError:
       return "Failed to execute command gitui.commit-amend: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()
 
+proc gitUiSetCommitMessageWrapper(args: string): string {.gcsafe.} =
+  ## Set the commit message for an explicit repository without committing
+  {.gcsafe.}:
+    try:
+      let args {.used.} = args.parseJsonexArgs()
+      let view: GitUiView = getGitUiView()
+      gitUiSetCommitMessage(view, getArg[string](args.unnamed, args.named, 0, "root"),
+        getArg[string](args.unnamed, args.named, 1, "message"))
+      return ""
+    except CatchableError:
+      return "Failed to execute command gitui.set-commit-message: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()
+
 proc gitUiCommitEditStartWrapper(args: string): string {.gcsafe.} =
   ## Start editing commit message
   {.gcsafe.}:
@@ -265,6 +277,9 @@ proc registerCommands(commands: CommandService) =
   discard commands.registerCommand(command_service.Command(
     namespace: namespace, name: "commit-amend", execute: gitUiCommitAmendWrapper, active: false,
     description: """Amend latest commit""",))
+  discard commands.registerCommand(command_service.Command(
+    namespace: namespace, name: "set-commit-message", execute: gitUiSetCommitMessageWrapper, active: false,
+    description: """Set the commit message for an explicit repository without committing""",))
   discard commands.registerCommand(command_service.Command(
     namespace: namespace, name: "commit-edit-start", execute: gitUiCommitEditStartWrapper, active: false,
     description: """Start editing commit message""",))

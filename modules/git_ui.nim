@@ -970,6 +970,26 @@ when implModule:
     view.focusMessageRepo = repo
     view.requestRender()
 
+  proc gitUiSetCommitMessage(view: GitUiView, root, message: string) {.raises: [ValueError].} =
+    if root.len == 0:
+      raise newException(ValueError, "Repository root is required")
+    if '\0' in message:
+      raise newException(ValueError, "Commit message must not contain NUL")
+    view.syncRepos()
+    let normalized = view.vcsService.vfs.normalize(root)
+    var target: RepoState
+    for repo in view.repos:
+      if repo.vcs.name == "Git" and cmpPaths(view.vcsService.vfs.normalize(repo.vcs.root), normalized) == 0:
+        target = repo
+        break
+    if target == nil:
+      raise newException(ValueError, "Repository is not open in Nev: " & root)
+    if view.editCommit and view.editRepo == target:
+      raise newException(ValueError, "Finish editing the commit message first")
+    view.messages[target.vcs.root] = message
+    view.setMessage("Commit message updated")
+    view.requestRender()
+
   proc gitUiCommit(view: GitUiView) =
     let repo = view.currentRepo()
     if repo == nil:
