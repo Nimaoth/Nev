@@ -152,6 +152,8 @@ This file documents most settings. Some settings are not documented yet. You mig
 | `ui.font-family-bold` | string | "app://fonts/DejaVuSansMono-Bold.ttf" | Full path to the monospace bold font file. |
 | `ui.font-family-bold-italic` | string | "app://fonts/DejaVuSansMono-BoldOblique.ttf" | Full path to the monospace bold italic font file. |
 | `ui.font-family-italic` | string | "app://fonts/DejaVuSansMono-Oblique.ttf" | Full path to the monospace italic font file. |
+| `ui.font-hinting` | string | "light" | Glyph hinting mode: "none" (smooth stroke weight across sizes), "light" (vertical snapping only) or "full" (the font's native hinting). |
+| `ui.font-size` | float | 15 | Base font size for monospace and UI text. Runtime changes are saved in the session until this setting changes. |
 | `ui.hide-tab-bar-when-single` | bool | false | When true then tab layouts don't render a tab bar when they only have one tab. |
 | `ui.highlight-current-line` | bool | true | Whether to highlight the line the cursor is on. |
 | `ui.highlight-inline-changes` | bool | true | Whether changes within a line should be highlighted in the diff view. |
@@ -196,6 +198,6 @@ This file documents most settings. Some settings are not documented yet. You mig
 | `ui.which-key-no-progress` | bool | false | If true then the window showing next possible inputs will be displayed even when no keybinding is in progress (i.e. it will always be shown). |
 | `ui.which-key-show-when-mod` | bool | false | Show which key window when holding down modifiers. |
 | `ui.whitespace-char` | string | "·" | Character to use when rendering whitespace. If this is the empty string or not set then spaces are not rendered. |
-| `ui.whitespace-color` | string | "comment" | Color of rendered whitespace. Can be a theme key or hex color (e.g #ff00ff). |
+| `ui.whitespace-color` | string | "&whitespace.foreground" | Color of rendered whitespace. Can be a token theme key, a color theme key prefixed with & (e.g &whitespace.foreground), or hex color (e.g #ff00ff). |
 | `unsaved.behaviour` | "none", "temp", "real" | "none" | What to do with unsaved files. `none` - Don't save unsaved files automatically. Files are only saved through the explicit `save` command `temp` - Save unsaved files to temp files in `app://unsaved` (for non-existing files) or `ws0://.nev/unsaved` for existing files. `real` - Save existing files to the actual real file. Non-existing files are still saved to `app://unsaved` |
 | `unsaved.interval` | int | 60 | How often (in seconds) the editor auto saves unsaved files. Set to 0 to disable auto saving. |

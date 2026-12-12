@@ -75,7 +75,7 @@ Supported formats: PNG, JPEG, GIF, BMP, QOI, PPM.
 
 Animated GIFs play inline and in the image editor, and pause when not visible:
 
-![A gif showing an animated GIF being rendered and playing inside a markdown editor](https://raw.githubusercontent.com/Nimaoth/NevScreenshots/main/markdown-animated-gif2.gif)
+![A gif showing an animated GIF being rendered and playing inside a markdown editor](https://raw.githubusercontent.com/Nimaoth/NevScreenshots/main/markdown-animated-gif.gif)
 
 ### Image Commands
 

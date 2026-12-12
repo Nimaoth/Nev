@@ -152,6 +152,14 @@ module DLLs. Other dependencies (notably Wasmtime on Windows) retain their
 normal linking mode; this is not a fully static executable. Existing build and
 packaging commands are unchanged.
 
+### GPU shaders
+
+The prebuilt shaders in `assets` are required by the SDL GPU renderer and are
+included in Windows and Linux packages. When Nuigi's `basic.hlsl` changes,
+regenerate the DXIL shaders with Nuigi's Windows `shader` build command and
+the SPIR-V shaders with its Linux `shader` build command (requires `glslc`),
+then copy `basic.vert` and `basic.frag` for both formats into Nev's `assets`.
+
 ### Performance profiling
 
 Build a Nev executable that records frame, event-processing, rendering, and
