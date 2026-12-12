@@ -23,6 +23,7 @@ when implModule:
   import input_handler/input_handler
   import toast
   import nuigi
+  import custom_widgets
   import nuigi/widgets
   import nuigi/widgets/dynamic_virtuallist
   import nuigi/widgets/collapsing_header
@@ -30,6 +31,14 @@ when implModule:
   import nuigi/debug/profiler
 
   logCategory "git-ui"
+
+  const
+    GitActionIconSize = 12.0'f32
+    GitActionButtonWidth = 18.0'f32
+    GitRevertIcon = smallIconSvg("M9 14 L4 9 L9 4 M4 9 H15 A5 5 0 0 1 15 19 H8")
+    GitStageIcon = smallIconSvg("M12 5 V19 M5 12 H19")
+    GitUnstageIcon = smallIconSvg("M5 12 H19")
+    MaxInlineGitFiles = 100
 
   type
     CursorPanel = enum Changelists, Commits, Branches
@@ -349,6 +358,13 @@ when implModule:
     view.setMessage(message)
     await view.refreshChangelistsAsync()
 
+  proc gitListTextHeight(b: var UiBuilder): float32 =
+    if b.backendType == UiBackendType.Terminal:
+      return 1.0'f32
+    let style = b.themeTextStyle(int(UiStyleIndexDefaultText))
+    let arrangement = b.getTextArrangement("M", style.fontId, style.fontSize)
+    max(1.0'f32, arrangement.size.y)
+
   proc buildGitChangedFileRow(b: var UiBuilder, itemIndex: int,
       userData: int) {.nimcall, gcsafe, raises: [].} =
     {.cast(gcsafe).}:
@@ -365,7 +381,9 @@ when implModule:
           view.cursor.fileIndex == fileIndex
         let hovered = b.wasHovered(includeChildren = true)
         discard b.fillX().fitY().flexLayout().backendPadding(1).backendGap(1)
-          .styleIndex(if selected or hovered: UiStyleIndexMenuItemHover else: UiStyleIndexRow)
+          .styleIndex(if selected: UiStyleIndexMenuItemSelected
+            elif hovered: UiStyleIndexMenuItemHover
+            else: UiStyleIndexRow)
           .fillBackground()
         let staged = if file.stagedStatus != None: $file.stagedStatus else: " "
         let unstaged = if file.unstagedStatus != None: $file.unstagedStatus else: " "
@@ -392,16 +410,20 @@ when implModule:
           else:
             file.path.extractFilename
           discard b.fitY().flex(1, 1, 0).maskChildren().textStyleIndex(int(if selected:
-            UiStyleIndexMenuItemHoverText else: UiStyleIndexMenuItemText)).text(name)
+            UiStyleIndexMenuItemSelectedText else: UiStyleIndexMenuItemText)).text(name)
         var actionHovered = false
         var actionClicked = false
         if hovered:
           b.layoutHorizontal("file-actions"):
             discard b.fit().backendGap(1)
-            if b.button("↶"):
+            let h = b.gitListTextHeight()
+            if b.smallIconButton("Revert", GitRevertIcon, "↶", GitActionIconSize, GitActionButtonWidth, h):
               actionClicked = true
               asyncSpawn view.revertGitFile(view.changelists[changelistIndex].vcs, file, confirm = true)
-            if b.button(if file.stagedStatus != None: "−" else: "＋"):
+            let staged = file.stagedStatus != None
+            if b.smallIconButton(if staged: "Unstage" else: "Stage",
+                if staged: GitUnstageIcon else: GitStageIcon, if staged: "−" else: "＋",
+                GitActionIconSize, GitActionButtonWidth, h):
               actionClicked = true
               asyncSpawn view.stageGitFile(view.changelists[changelistIndex].vcs, file)
             actionHovered = b.wasHovered(includeChildren = true)
@@ -410,13 +432,6 @@ when implModule:
             changelistIndex: changelistIndex, fileIndex: fileIndex)
           view.markDirty()
           view.gitUiDiffSelected()
-
-  proc gitListTextHeight(b: var UiBuilder): float32 =
-    if b.backendType == UiBackendType.Terminal:
-      return 1.0'f32
-    let style = b.themeTextStyle(int(UiStyleIndexDefaultText))
-    let arrangement = b.getTextArrangement("M", style.fontId, style.fontSize)
-    max(1.0'f32, arrangement.size.y)
 
   proc followGitListSelection(storage: GitChangesNuiStorage, selectedRow,
       rowCount: int, rowHeight: float32) =
@@ -441,7 +456,9 @@ when implModule:
         let selected = view.cursor.panel == Commits and view.cursor.commitIndex == itemIndex
         let hovered = b.wasHovered(includeChildren = true)
         discard b.fillX().fitY().backendPadding(1).backendGap(1)
-          .styleIndex(if selected or hovered: UiStyleIndexMenuItemHover else: UiStyleIndexRow)
+          .styleIndex(if selected: UiStyleIndexMenuItemSelected
+            elif hovered: UiStyleIndexMenuItemHover
+            else: UiStyleIndexRow)
           .fillBackground()
         b.node:
           discard b.fit().textStyleIndex(int(UiStyleIndexSmallText)).text(commit.id)
@@ -451,7 +468,7 @@ when implModule:
           else:
             commit.description
           discard b.fillX().fitY().maskChildren().textStyleIndex(int(if selected:
-            UiStyleIndexMenuItemHoverText else: UiStyleIndexMenuItemText)).text(description)
+            UiStyleIndexMenuItemSelectedText else: UiStyleIndexMenuItemText)).text(description)
         if b.wasClicked(includeChildren = true):
           view.cursor = UiCursor(panel: Commits, commitIndex: itemIndex)
           view.markDirty()
@@ -467,9 +484,11 @@ when implModule:
         let selected = view.cursor.panel == Branches and view.cursor.branchIndex == branchIndex
         let hovered = b.wasHovered(includeChildren = true)
         discard b.fillX().fitY().backendPadding(1)
-          .styleIndex(if selected or hovered: UiStyleIndexMenuItemHover else: UiStyleIndexRow)
+          .styleIndex(if selected: UiStyleIndexMenuItemSelected
+            elif hovered: UiStyleIndexMenuItemHover
+            else: UiStyleIndexRow)
           .fillBackground().textStyleIndex(int(if selected:
-            UiStyleIndexMenuItemHoverText else: UiStyleIndexMenuItemText))
+            UiStyleIndexMenuItemSelectedText else: UiStyleIndexMenuItemText))
           .text(view.branches[branchIndex])
         if b.wasClicked(includeChildren = true):
           view.cursor = UiCursor(panel: Branches, branchIndex: branchIndex)
@@ -481,7 +500,6 @@ when implModule:
       let textHeight = b.gitListTextHeight()
       let rowHeight = textHeight + (if b.backendType == UiBackendType.Terminal: 0.0'f32 else: 2.0'f32)
       b.node(if panel == Commits: "commits" else: "branches"):
-        discard b.fillX().fitY().maxHeight(25.0'f32 * textHeight)
         b.nodeStorageParent()
         let storage = b.getOrCreateGitChangesStorage(b.currentNode)
         storage.view = view
@@ -497,10 +515,23 @@ when implModule:
           rowCount = storage.branchIndexes.len
         elif view.cursor.panel == Commits:
           selectedRow = view.cursor.commitIndex
-        storage.listStorage = b.dynamicVirtualList(rowCount, rowHeight,
-          (if panel == Commits: buildGitCommitRow else: buildGitBranchRow),
-          b.currentNodeIndex)
-        storage.followGitListSelection(selectedRow, rowCount, rowHeight)
+        let buildRow = if panel == Commits: buildGitCommitRow else: buildGitBranchRow
+        if rowCount <= MaxInlineGitFiles:
+          discard b.fillX().fitY()
+          let rootIndex = b.currentNodeIndex
+          b.layoutVertical("history-inline-rows"):
+            discard b.fillX().fitY()
+            for rowIndex in 0 ..< rowCount:
+              discard b.pushId(rowIndex.uint64)
+              b.node("history-row"):
+                discard b.fillX().fitY()
+                buildRow(b, rowIndex, rootIndex)
+              discard b.popId()
+        else:
+          discard b.fillX().fitY().maxHeight(100.0'f32 * textHeight)
+          storage.listStorage = b.dynamicVirtualList(rowCount, rowHeight, buildRow,
+            b.currentNodeIndex)
+          storage.followGitListSelection(selectedRow, rowCount, rowHeight)
 
   proc buildGitChangesList(view: GitUiView, b: var UiBuilder) {.gcsafe, raises: [].} =
     {.cast(gcsafe).}:
@@ -515,20 +546,31 @@ when implModule:
           var expanded = view.changelistsExpanded.getOrDefault(key, true)
           b.collapsingHeader(changelist.changelist.description, expanded):
             b.node("changelist-files"):
-              discard b.fillX().fitY().maxHeight(25.0'f32 * textHeight)
               b.nodeStorageParent()
               let storage = b.getOrCreateGitChangesStorage(b.currentNode)
               storage.view = view
               storage.changelistIndex = i
               let rootIndex = b.currentNodeIndex
               let rowCount = changelist.changelist.files.len
-              storage.listStorage = b.dynamicVirtualList(rowCount, rowHeight,
-                buildGitChangedFileRow, rootIndex)
-              let selectedRow = if view.cursor.panel == Changelists and view.cursor.changelistIndex == i:
-                view.cursor.fileIndex
+              if rowCount <= MaxInlineGitFiles:
+                discard b.fillX().fitY()
+                b.layoutVertical("changelist-inline-files"):
+                  discard b.fillX().fitY()
+                  for fileIndex in 0 ..< rowCount:
+                    discard b.pushId(fileIndex.uint64)
+                    b.node("changelist-file-row"):
+                      discard b.fillX().fitY()
+                      buildGitChangedFileRow(b, fileIndex, rootIndex)
+                    discard b.popId()
               else:
-                -1
-              storage.followGitListSelection(selectedRow, rowCount, rowHeight)
+                discard b.fillX().fitY().maxHeight(100.0'f32 * textHeight)
+                storage.listStorage = b.dynamicVirtualList(rowCount, rowHeight,
+                  buildGitChangedFileRow, rootIndex)
+                let selectedRow = if view.cursor.panel == Changelists and view.cursor.changelistIndex == i:
+                  view.cursor.fileIndex
+                else:
+                  -1
+                storage.followGitListSelection(selectedRow, rowCount, rowHeight)
           view.changelistsExpanded[key] = expanded
           discard b.popId()
 

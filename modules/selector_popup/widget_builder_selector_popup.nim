@@ -54,10 +54,7 @@ proc buildSelectorPopupRow(
     let selected = itemIndex == popup.selected
     let hovered = b.wasHovered(includeChildren = true)
     discard b.fitY()
-      .styleIndex(if selected or hovered:
-        UiStyleIndexMenuItemHover
-      else:
-        UiStyleIndexMenuItem)
+      .styleIndex(menuItemStyleIndex(selected, hovered))
       .fillBackground()
 
     # NUI-GAP: old index column shows $(i+1) only for i+1<10 else " " (blank for
@@ -66,10 +63,7 @@ proc buildSelectorPopupRow(
     # MenuItem[Hover]Text (see §24).
     b.node:
       discard b.fit().backendPadding(2)
-        .textStyleIndex(int(if selected:
-          UiStyleIndexMenuItemHoverText
-        else:
-          UiStyleIndexMenuItemText))
+        .textStyleIndex(int(menuItemTextStyleIndex(selected, hovered)))
         .text($(itemIndex + 1))
 
     if storage.showScore:
@@ -78,10 +72,7 @@ proc buildSelectorPopupRow(
           .textStyleIndex(int(UiStyleIndexSmallText))
           .text($(item.score * 100.0))
 
-    let labelStyle = if selected:
-      UiStyleIndexMenuItemHoverText
-    else:
-      UiStyleIndexMenuItemText
+    let labelStyle = menuItemTextStyleIndex(selected, hovered)
     let labelColor = b.themeTextStyle(labelStyle)[].textColor
     let highlightColor = b.themeStyle(UiStyleIndexAccent)[].fillColor
     let matchIndices = popup.getCompletionMatches(itemIndex,
@@ -157,7 +148,7 @@ proc selectorPopupCreateUINui*(self: SelectorPopupImpl, nui: var UiBuilder) =
             # change padding/font and make the button jump.
             if hovered:
               discard nui.backgroundColor(
-                nui.themeStyle(UiStyleIndexMenuItemHover)[].fillColor)
+                nui.themeStyle(UiStyleIndexButtonHover)[].fillColor)
                 .fillBackground()
             discard nui.textStyleIndex(int(UiStyleIndexHeaderText)).text("✕")
             if nui.wasClicked(includeChildren = true):

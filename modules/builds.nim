@@ -369,6 +369,9 @@ when implModule:
     nui.node("build:" & config.name):
       discard nui.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow)
         .columnGap(nui.backendSpacing(2)).alignItems(FlexAlignCenter)
+      if nui.wasHovered(includeChildren = true):
+        discard nui.fillBackground().backgroundColor(
+          nui.themeStyle(UiStyleIndexMenuItemHover)[].fillColor)
       nui.layoutVertical:
         discard nui.fitY().flex(1.0'f32, 1.0'f32, 0.0'f32).maskChildren()
         nui.node:

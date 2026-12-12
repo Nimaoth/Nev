@@ -2744,7 +2744,10 @@ when implModule:
         .alignItems(FlexAlignCenter).backendGap(8).noChildHover()
         .focusable({FocusTabStop, FocusActivatable})
         .semanticRole(SemanticButton).semanticLabel(label & " " & command.description)
-      if itemIndex == self.commandSelection or b.wasHovered() or b.isFocused():
+      if itemIndex == self.commandSelection:
+        discard b.fillBackground().backgroundColor(
+          b.themeStyle(UiStyleIndexMenuItemSelected)[].fillColor)
+      elif b.wasHovered() or b.isFocused():
         discard b.fillBackground().backgroundColor(
           b.themeStyle(UiStyleIndexMenuItemHover)[].fillColor)
       b.node:
@@ -2929,11 +2932,12 @@ when implModule:
           .deferBuild(buildPinnedPromptShadow, panelIndex)
 
   proc chatInputPanel(self: ChatHistoryView, b: var UiBuilder) =
-    var background = b.themeStyle(
-      if self.active: UiStyleIndexPanelActive else: UiStyleIndexPanel)[].fillColor
-    background.r += (1 - background.r) * 0.05'f32
-    background.g += (1 - background.g) * 0.05'f32
-    background.b += (1 - background.b) * 0.05'f32
+    let styleIndex = if self.promptNodeId != noneNodeId() and
+        b.focusedNode == self.promptNodeId:
+      UiStyleIndexTextFieldFocused
+    else:
+      UiStyleIndexTextField
+    let background = b.themeStyle(styleIndex)[].fillColor
     discard b.fillX().fitY().flex(0, 0).backendGap(8).cornerRadius(4)
       .fillBackground().backgroundColor(background).backendPadding(12, 1)
 
@@ -3406,7 +3410,7 @@ when implModule:
         .focusable({FocusTabStop, FocusActivatable})
         .semanticRole(SemanticButton).semanticLabel(label)
       if b.wasHovered() or b.isFocused():
-        discard b.fillBackground().styleIndex(UiStyleIndexMenuItemHover)
+        discard b.fillBackground().styleIndex(UiStyleIndexButtonHover)
       discard b.backendPadding(8, 0)
         .paddingY(if b.backendType == UiBackendType.Terminal: 0 else: 2).text(label)
       result = b.wasClicked() or b.wasFocusActivated()

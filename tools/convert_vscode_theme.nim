@@ -23,13 +23,13 @@ default window window-title-bar button button-hover checkbox checkbox-hover chec
 slider slider-track slider-track-hover slider-fill slider-handle scrollbar scrollbar-handle
 scrollbar-handle-hover window-content window-resize-handle tab-bar-header tab-bar-item
 tab-bar-item-active tab-bar-content text-field text-field-focused text-field-hint text-cursor
-menu menu-item menu-item-hover window-title-bar-collapse-hover menu-bar panel panel-active
+menu menu-item menu-item-hover menu-item-selected window-title-bar-collapse-hover menu-bar panel panel-active
 panel2 panel2-active stage card header header-active row row-alt tooltip accent cursor
 selection search-match matching-text context diff-inserted-line diff-removed-line
 diff-changed-line diff-inserted-text diff-removed-text diff-changed-text
 """
   TEXTS = """
-default small large extra-large button menu-item-hover menu-item label window
+default small large extra-large button menu-item-hover menu-item-selected menu-item label window
 window-title-bar window-content button-hover checkbox checkbox-hover checkbox-mark
 slider tab-bar-header tab-bar-item tab-bar-item-active tab-bar-content text-field
 text-field-focused text-field-hint heading muted header cursor error warning info hint
@@ -224,9 +224,8 @@ proc convertPalette(source: JsonNode, light: bool): JsonNode =
   set("whitespace.foreground", shifted(view, light, 0.07))
   widget("panel2 panel2-active", secondary, border)
   widget("card", sourceColor(colors, "editorWidget.background", secondary), border)
-  widget("button", sourceColor(colors, "button.background", accent),
-    sourceColor(colors, "button.border", TRANSPARENT))
-  widget("button-hover", sourceColor(colors, "button.hoverBackground", hover), accent)
+  widget("button", TRANSPARENT, TRANSPARENT)
+  widget("button-hover", shifted(view, light, 0.22), TRANSPARENT)
   widget("checkbox", sourceColor(colors, "settings.checkboxBackground", input), border)
   widget("checkbox-hover", sourceColor(colors, "settings.checkboxBackground", input), accent)
   widget("checkbox-mark slider-fill slider-handle accent", accent)
@@ -246,7 +245,8 @@ proc convertPalette(source: JsonNode, light: bool): JsonNode =
   widget("text-cursor", sourceColor(colors, "editorCursor.foreground", fg))
   widget("menu", menu,
     sourceColor(colors, "menu.border editorSuggestWidget.border", border))
-  widget("menu-item-hover", popupSelectionBackground(sourceColor(colors,
+  widget("menu-item-hover", opaqueOver(sourceColor(colors, "list.hoverBackground", shifted(view, light, 0.05)), view))
+  widget("menu-item-selected", popupSelectionBackground(sourceColor(colors,
     "menu.selectionBackground editorSuggestWidget.selectedBackground list.focusBackground", selected), menu, light))
   widget("window-title-bar-collapse-hover", hover)
   widget("menu-bar", window, border)
@@ -275,9 +275,10 @@ proc convertPalette(source: JsonNode, light: bool): JsonNode =
       let key = "diffEditor." & kind & area.capitalizeAscii & "Background"
       highlight("diff-" & kind & "-" & area, sourceColor(colors, key, tint[0 .. 6] & "33"))
   text("small muted signature-inactive signature-inactive-param", muted)
-  text("button button-hover", sourceColor(colors, "button.foreground", fg))
+  text("button button-hover", fg)
   text("menu-item", sourceColor(colors, "menu.foreground editorSuggestWidget.foreground", fg))
-  text("menu-item-hover", sourceColor(colors,
+  text("menu-item-hover", fg)
+  text("menu-item-selected", sourceColor(colors,
     "menu.selectionForeground editorSuggestWidget.selectedForeground list.focusForeground list.activeSelectionForeground", fg))
   text("window-title-bar", sourceColor(colors, "titleBar.activeForeground", fg))
   text("tab-bar-item", sourceColor(colors, "tab.inactiveForeground", muted))

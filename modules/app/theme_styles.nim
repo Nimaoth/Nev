@@ -62,6 +62,10 @@ proc syncThemeStyles*(nui: var UiBuilder, theme: Theme) =
     var style = nui.themeStyle(index)[]
     style.fillColor = theme.styleColor(widgetStyleKeys[index] & ".background", defaults.fillColor)
     style.borderColor = theme.styleColor(widgetStyleKeys[index] & ".border", defaults.borderColor)
+    if index == UiStyleIndexButton:
+      # ~22px tall buttons for a ~17px line of text.
+      style.paddingX = 6
+      style.paddingY = 2.5
     nui.setThemeStyle(index.uint16, style)
     # beginUiFrame has already seeded these slots before app rendering.
     if index.int <= nui.frame.styles.len:

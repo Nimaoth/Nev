@@ -390,10 +390,9 @@ when implModule:
       let selected = itemIndex == view.selected
       let hovered = b.wasHovered(includeChildren = true)
       discard b.fillX().fitY().backendPadding(2).gap(0)
-        .styleIndex(if selected or hovered:
-          UiStyleIndexMenuItemHover
-        else:
-          UiStyleIndexRow)
+        .styleIndex(if selected: UiStyleIndexMenuItemSelected
+          elif hovered: UiStyleIndexMenuItemHover
+          else: UiStyleIndexRow)
         .fillBackground()
 
       # NUI-GAP: old graph cells honor per-cell UINodeFlags (TextBold for first
@@ -428,7 +427,7 @@ when implModule:
           discard b.position(
             view.cachedMaxCol.float32 * storage.charWidth, 0)
             .fit().textStyleIndex(int(if selected:
-              UiStyleIndexMenuItemHoverText
+              UiStyleIndexMenuItemSelectedText
             else:
               UiStyleIndexDefaultMono)).text(detail)
 

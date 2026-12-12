@@ -6,7 +6,7 @@ import types_impl, debugger, dap_client
 
 from nuigi import UiBuilder, UiBackendType, UiStyleIndex, UiTextStyleIndex,
   UiNodeStorageData, text, textStyleIndex, fit, fitY, node, fillX, fillY,
-  fillBackground, styleIndex,
+  fillBackground, styleIndex, menuItemStyleIndex, menuItemTextStyleIndex,
   padding, gap, layoutVertical, layoutHorizontal, currentNode, currentNodeIndex,
   nodeStorage, nodeStorageGet, nodeStorageParent,
   wasClicked, wasHovered, wrapText
@@ -104,16 +104,12 @@ proc buildStacktraceRowNui(b: var UiBuilder, itemIndex: int,
           elif source.path.isSome:
             rowText.add &" - {source.path.get}"
         let selected = itemIndex == storage.debugger.currentFrameIndex
-        discard b.fillX().fitY().fillBackground().styleIndex(if selected or
-            b.wasHovered(includeChildren = true):
-          UiStyleIndexMenuItemHover
-        else:
-          UiStyleIndexMenuItem)
+        let hovered = b.wasHovered(includeChildren = true)
+        discard b.fillX().fitY().fillBackground()
+          .styleIndex(menuItemStyleIndex(selected, hovered))
         b.node:
-          discard b.fit().textStyleIndex(int(if selected:
-            UiStyleIndexMenuItemHoverText
-          else:
-            UiStyleIndexMenuItemText)).text(rowText)
+          discard b.fit().textStyleIndex(int(menuItemTextStyleIndex(selected, hovered)))
+            .text(rowText)
         if b.wasClicked(includeChildren = true):
           storage.debugger.selectStackFrame(itemIndex)
           storage.view.markDirty()
@@ -189,16 +185,12 @@ proc buildThreadsRowNui(b: var UiBuilder, itemIndex: int,
       return
     let rowText = &"{threads[itemIndex].id} - {threads[itemIndex].name}"
     let selected = itemIndex == storage.debugger.currentThreadIndex
-    discard b.fillX().fitY().fillBackground().styleIndex(if selected or
-        b.wasHovered(includeChildren = true):
-      UiStyleIndexMenuItemHover
-    else:
-      UiStyleIndexMenuItem)
+    let hovered = b.wasHovered(includeChildren = true)
+    discard b.fillX().fitY().fillBackground()
+      .styleIndex(menuItemStyleIndex(selected, hovered))
     b.node:
-      discard b.fit().textStyleIndex(int(if selected:
-        UiStyleIndexMenuItemHoverText
-      else:
-        UiStyleIndexMenuItemText)).text(rowText)
+      discard b.fit().textStyleIndex(int(menuItemTextStyleIndex(selected, hovered)))
+        .text(rowText)
     if b.wasClicked(includeChildren = true):
       storage.debugger.selectThread(itemIndex)
       storage.view.markDirty()
@@ -633,11 +625,11 @@ proc renderDebuggerVariablesRow(b: var UiBuilder, cursor: TreeCursor,
     # Background only for the selected row; the tree widget itself owns hover,
     # focus, chevrons and indentation guides.
     if selected:
-      discard b.fillBackground().styleIndex(UiStyleIndexMenuItemHover)
+      discard b.fillBackground().styleIndex(UiStyleIndexMenuItemSelected)
     else:
       discard b.styleIndex(UiStyleIndexMenuItem)
     let rowTextStyle = int(if selected:
-      UiStyleIndexMenuItemHoverText
+      UiStyleIndexMenuItemSelectedText
     else:
       UiStyleIndexMenuItemText)
     b.node:

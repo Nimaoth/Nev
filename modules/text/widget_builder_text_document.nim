@@ -1998,8 +1998,9 @@ proc buildCompletionRowNui(b: var UiBuilder, itemIndex: int, userData: int) {.ni
       let maxTypeLen = if b.backendType == UiBackendType.Terminal: 22 else: 30
       let completion {.cursor.} = self.completions[self.completionMatches[itemIndex].index]
       let isSel = itemIndex == self.selectedCompletion
-      discard b.fillBackground().styleIndex(if isSel: UiStyleIndexMenuItemHover else: UiStyleIndexMenuItem)
-      let labelStyle = if isSel: UiStyleIndexMenuItemHoverText else: UiStyleIndexMenuItemText
+      let hovered = b.wasHovered(includeChildren = true)
+      discard b.fillBackground().styleIndex(menuItemStyleIndex(isSel, hovered))
+      let labelStyle = menuItemTextStyleIndex(isSel, hovered)
       let label = if completion.item.label.len < maxLabelLen:
           completion.item.label
         else:
@@ -2054,7 +2055,7 @@ proc buildTextCompletionsNui(b: var UiBuilder, nodeIdx: int, userData: int) {.ni
       let lineH = if storage.lineHeight > 0.0'f32: storage.lineHeight else: textLineHeightHint
       var completionTextHeight = lineH
       for textStyleIndex in [
-          UiStyleIndexMenuItemText, UiStyleIndexMenuItemHoverText,
+          UiStyleIndexMenuItemText, UiStyleIndexMenuItemHoverText, UiStyleIndexMenuItemSelectedText,
           UiStyleIndexMutedText]:
         var textStyle = b.themeTextStyle(textStyleIndex)[]
         textStyle.text = "M".uiString

@@ -131,7 +131,7 @@ suite "Git UI virtual changed-file list":
     check collapsedBuilder.findTextNode("file.nim") == -1
     check collapsedBuilder.findTextNode("Working changes") >= 0
 
-  test "commit and branch lists virtualize and cap height at twenty-five text heights":
+  test "commit and branch lists virtualize and cap height at one hundred text heights":
     let view = GitUiView()
     for i in 0 ..< 10000:
       view.commits.add VCSCommitInfo(id: $i, description: "Commit " & $i)
@@ -139,9 +139,9 @@ suite "Git UI virtual changed-file list":
     for panel in [Commits, Branches]:
       var builder = newBuilder(measureGitListText)
       var storage = view.historyFrame(builder, panel)
-      check storage.listStorage.viewportHeight == 500
-      check storage.listStorage.visibleItemRange().last < 30
-      check builder.frame.nodes.len < 200
+      check storage.listStorage.viewportHeight == 2000
+      check storage.listStorage.visibleItemRange().last < 120
+      check builder.frame.nodes.len < 1000
       view.cursor = if panel == Commits:
         UiCursor(panel: Commits, commitIndex: 9999)
       else:
@@ -149,7 +149,7 @@ suite "Git UI virtual changed-file list":
       for i in 0 ..< 3:
         storage = view.historyFrame(builder, panel)
       check storage.listStorage.visibleItemRange().last == 9999
-      check builder.frame.nodes.len < 200
+      check builder.frame.nodes.len < 1000
 
   test "short history lists fit content and preserve filtered branch indexes":
     let view = GitUiView(
@@ -157,13 +157,11 @@ suite "Git UI virtual changed-file list":
       branches: @["", "main", "", "feature"])
     var builder = newBuilder(measureGitListText)
     let commits = view.historyFrame(builder, Commits)
-    check commits.listStorage.viewportHeight > 0
-    check commits.listStorage.viewportHeight < 200
+    check commits.listStorage == nil
     check builder.findTextNode("abc") >= 0
     let branches = view.historyFrame(builder, Branches)
     check branches.branchIndexes == @[1, 3]
-    check branches.listStorage.viewportHeight < 200
-    check branches.listStorage.visibleItemRange() == (first: 0, last: 1)
+    check branches.listStorage == nil
     check builder.findTextNode("main") >= 0
     check builder.findTextNode("feature") >= 0
 
@@ -205,19 +203,38 @@ suite "Git UI virtual changed-file list":
     var storage = view.changesFrame(builder)[0]
     check storage.changelistIndex == 0
     check storage.listStorage.viewportHeight > 0
-    check storage.listStorage.viewportHeight == 500
-    check builder.frame.nodes.len < 200
+    check storage.listStorage.viewportHeight == 2000
+    check builder.frame.nodes.len < 1000
     let firstRange = storage.listStorage.visibleItemRange()
     check firstRange.first == 0
-    check firstRange.last < 30
+    check firstRange.last < 120
 
     view.cursor = UiCursor(panel: Changelists, changelistIndex: 0, fileIndex: 9999)
     for i in 0 ..< 3:
       storage = view.changesFrame(builder)[0]
     let selectedRange = storage.listStorage.visibleItemRange()
-    check selectedRange.first > 9900
+    check selectedRange.first > 9800
     check selectedRange.last == 9999
-    check builder.frame.nodes.len < 200
+    check builder.frame.nodes.len < 1000
+
+  test "changelists up to one hundred files render inline without a virtual list":
+    let view = GitUiView()
+    var files: seq[VCSFileInfo]
+    for i in 0 ..< 100:
+      files.add VCSFileInfo(path: "file" & $i & ".nim", unstagedStatus: Modified)
+    view.changelists = @[(vcs: VersionControlSystem(), changelist:
+      VCSChangelist(description: "Working", files: files))]
+    var builder = newBuilder(measureGitListText)
+    var storage = view.changesFrame(builder)[0]
+    check storage.listStorage == nil
+    check builder.findTextNode("file0.nim") >= 0
+    check builder.findTextNode("file99.nim") >= 0
+    files.add VCSFileInfo(path: "file100.nim", unstagedStatus: Modified)
+    view.changelists[0].changelist.files = files
+    builder = newBuilder(measureGitListText)
+    storage = view.changesFrame(builder)[0]
+    check storage.listStorage != nil
+    check builder.findTextNode("file100.nim") == -1
 
   test "headers and file indexes span multiple and empty changelists":
     let view = GitUiView(changelists: @[
@@ -231,10 +248,8 @@ suite "Git UI virtual changed-file list":
     check storages.len == 3
     for i, storage in storages:
       check storage.changelistIndex == i
-      check storage.listStorage.viewportHeight < 200
-      check storage.listStorage.visibleItemRange() ==
-        (if i == 0: (first: 0, last: -1) else: (first: 0, last: 0))
-    check storages[1].listStorage != storages[2].listStorage
+    check builder.findTextNode("first.nim") >= 0
+    check builder.findTextNode("second.nim") >= 0
 
   test "terminal rows use cell sizing":
     let view = GitUiView(changelists: @[
@@ -242,17 +257,19 @@ suite "Git UI virtual changed-file list":
         files: @[VCSFileInfo(path: "file.nim", unstagedStatus: Modified)]))])
     var builder = newBuilder(measureTerminalGitListText)
     builder.backendType = UiBackendType.Terminal
-    let storage = view.changesFrame(builder)[0]
-    check storage.listStorage.viewportHeight == 1
+    discard view.changesFrame(builder)
+    let row = builder.findTextNode("file.nim")
+    require row >= 0
+    check builder.frame.nodes[row].size.y == 1
 
-  test "terminal list height is capped at twenty-five default text cells":
+  test "terminal virtual list height is capped at one hundred default text cells":
     let view = GitUiView()
     var files: seq[VCSFileInfo]
-    for i in 0 ..< 100:
+    for i in 0 ..< 101:
       files.add VCSFileInfo(path: "file" & $i & ".nim")
     view.changelists = @[(vcs: VersionControlSystem(), changelist:
       VCSChangelist(description: "Working", files: files))]
     var builder = newBuilder(measureTerminalGitListText)
     builder.backendType = UiBackendType.Terminal
     let storage = view.changesFrame(builder)[0]
-    check storage.listStorage.viewportHeight == 25
+    check storage.listStorage.viewportHeight == 100

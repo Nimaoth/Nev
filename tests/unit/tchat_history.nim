@@ -943,7 +943,7 @@ suite "Chat history":
           check fieldFound
           check sendFound
 
-  test "composer uses SVG actions ordered send then cancel on a lighter panel":
+  test "composer uses SVG actions ordered send then cancel on a text field background":
     for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
       for useSvg in [false, true]:
         var b = newBuilder(measureChatText)
@@ -984,9 +984,8 @@ suite "Chat history":
         check not b.textPresent("Cancel")
         check images == (if useSvg and backend == UiBackendType.Graphical: 2 else: 0)
         let background = b.nodeStyle(composer).fillColor
-        let panel = b.themeStyle(UiStyleIndexPanel).fillColor
-        check background.r > panel.r and background.g > panel.g and background.b > panel.b
-        check background.a == panel.a
+        let field = b.themeStyle(UiStyleIndexTextField).fillColor
+        check background == field
 
   test "mixed blocks render, resize, and degrade images on terminals":
     for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:

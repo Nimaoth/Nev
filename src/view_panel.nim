@@ -1,5 +1,5 @@
 import std/[math, options, strutils]
-import platform, core_settings, nuigi
+import platform, core_settings, nuigi, custom_widgets
 from nuigi/widgets import button
 from nuigi/layout/flex import flex
 
@@ -41,40 +41,14 @@ proc enqueueViewPanelAction(builder: var UiBuilder, action: ViewPanelAction)
 
 const
   ViewPanelIconSize = 14.0'f32
-  ViewPanelSvgOpen = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">" &
-    "<path fill=\"none\" stroke=\"white\" stroke-width=\"1.8\" " &
-    "stroke-linecap=\"round\" stroke-linejoin=\"round\" d=\""
-  ViewPanelSvgClose = "\"/></svg>"
-  SplitVerticalIcon = ViewPanelSvgOpen & "M3 4 H21 V20 H3 Z M12 4 V20" & ViewPanelSvgClose
-  SplitHorizontalIcon = ViewPanelSvgOpen & "M3 4 H21 V20 H3 Z M3 12 H21" & ViewPanelSvgClose
-  HideIcon = ViewPanelSvgOpen & "M5 18 H19" & ViewPanelSvgClose
-  CloseIcon = ViewPanelSvgOpen & "M6 6 L18 18 M18 6 L6 18" & ViewPanelSvgClose
+  SplitVerticalIcon = smallIconSvg("M3 4 H21 V20 H3 Z M12 4 V20")
+  SplitHorizontalIcon = smallIconSvg("M3 4 H21 V20 H3 Z M3 12 H21")
+  HideIcon = smallIconSvg("M5 18 H19")
+  CloseIcon = smallIconSvg("M6 6 L18 18 M18 6 L6 18")
 
 proc viewPanelIconButton(builder: var UiBuilder, label, svgSource, fallback: string): bool
     {.gcsafe, raises: [].} =
-  ## Icon-only button: transparent until hovered, icon centered in a fixed-size hit area.
-  if builder.backendType == UiBackendType.Terminal:
-    return builder.button(fallback)
-  const
-    ButtonWidth = ViewPanelIconSize + 8
-    ButtonHeight = ViewPanelIconSize + 4
-  builder.node("view-panel-" & label.toLowerAscii().replace(' ', '-')):
-    discard builder.size(ButtonWidth, ButtonHeight).flex(0, 0).semanticLabel(label)
-      .noChildHover().cornerRadius(3)
-    let hovered = builder.wasHovered()
-    if hovered:
-      discard builder.fillBackground().backgroundColor(
-        builder.themeStyle(UiStyleIndexMenuItemHover)[].fillColor)
-    let textStyle = if hovered: UiStyleIndexMenuItemHoverText else: UiStyleIndexDefaultText
-    builder.node:
-      discard builder.textStyleIndex(int(textStyle))
-      if builder.svg(svgSource, ViewPanelIconSize, ViewPanelIconSize,
-          builder.themeTextStyle(textStyle).textColor):
-        discard builder.position(floor((ButtonWidth - ViewPanelIconSize) * 0.5'f32),
-          floor((ButtonHeight - ViewPanelIconSize) * 0.5'f32))
-      else:
-        discard builder.fit().text(fallback)
-    result = builder.wasClicked()
+  builder.smallIconButton(label, svgSource, fallback, ViewPanelIconSize)
 
 type ViewPanelCacheStorage = ref object of UiNodeStorageData
   hovered: bool
