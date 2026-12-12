@@ -1,0 +1,51 @@
+{
+  "+builds": {
+    "run-nev": {"kind": "run", "description": "Run Nev", "command": "nev"},
+    "run-nev-perf": {"kind": "run", "description": "Run Nev Perf", "command": "nev-perf"},
+    "run-wasm": {"kind": "run", "description": "Serve Nev WebAssembly", "command": "python tools/serve_wasm.py"},
+    "nev-modules": {
+      "description": "Build Nev modules",
+      "command": "nim ./tools/nev_build.nims modules --nuigi-dir:C:/dev/nuigi"
+    },
+    "nev-dynamic": {
+      "description": "Build Nev dynamic",
+      "command": "nim ./tools/nev_build.nims build-dynamic --nuigi-dir:C:/dev/nuigi"
+    },
+    "nev-wasm": {
+      "description": "Build Nev for WebAssembly",
+      "category": "Build.WebAssembly",
+      "setup": "C:/dev/emsdk/emsdk.ps1 activate",
+      "command": "C:/dev/Nim_2.4.0/bin/nim.exe ./tools/nev_build.nims build-wasm --nuigi-dir:C:/dev/nuigi"
+    },
+    "nev-wasm-release": {
+      "description": "Build Nev for WebAssembly (release, size optimized)",
+      "category": "Build.WebAssembly",
+      "setup": "C:/dev/emsdk/emsdk.ps1 activate",
+      "command": "C:/dev/Nim_2.4.0/bin/nim.exe ./tools/nev_build.nims build-wasm-release --nuigi-dir:C:/dev/nuigi"
+    },
+    "test-all": {
+      "description": "Run all tests",
+      "category": "Test",
+      "command": "nim ./tools/nev_build.nims test-all"
+    },
+    "docs": {
+      "description": "Build docs",
+      "category": "Docs.Site",
+      "command": "nim ./tools/nev_build.nims docs"
+    },
+    "gen-settings": {
+      "description": "Generate settings",
+      "category": "Tools",
+      "command": "./settings_generator.exe"
+    },
+    "watch": {
+      "kind": "run",
+      "description": "Watch files",
+      "command": "Start-Sleep 60"
+    }
+  },
+  "+build-categories": [
+    {"category": "Build.WebAssembly", "icon": "folder"},
+    {"category": "Docs", "icon": "📖"}
+  ]
+}

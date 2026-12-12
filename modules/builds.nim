@@ -1,4 +1,4 @@
-#use terminal layout command_service selector_popup finder theme
+#use terminal layout command_service selector_popup finder theme session
 import std/[options, json, tables]
 import service, view
 
@@ -6,15 +6,17 @@ const currentSourcePath2 = currentSourcePath()
 include module_base
 
 when implModule:
-  import std/[sets, strutils, strformat]
+  import std/[sets, strutils, strformat, sequtils, math]
   import misc/[custom_logger, util, id, myjsonutils, jsonex, custom_async, timer]
   import layout/layout, platform, view_panel, config_provider, command_service
   import terminal/terminal
   import selector_popup/builder, finder
-  import theme, chroma
+  import theme, chroma, session
   from scripting_api import CreateTerminalOptions
   import nuigi
   import nuigi/widgets
+  import nuigi/widgets/tree_table
+  import custom_widgets
   import nuigi/layout/flex
 
   {.push gcsafe.}
@@ -42,6 +44,26 @@ when implModule:
       slot: string
       mode: Option[string]
       focus: bool
+      category: string ## Dot separated path (e.g. `Nev.Release`) which defines the tree structure.
+
+    BuildNodeKind = enum
+      bnkRoot, bnkCategory, bnkBuild, bnkDetails
+
+    # Immutable snapshot of the tree shown by the tree table; rebuilt every frame.
+    BuildNode = ref object
+      kind: BuildNodeKind
+      parent: BuildNode
+      children: seq[BuildNode]
+      key: string
+      label: string
+      icon: string ## Icon spec, see `iconSources`.
+      config: BuildConfig
+      buildCount: int
+      index: int
+      path: seq[int]
+
+    BuildTreeCursor = ref object of TreeCursor
+      node: BuildNode
 
     BuildState = ref object
       name: string
@@ -57,6 +79,15 @@ when implModule:
       states: Table[string, BuildState]
       lastBuild: string
       ticking: bool
+      extraArgs: Table[string, string] ## Additional arguments per build, saved in the session only.
+      pinned: seq[string]
+      treeRoot: BuildNode
+      autoExpanded: HashSet[string]
+      expandRequested: bool
+      expandedBuilds: HashSet[string] ## Keys of the expanded build nodes, restored from the session.
+      pendingExpand: HashSet[string]
+      commandColor: UiColor
+      commandWidth: float32
 
   var gBuildsView: BuildsView
 
@@ -92,6 +123,7 @@ when implModule:
     config.group = value{"group"}.getStr("builds")
     config.slot = value{"slot"}.getStr(defaultSlot)
     config.focus = value{"focus"}.getBool(false)
+    config.category = value{"category"}.getStr("")
     let mode = value{"mode"}
     if mode != nil and mode.kind == JsonexNodeKind.JString:
       config.mode = mode.getStr().some
@@ -115,6 +147,15 @@ when implModule:
     return BuildConfig.none
 
   proc isActive(state: BuildState): bool = state.status in {Running, Stopping}
+
+  proc fullCommand(self: BuildsView, config: BuildConfig): string =
+    ## The command as it is passed to the shell, including the extra arguments of this session.
+    result = config.command
+    let extra = self.extraArgs.getOrDefault(config.name, "").strip()
+    if extra.len > 0:
+      result.add " " & extra
+    if config.setup.len > 0:
+      result = config.setup & "; " & result
 
   proc anyActive(self: BuildsView): bool =
     for state in self.states.values:
@@ -183,10 +224,7 @@ when implModule:
     if shellArgs != nil and shellArgs.kind == JsonexNodeKind.JArray:
       for arg in shellArgs:
         args.add arg.getStr("")
-    if config.setup.len > 0:
-      args.add config.setup & "; " & config.command
-    else:
-      args.add config.command
+    args.add self.fullCommand(config)
 
     self.updateTerminalStates()
 
@@ -360,38 +398,388 @@ when implModule:
   proc toChromaColor(c: UiColor): chroma.Color =
     color(c.r, c.g, c.b, c.a)
 
-  proc renderBuildRow(self: BuildsView, nui: var UiBuilder, config: BuildConfig, commandColor: UiColor) =
+  const BuildIconSize = 14.0'f32
+  const PinPath = "M12 17 V22 M5 17 H19 V14 L15 10 L16 3 H8 L9 10 L5 14 Z"
+  const PinSvg = smallIconSvg(PinPath)
+
+  proc filledSvg(path: string): string =
+    ## Like `smallIconSvg`, but filled.
+    SmallIconSvgOpen.replace("fill=\"none\"", "fill=\"white\"") & path & SmallIconSvgClose
+  const PinFilledSvg = filledSvg(PinPath)
+  const RunSvg = filledSvg("M7 4 L20 12 L7 20 Z")
+  const StopSvg = filledSvg("M6 6 H18 V18 H6 Z")
+  const KillSvg = smallIconSvg("M6 6 L18 18 M18 6 L6 18")
+  const RerunSvg = smallIconSvg("M3 12 A9 9 0 0 1 12 3 A9.75 9.75 0 0 1 18.74 5.74 L21 8 M21 3 V8 H16 M21 12 A9 9 0 0 1 12 21 A9.75 9.75 0 0 1 5.26 18.26 L3 16 M8 16 H3 V21")
+  const TerminalSvg = smallIconSvg("M3 5 H21 V19 H3 Z M7 10 L10 13 L7 16 M12 16 H17")
+
+  proc defaultIcon(name: string): string =
+    case name.toLowerAscii
+    of "build": "build"
+    of "run": "run"
+    of "debug": "debug"
+    of "test": "test"
+    of "tools": "tools"
+    of "pinned": "pin"
+    else: ""
+
+  proc iconSources(spec: string): tuple[svg, glyph: string] =
+    ## Icons are a builtin name (build, run, debug, test, tools, pin, folder), svg path data (24x24, stroke only),
+    ## a complete `<svg>` source, or any other text which is drawn as a glyph.
+    case spec.toLowerAscii
+    of "build": (smallIconSvg("M4 20 L14 10 M12 4 L16 2 L22 8 L18 12 Z M3 3 L21 21 M3 3 L4 8 L8 4 Z"), "⚒")
+    of "run": (smallIconSvg("M7 4 L20 12 L7 20 Z"), "▶")
+    of "debug": (smallIconSvg("M8 8 H16 V15 A4 4 0 0 1 8 15 Z M12 8 V19 M8 12 H4 M16 12 H20 M8 16 H5 M16 16 H19 M9 8 L7 5 M15 8 L17 5"), "✱")
+    of "test": (smallIconSvg("M9 3 H15 M10 3 V9 L4 19 Q3 21 5 21 H19 Q21 21 20 19 L14 9 V3 M7 15 H17"), "✓")
+    of "tools": (smallIconSvg("M14.7 6.3 A1 1 0 0 0 14.7 7.7 L16.3 9.3 A1 1 0 0 0 17.7 9.3 L21.47 5.53 A6 6 0 0 1 13.53 13.47 L6.62 20.38 A2.12 2.12 0 0 1 3.62 17.38 L10.53 10.47 A6 6 0 0 1 18.47 2.53 L14.71 6.29 Z"), "⚙")
+    of "pin": (PinSvg, "★")
+    of "folder": (smallIconSvg("M3 6 H10 L12 8 H21 V19 H3 Z"), "▪")
+    else:
+      if spec.startsWith("<svg"):
+        (spec, "•")
+      elif spec.len > 1 and spec[0] in {'M', 'm'} and spec[1] in {' ', '0'..'9'}:
+        (smallIconSvg(spec), "•")
+      else:
+        ("", spec)
+
+  proc normalizeCategory(category: string): string =
+    category.split('.').mapIt(it.strip()).filterIt(it.len > 0).join(".")
+
+  proc getCategoryIcons(): Table[string, string] =
+    ## Reads the `build-categories` setting, a list like `[{"category": "Nim.Release", "icon": "run"}]`.
+    ## (Dotted keys can't be used in an object because settings expand them into nested objects.)
+    let categories = getServiceChecked(ConfigService).runtime.get("build-categories", newJexArray())
+    if categories == nil or categories.kind != JsonexNodeKind.JArray:
+      return
+    for entry in categories:
+      if entry.kind != JsonexNodeKind.JObject:
+        continue
+      let category = entry{"category"}.getStr("").normalizeCategory
+      let icon = entry{"icon"}.getStr("")
+      if category.len > 0 and icon.len > 0:
+        result[category.toLowerAscii] = icon
+
+  proc categoryIcon(icons: Table[string, string], category: string, inherit: bool): string =
+    ## Icon of the category itself, or of its closest parent with an icon if `inherit` is set.
+    var parts = category.normalizeCategory.split('.')
+    while parts.len > 0 and parts[0].len > 0:
+      let key = parts.join(".").toLowerAscii
+      if key in icons:
+        return icons[key]
+      let icon = defaultIcon(parts[^1])
+      if icon.len > 0 or not inherit:
+        return icon
+      parts.setLen(parts.len - 1)
+
+  proc renderIcon(b: var UiBuilder, spec: string, tint: UiColor) =
+    let (source, glyph) = iconSources(spec)
+    b.node:
+      discard b.flex(0, 0)
+      if b.backendType == UiBackendType.Terminal or source.len == 0 or
+          not b.svg(source, BuildIconSize, BuildIconSize, tint, pixelSnap = true):
+        discard b.fit().textStyleIndex(int(UiStyleIndexMutedText)).text(glyph)
+
+  proc isPinned(self: BuildsView, name: string): bool = name in self.pinned
+
+  proc togglePinned(self: BuildsView, name: string) =
+    let index = self.pinned.find(name)
+    if index >= 0:
+      self.pinned.delete(index)
+    else:
+      self.pinned.add name
+    self.markDirty()
+
+  proc add(parent, node: BuildNode) =
+    node.parent = parent
+    node.index = parent.children.len
+    node.path = parent.path & node.index
+    parent.children.add node
+
+  proc categoryPath(config: BuildConfig): string =
+    if config.category.strip().len > 0: config.category else: config.kind.sectionTitle
+
+  proc findOrAddCategory(root: BuildNode, category: string, icons: Table[string, string]): BuildNode =
+    ## Creates the nested category nodes for a path like `A.B.C`.
+    result = root
+    var key = "category"
+    var path = ""
+    for part in category.split('.'):
+      let part = part.strip()
+      if part.len == 0:
+        continue
+      key.add ":" & part
+      path = if path.len == 0: part else: path & "." & part
+      var found: BuildNode = nil
+      for child in result.children:
+        if child.kind == bnkCategory and child.key == key:
+          found = child
+          break
+      if found == nil:
+        found = BuildNode(kind: bnkCategory, key: key, label: part, icon: icons.categoryIcon(path, inherit = false))
+        result.add found
+      result = found
+
+  proc addBuildNode(parent: BuildNode, config: BuildConfig, icon = "") =
+    let node = BuildNode(kind: bnkBuild, key: parent.key & "/build:" & config.name, icon: icon,
+      label: if config.description.len > 0: config.description else: config.name, config: config)
+    parent.add node
+    node.add BuildNode(kind: bnkDetails, key: node.key & "/details", config: config)
+    var category = parent
+    while category != nil:
+      inc category.buildCount
+      category = category.parent
+
+  proc rebuildTree(self: BuildsView, configs: seq[BuildConfig]) =
+    let root = BuildNode(kind: bnkRoot, key: "builds")
+    let icons = getCategoryIcons()
+    var pinnedConfigs: seq[BuildConfig] = @[]
+    for name in self.pinned:
+      for config in configs:
+        if config.name == name:
+          pinnedConfigs.add config
+    if pinnedConfigs.len > 0:
+      let pinnedNode = BuildNode(kind: bnkCategory, key: "pinned", label: "Pinned",
+        icon: icons.categoryIcon("Pinned", inherit = false))
+      root.add pinnedNode
+      for config in pinnedConfigs:
+        # Pinned builds show the icon of their category.
+        pinnedNode.addBuildNode(config, icons.categoryIcon(config.categoryPath, inherit = true))
+    for config in configs:
+      root.findOrAddCategory(config.categoryPath, icons).addBuildNode(config)
+    self.treeRoot = root
+
+    # Forget stale keys so nodes that reappear are expanded again.
+    var keys: HashSet[string]
+    proc collect(node: BuildNode, keys: var HashSet[string]) =
+      keys.incl node.key
+      for child in node.children:
+        child.collect(keys)
+    root.collect(keys)
+    var keep: HashSet[string]
+    for key in self.autoExpanded:
+      if key in keys:
+        keep.incl key
+    self.autoExpanded = keep
+
+  proc autoExpand(self: BuildsView, b: var UiBuilder, cursor: TreeCursor, bnode: BuildNode) =
+    # The tree table keeps a single pending expansion, so request one node per frame.
+    if bnode.key notin self.autoExpanded and not self.expandRequested:
+      self.expandRequested = true
+      self.autoExpanded.incl bnode.key
+      discard b.requestTreeTableExpand(cursor)
+      self.markDirty()
+
+  proc renderCategoryRow(self: BuildsView, b: var UiBuilder, cursor: TreeCursor, bnode: BuildNode) =
+    self.autoExpand(b, cursor, bnode)
+    let rowClicked = b.wasClicked(includeChildren = true)
+    b.node("builds-category"):
+      # No fillX on the row root: the tree table sets its width.
+      discard b.fitY().flexLayout().alignItems(FlexAlignCenter).backendGap(4)
+      if bnode.icon.len > 0:
+        b.renderIcon(bnode.icon, b.themeTextStyle(UiStyleIndexLabelText)[].textColor)
+      b.node:
+        discard b.fitY().flex(1, 1, 0).maskChildren().textStyleIndex(int(UiStyleIndexLabelText))
+          .text(bnode.label)
+      b.node:
+        discard b.fit().flex(0, 0).textStyleIndex(int(UiStyleIndexSmallText)).text($bnode.buildCount)
+    if rowClicked:
+      discard b.requestTreeTableToggle(cursor)
+
+  proc iconButton(b: var UiBuilder, name, source, fallback: string): bool =
+    ## Small svg button with a text fallback for the terminal backend and failed svg rendering.
+    if b.backendType == UiBackendType.Terminal:
+      return b.button(fallback)
+    b.node("icon-button-" & name):
+      discard b.size(22, 18).flex(0, 0).noChildHover().cornerRadius(3).semanticLabel(name)
+      let hovered = b.wasHovered()
+      if hovered:
+        discard b.fillBackground().backgroundColor(b.themeStyle(UiStyleIndexButtonHover)[].fillColor)
+      let textStyle = if hovered: UiStyleIndexButtonHoverText else: UiStyleIndexDefaultText
+      b.node:
+        if b.svg(source, BuildIconSize, BuildIconSize, b.themeTextStyle(textStyle)[].textColor, pixelSnap = true):
+          discard b.position(floor((22 - BuildIconSize) * 0.5'f32), floor((18 - BuildIconSize) * 0.5'f32))
+        else:
+          discard b.fit().textStyleIndex(int(textStyle)).text(fallback)
+      result = b.wasClicked()
+
+  proc renderBuildRow(self: BuildsView, b: var UiBuilder, cursor: TreeCursor, bnode: BuildNode) =
+    let config = bnode.config
     let state = self.states.getOrDefault(config.name, nil)
     let status = if state != nil: state.status else: Idle
-    let title = if config.description.len > 0: config.description else: config.name
-    let subtitle = if status == Idle: config.command else: state.statusText()
+    let rowClicked = b.wasClicked(includeChildren = true)
+    let pinned = self.isPinned(config.name)
+    var buttonClicked = false
 
-    nui.node("build:" & config.name):
-      discard nui.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow)
-        .columnGap(nui.backendSpacing(2)).alignItems(FlexAlignCenter)
-      if nui.wasHovered(includeChildren = true):
-        discard nui.fillBackground().backgroundColor(
-          nui.themeStyle(UiStyleIndexMenuItemHover)[].fillColor)
-      nui.layoutVertical:
-        discard nui.fitY().flex(1.0'f32, 1.0'f32, 0.0'f32).maskChildren()
-        nui.node:
-          discard nui.fit().textStyleIndex(int(UiStyleIndexDefaultText)).text(title)
-        nui.node:
-          if status == Idle:
-            discard nui.fit().textStyleIndex(int(UiStyleIndexMutedText)).textColor(commandColor).text(subtitle)
-          else:
-            discard nui.fit().textStyleIndex(status.statusTextStyle()).text(subtitle)
+    let expanded = b.isTreeTableExpanded(cursor)
+    if bnode.key in self.pendingExpand:
+      if expanded:
+        self.pendingExpand.excl bnode.key
+      elif not self.expandRequested:
+        self.expandRequested = true
+        discard b.requestTreeTableExpand(cursor)
+        self.markDirty()
+    elif expanded:
+      self.expandedBuilds.incl bnode.key
+    else:
+      self.expandedBuilds.excl bnode.key
+
+    b.node("build-row"):
+      discard b.fitY().flexLayout().alignItems(FlexAlignCenter).backendGap(2)
+      if bnode.icon.len > 0:
+        b.renderIcon(bnode.icon, b.themeTextStyle(UiStyleIndexDefaultText)[].textColor)
+      b.layoutVertical:
+        discard b.fitY().flex(1.0'f32, 1.0'f32, 0.0'f32).maskChildren()
+        b.node:
+          discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).text(bnode.label)
+        if status != Idle:
+          b.node:
+            discard b.fit().textStyleIndex(status.statusTextStyle()).text(state.statusText())
 
       if status in {Running, Stopping}:
         # Stop sends Ctrl+C, pressing it again while stopping kills the build.
-        if nui.button(if status == Stopping: "✖" else: "■"):
-          nui.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} = self.stopBuild(state))
-      else:
-        if nui.button(if status == Idle: "▶" else: "↻"):
-          nui.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} = self.runBuild(config))
+        if status == Stopping:
+          if b.iconButton("kill", KillSvg, "✖"):
+            buttonClicked = true
+            b.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} = self.stopBuild(state))
+        elif b.iconButton("stop", StopSvg, "■"):
+          buttonClicked = true
+          b.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} = self.stopBuild(state))
+      elif status == Idle:
+        if b.iconButton("run", RunSvg, "▶"):
+          buttonClicked = true
+          b.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} = self.runBuild(config))
+      elif b.iconButton("rerun", RerunSvg, "↻"):
+        buttonClicked = true
+        b.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} = self.runBuild(config))
       if state != nil and state.terminal != nil:
-        if nui.button("❐"):
-          nui.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} = self.showTerminal(state))
+        if b.iconButton("show-terminal", TerminalSvg, "❐"):
+          buttonClicked = true
+          b.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} = self.showTerminal(state))
+      if b.iconButton(if pinned: "unpin" else: "pin", if pinned: PinFilledSvg else: PinSvg,
+          if pinned: "★" else: "☆"):
+        buttonClicked = true
+        b.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} = self.togglePinned(config.name))
+
+    if rowClicked and not buttonClicked:
+      discard b.requestTreeTableToggle(cursor)
+
+  proc wrapLines(b: var UiBuilder, text: string, maxWidth: float32): seq[string] =
+    ## Greedy word wrap, long words are split in the middle.
+    let style = b.themeTextStyle(UiStyleIndexMutedText)[]
+    proc fits(b: var UiBuilder, s: string): bool =
+      maxWidth <= 0 or b.measuredTextSize(s, style.fontId, style.fontSize).x <= maxWidth
+
+    var line = ""
+    for word in text.split(' '):
+      if word.len == 0:
+        continue
+      let candidate = if line.len == 0: word else: line & " " & word
+      if b.fits(candidate):
+        line = candidate
+        continue
+      if line.len > 0:
+        result.add line
+        line = ""
+      var rest = word
+      while rest.len > 1 and not b.fits(rest):
+        var cut = rest.len - 1
+        while cut > 1 and (b.fits(rest[0 ..< cut]).not or (rest[cut].ord and 0xC0) == 0x80):
+          dec cut
+        result.add rest[0 ..< cut]
+        rest = rest[cut .. ^1]
+      line = rest
+    if line.len > 0:
+      result.add line
+
+  proc renderDetailsRow(self: BuildsView, b: var UiBuilder, cursor: TreeCursor, bnode: BuildNode) =
+    let config = bnode.config
+    b.layoutVertical("build-details"):
+      discard b.fitY().backendGap(2)
+      # Wrapped text is not measured correctly inside tree rows, so wrap using the width from the previous frame.
+      b.layoutVertical("build-command"):
+        discard b.fillX().fitY().maskChildren()
+        let previousIndex = b.previousNodeIndex(b.currentNode.id)
+        let width = if previousIndex >= 0: b.previousFrame.nodes[previousIndex].size.x else: 0.0'f32
+        if width != self.commandWidth:
+          self.commandWidth = width
+          self.markDirty()
+        for line in b.wrapLines(self.fullCommand(config), width):
+          b.node:
+            discard b.fit().textStyleIndex(int(UiStyleIndexMutedText)).textColor(self.commandColor).text(line)
+      b.node:
+        discard b.fillX().fitY()
+        let fieldIndex = b.nodes.len
+        var extra = self.extraArgs.getOrDefault(config.name, "")
+        let submitted = b.textField(extra, "Additional arguments")
+        b.withParent(fieldIndex):
+          discard b.fitX(false).fillX().maskChildren()
+        if extra != self.extraArgs.getOrDefault(config.name, ""):
+          self.extraArgs[config.name] = extra
+          self.markDirty()
+        if submitted:
+          b.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} = self.runBuild(config))
+
+  proc renderBuildTreeRow(b: var UiBuilder, cursor: TreeCursor, index: int) {.nimcall, gcsafe, raises: [].} =
+    {.cast(gcsafe).}:
+      try:
+        let self = gBuildsView
+        let bnode = BuildTreeCursor(cursor).node
+        case bnode.kind
+        of bnkCategory: self.renderCategoryRow(b, cursor, bnode)
+        of bnkBuild: self.renderBuildRow(b, cursor, bnode)
+        of bnkDetails: self.renderDetailsRow(b, cursor, bnode)
+        of bnkRoot: discard
+      except Exception:
+        discard
+
+  proc applyNode(cursor: BuildTreeCursor, node: BuildNode) =
+    cursor.node = node
+    cursor.fieldName = node.label
+    cursor.path = node.path
+    cursor.index = node.index
+
+  proc cursorAt(node: BuildNode): BuildTreeCursor =
+    result = BuildTreeCursor()
+    result.applyNode(node)
+
+  method clone(cursor: BuildTreeCursor): TreeCursor =
+    result = BuildTreeCursor(node: cursor.node)
+    result.fieldName = cursor.fieldName
+    result.path = cursor.path
+    result.index = cursor.index
+
+  method cursorKey(cursor: BuildTreeCursor): string =
+    cursor.node.key
+
+  method childCount(cursor: BuildTreeCursor): int =
+    cursor.node.children.len
+
+  method enterChild(cursor: BuildTreeCursor): bool =
+    if cursor.node.children.len == 0:
+      return false
+    cursor.applyNode(cursor.node.children[0])
+    true
+
+  method exitChild(cursor: BuildTreeCursor): bool =
+    if cursor.node.parent == nil:
+      return false
+    cursor.applyNode(cursor.node.parent)
+    true
+
+  proc moveBy(cursor: BuildTreeCursor, count: int): bool =
+    let parent = cursor.node.parent
+    if parent == nil:
+      return false
+    let target = cursor.node.index + count
+    if target < 0 or target >= parent.children.len:
+      return false
+    cursor.applyNode(parent.children[target])
+    true
+
+  method moveNext(cursor: BuildTreeCursor, count: int = 1): bool =
+    cursor.moveBy(count)
+
+  method movePrev(cursor: BuildTreeCursor, count: int = 1): bool =
+    cursor.moveBy(-count)
 
   proc renderBuildsNui(self: BuildsView, nui: var UiBuilder) =
     {.cast(gcsafe).}:
@@ -400,11 +788,10 @@ when implModule:
         self.updateTerminalStates()
         let layout = getServiceChecked(LayoutService)
         let configs = getBuildConfigs()
-
-        var kinds: seq[string] = @[]
-        for config in configs:
-          if config.kind notin kinds:
-            kinds.add config.kind
+        self.expandRequested = false
+        self.rebuildTree(configs)
+        let mutedColor = nui.themeTextStyle(UiStyleIndexMutedText)[].textColor.toChromaColor
+        self.commandColor = getServiceChecked(ThemeService).theme.tokenColor("comment", mutedColor).toUiColor
 
         var activeCount = 0
         for state in self.states.values:
@@ -421,36 +808,23 @@ when implModule:
           if nui.wasClicked(includeChildren = true):
             layout.tryActivateView(self)
 
-          nui.scrollBox:
-            discard nui.fillX().fillY()
-            nui.layoutVertical("builds-content"):
-              # The scrollbar is drawn over the content, so keep the buttons out from under it.
-              let scrollbarWidth = if nui.backendType == UiBackendType.Terminal: 0.0'f32 else: 10.0'f32
-              discard nui.anchorsX(0, 1).offsetsX(0, -scrollbarWidth).finishAnchors()
-                .fitY().backendGap(4)
-              if configs.len == 0:
-                nui.node:
-                  discard nui.fit().textStyleIndex(int(UiStyleIndexMutedText))
-                    .text("No builds configured. Add them to the 'builds' setting.")
-              let themes = getServiceChecked(ThemeService)
-              let mutedColor = nui.themeTextStyle(UiStyleIndexMutedText)[].textColor.toChromaColor
-              let commandColor = themes.theme.tokenColor("string", mutedColor).toUiColor
-              var separatorColor = nui.themeTextStyle(UiStyleIndexMutedText)[].textColor
-              separatorColor.a *= 0.5
-              for i, kind in kinds:
-                if i > 0:
-                  nui.layoutVertical("separator:" & kind):
-                    if nui.backendType == UiBackendType.Terminal:
-                      discard nui.fillX().height(1)
-                    else:
-                      discard nui.fillX().fitY().paddingY(4)
-                      nui.node:
-                        discard nui.fillX().height(1).backgroundColor(separatorColor).fillBackground()
-                nui.node:
-                  discard nui.fit().textStyleIndex(int(UiStyleIndexLabelText)).text(kind.sectionTitle)
-                for config in configs:
-                  if config.kind == kind:
-                    self.renderBuildRow(nui, config, commandColor)
+          nui.layoutVertical("builds-content"):
+            # The scrollbar is drawn over the content, so keep it from covering the buttons and text.
+            let scrollbarWidth = if nui.backendType == UiBackendType.Terminal: 0.0'f32 else: 12.0'f32
+            discard nui.anchorsX(0, 1).offsetsX(0, -scrollbarWidth).anchorsY(0, 1).offsetsY(0, 0).finishAnchors()
+            if configs.len == 0:
+              nui.node:
+                discard nui.fit().textStyleIndex(int(UiStyleIndexMutedText))
+                  .text("No builds configured. Add them to the 'builds' setting.")
+            else:
+              var options = defaultTreeTableOptions()
+              options.columns = @[tableColumnFill()]
+              options.hideRoot = true
+              options.showIndentationLines = true
+              options.highlightHoveredRow = true
+              options.expandCollapseButtons = false
+              options.indentationStep = 12.0'f32
+              nui.treeTable(cursorAt(self.treeRoot), options, renderBuildTreeRow)
       except Exception as e:
         log lvlError, &"Failed to render builds view: {e.msg}"
 
@@ -469,6 +843,36 @@ when implModule:
       result = newJObject()
       result["kind"] = "builds".toJson
 
+  proc saveBuildsSession(view: BuildsView): JsonNode =
+    result = newJObject()
+    var args = newJObject()
+    for name, extra in view.extraArgs.pairs:
+      if extra.len > 0:
+        args[name] = extra.toJson
+    result["args"] = args
+    result["pinned"] = view.pinned.toJson
+    result["expanded"] = (view.expandedBuilds + view.pendingExpand).toSeq.toJson
+
+  proc loadBuildsSession(view: BuildsView, data: JsonNode) =
+    view.extraArgs.clear()
+    view.pinned.setLen(0)
+    view.pendingExpand.clear()
+    if data == nil or data.kind != JObject:
+      return
+    if data.hasKey("expanded") and data["expanded"].kind == JArray:
+      for key in data["expanded"]:
+        if key.kind == JString:
+          view.pendingExpand.incl key.getStr()
+    if data.hasKey("args") and data["args"].kind == JObject:
+      for name, extra in data["args"].pairs:
+        if extra.kind == JString:
+          view.extraArgs[name] = extra.getStr()
+    if data.hasKey("pinned") and data["pinned"].kind == JArray:
+      for name in data["pinned"]:
+        if name.kind == JString and name.getStr() notin view.pinned:
+          view.pinned.add name.getStr()
+    view.markDirty()
+
   include generated/builds_commands
 
   proc init_module_builds*() {.cdecl, exportc, dynlib.} =
@@ -482,6 +886,10 @@ when implModule:
     let view = newBuildsView()
     {.gcsafe.}:
       gBuildsView = view
+
+    services.getServiceChecked(SessionService).addSaveHandler "builds",
+      proc(): JsonNode = view.saveBuildsSession(),
+      proc(data: JsonNode) = view.loadBuildsSession(data)
 
     layout.addViewFactory "builds", proc(config: JsonNode): View {.raises: [].} =
       return view

@@ -1,0 +1,14 @@
+{
+  "description": "Builds view with pinned builds, nested categories and expanded details",
+  "size": "1000x840",
+  "file": "README.md",
+  "session": "builds.nev-session",
+  "steps": [
+    "builds.toggle",
+    {"wait-idle": 600},
+    {"screenshot": "builds"},
+    ["builds.run", "watch"],
+    {"wait": 1500},
+    {"screenshot": "builds-running"}
+  ]
+}

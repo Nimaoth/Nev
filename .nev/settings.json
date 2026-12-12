@@ -167,136 +167,166 @@
     "+builds": {
         "run-nev": {
             "kind": "run",
-            "description": "Run Nev",
+            "description": "Nev",
+            "category": "Run",
             "command": "nev",
             "group": "build-run"
         },
         "run-nev-perf": {
             "kind": "run",
-            "description": "Run Nev Perf",
+            "description": "Nev Perf",
+            "category": "Run",
             "command": "nev-perf",
             "group": "build-run"
         },
         "run-nev-wasm": {
             "kind": "run",
             "description": "Serve Nev WebAssembly",
+            "category": "Run",
             "command": "python tools/serve_wasm.py",
             "group": "build-run"
         },
         "debug-nev-raddbg": {
             "kind": "run",
             "description": "Debug Nev (raddbg)",
+            "category": "Debug",
             "command": "C:/Users/nimao/Downloads/raddbg/raddbg.exe --ipc run",
             "group": "build-run"
         },
         "nev-modules": {
-            "description": "Build Nev modules",
+            "description": "Nev modules",
+            "category": "Build.Modules",
             "command": "nim ./tools/nev_build.nims modules --nuigi-dir:C:/dev/nuigi",
             "group": "build-run"
         },
         "nev-modules-force": {
-            "description": "Build Nev modules (force)",
+            "description": "Nev modules (force)",
+            "category": "Build.Modules",
             "command": "nim ./tools/nev_build.nims modules-f --nuigi-dir:C:/dev/nuigi",
             "group": "build-run"
         },
         "nev-modules-rebuild-dependents": {
-            "description": "Build Nev modules (rebuild dependents)",
+            "description": "Nev modules (rebuild dependents)",
+            "category": "Build.Modules",
             "command": "./bin/build.exe --rebuild-dependents",
             "group": "build-run"
         },
         "nev-dynamic": {
-            "description": "Build Nev dynamic",
+            "description": "Nev dynamic",
+            "category": "Build.Nev",
             "command": "nim ./tools/nev_build.nims build-dynamic --nuigi-dir:C:/dev/nuigi",
             "group": "build-run"
         },
         "nev-static": {
-            "description": "Build Nev static",
+            "description": "Nev static",
+            "category": "Build.Nev",
             "command": "nim ./tools/nev_build.nims build-static --nuigi-dir:C:/dev/nuigi",
             "group": "build-run"
         },
         "nev-wasm": {
-            "description": "Build Nev for WebAssembly",
+            "description": "Nev for WebAssembly",
+            "category": "Build.WebAssembly",
             "setup": "C:/dev/emsdk/emsdk.ps1 activate",
             "command": "C:/dev/Nim_2.4.0/bin/nim.exe ./tools/nev_build.nims build-wasm --nuigi-dir:C:/dev/nuigi --nim:C:/dev/Nim_2.4.0/bin/nim.exe",
             "group": "build-run"
         },
         "nev-wasm-release": {
-            "description": "Build Nev for WebAssembly (release, size optimized)",
+            "description": "Nev for WebAssembly (release, size optimized)",
+            "category": "Build.WebAssembly",
             "setup": "C:/dev/emsdk/emsdk.ps1 activate",
             "command": "C:/dev/Nim_2.4.0/bin/nim.exe ./tools/nev_build.nims build-wasm-release --nuigi-dir:C:/dev/nuigi --nim:C:/dev/Nim_2.4.0/bin/nim.exe",
             "group": "build-run"
         },
         "nev-dynamic-nim-2-4": {
-            "description": "Build Nev dynamic with Nim 2.4",
+            "description": "Nev dynamic with Nim 2.4",
+            "category": "Build.Nim 2-4",
             "command": "C:/dev/Nim_2.4.0/bin/nim.exe ./tools/nev_build.nims build-dynamic --nuigi-dir:C:/dev/nuigi --nim:C:/dev/Nim_2.4.0/bin/nim.exe",
             "group": "build-run"
         },
         "nev-static-nim-2-4": {
-            "description": "Build Nev static with Nim 2.4",
+            "description": "Nev static with Nim 2.4",
+            "category": "Build.Nim 2-4",
             "command": "C:/dev/Nim_2.4.0/bin/nim.exe ./tools/nev_build.nims build-static --nuigi-dir:C:/dev/nuigi --nim:C:/dev/Nim_2.4.0/bin/nim.exe",
             "group": "build-run"
         },
         "nev-static-incremental-nim-2-4": {
-            "description": "Build Nev static incrementally with Nim 2.4",
+            "description": "Nev static incrementally with Nim 2.4",
+            "category": "Build.Nim 2-4",
             "command": "C:/dev/Nim_2.4.0/bin/nim.exe ./tools/nev_build.nims build-static-incremental --nuigi-dir:C:/dev/nuigi --nim:C:/dev/Nim_2.4.0/bin/nim.exe",
             "group": "build-run"
         },
         "nev-modules-nim-2-4": {
-            "description": "Build Nev modules with Nim 2.4",
+            "description": "Nev modules with Nim 2.4",
+            "category": "Build.Nim 2-4",
             "command": "C:/dev/Nim_2.4.0/bin/nim.exe ./tools/nev_build.nims modules --nuigi-dir:C:/dev/nuigi --nim:C:/dev/Nim_2.4.0/bin/nim.exe",
             "group": "build-run"
         },
         "nev-modules-force-nim-2-4": {
-            "description": "Build Nev modules with Nim 2.4 (force)",
+            "description": "Nev modules with Nim 2.4 (force)",
+            "category": "Build.Nim 2-4",
             "command": "C:/dev/Nim_2.4.0/bin/nim.exe ./tools/nev_build.nims modules-f --nuigi-dir:C:/dev/nuigi --nim:C:/dev/Nim_2.4.0/bin/nim.exe",
             "group": "build-run"
         },
         "nev-perf": {
-            "description": "Build Nev profiled",
+            "description": "Nev profiled",
+            "category": "Build.Nev",
             "command": "nim ./tools/nev_build.nims build-perf --nuigi-dir:C:/dev/nuigi",
             "group": "build-run"
         },
         "nev-perf-nim-2-4": {
-            "description": "Build Nev profiled with Nim 2.4",
+            "description": "Nev profiled with Nim 2.4",
+            "category": "Build.Nim 2-4",
             "command": "C:/dev/Nim_2.4.0/bin/nim.exe ./tools/nev_build.nims build-perf --nuigi-dir:C:/dev/nuigi --nim:C:/dev/Nim_2.4.0/bin/nim.exe",
             "group": "build-run"
         },
         "wasm-module": {
-            "description": "Build wasm module",
+            "description": "Wasm module",
+            "category": "Build.WebAssembly",
             "setup": "C:/dev/emsdk/emsdk.ps1 activate",
             "command": "nimble buildCustomWasmModule",
             "group": "build-run"
         },
         "nimony-check": {
             "description": "Check nimony main",
+            "category": "Tools",
             "command": "nimony check src/desktop_main_nimony.nim",
             "group": "build-run"
         },
         "settings-generator": {
-            "description": "Build settings generator",
+            "description": "Settings generator",
+            "category": "Tools.Generators",
             "command": "nim c -o:settings_generator.exe ./tools/settings_generator.nim",
             "group": "build-run"
         },
         "settings": {
             "description": "Generate settings",
+            "category": "Tools.Generators",
             "command": "./settings_generator.exe",
             "group": "build-run"
         },
         "ctags-nev": {
-            "description": "Build Nev CTags",
+            "description": "Nev CTags",
+            "category": "Tools.CTags",
             "command": "ntagger -f ./tags -p src patches modules",
             "group": "build-run"
         },
         "update-nuigi": {
             "description": "Update Nuigi",
+            "category": "Tools",
             "command": "nim ./tools/nev_build.nims update-nuigi --nuigi-dir:C:/dev/nuigi",
             "group": "build-run"
         },
         "ctags-deps": {
-            "description": "Build deps CTags",
+            "description": "Deps CTags",
+            "category": "Tools.CTags",
             "command": "ntagger -f ./deps/tags -e tests -e experiments -e xio -e bearssl -e bitty -e c2nim -e crunchy -e docopt -e flatty -e graphemes -e httputils -e libssh2 -e mddoc -e nimgen -e opengl -e segmentation -e ssh2 -e supersnappy -e unicodedb -e unicodeplus -e unittest2 -e winim -e xio -e xflywind -e npeg -p deps",
             "group": "build-run"
         },
     },
+
+    "+build-categories": [
+        {"category": "Tools", "icon": "tools"},
+        {"category": "Build.Nim 2-4", "icon": "folder"},
+    ],
 
 }
