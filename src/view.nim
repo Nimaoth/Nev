@@ -3,7 +3,8 @@ import misc/[event, id]
 import input_handler/input_handler, document_editor
 import bumpy
 from nuigi import UiBuilder, enqueueNextFrame, fillX, fillY, focusScope,
-  isFocusWithin, node, popId, pushId, requestFocus, restoreFocus, wasPressed
+  isFocusWithin, beginNodeWithId, endNode, toNodeId, deriveNodeId,
+  requestFocus, restoreFocus, wasPressed
 
 include misc/dynlib_export
 
@@ -158,8 +159,10 @@ proc saveLayout*(self: View, discardedViews: HashSet[Id]): JsonNode =
 proc render*(view: View, nui: var UiBuilder) =
   if view.renderNuiImpl == nil:
     return
-  nui.pushId(view.id2.uint64)
-  nui.node("view-focus-root"):
+  # A view's widgets follow the view, not its layout ancestors or their ID scopes.
+  let parentScopes = move(nui.idScopeStack)
+  discard nui.beginNodeWithId(toNodeId(view.id2.uint64).deriveNodeId("nev-view-root"))
+  try:
     discard nui.fillX().fillY().focusScope()
     view.renderNuiImpl(view, nui)
     if nui.wasPressed(includeChildren = true) and view.requestActivateNuiImpl != nil:
@@ -169,4 +172,6 @@ proc render*(view: View, nui: var UiBuilder) =
       nui.restoreFocus()
       if not nui.isFocusWithin():
         nui.requestFocus()
-  discard nui.popId()
+  finally:
+    discard nui.endNode()
+    nui.idScopeStack = parentScopes

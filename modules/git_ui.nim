@@ -27,6 +27,7 @@ when implModule:
   import file_icons
   import nuigi/widgets
   import nuigi/widgets/tree_table
+  import tree_table_session
   import nuigi/layout/flex
   import nuigi/debug/profiler
 
@@ -89,6 +90,7 @@ when implModule:
 
       repos: seq[RepoState]
       treeRoot: GitNode
+      treeState: TreeTable
       nodesByKey: Table[string, GitNode]
       selectableNodes: seq[GitNode]
       selectedKey: string
@@ -138,6 +140,8 @@ when implModule:
     if view.editCommit and view.editRepo != nil:
       messages[view.editRepo.vcs.root] = %($view.commitDoc.getTextComponent().get.content)
     result["commitMessages"] = messages
+    result["treeExpansion"] = view.treeState.saveTreeExpansion()
+    result["autoExpanded"] = view.autoExpanded.saveTreeDefaults()
 
   proc loadGitUiSession(view: GitUiView, data: JsonNode) {.gcsafe, raises: [].} =
     try:
@@ -152,7 +156,13 @@ when implModule:
           if state.kind != JString:
             raise newException(ValueError, "Commit message must be a string")
           messages[key] = state.getStr()
+      let expansion = if data.hasKey("treeExpansion"):
+        loadTreeExpansion(data["treeExpansion"]) else: @[]
+      let defaults = if data.hasKey("autoExpanded"):
+        loadTreeDefaults(data["autoExpanded"]) else: initHashSet[string]()
       view.messages = messages
+      view.autoExpanded = defaults
+      view.treeState.restoreExpansionState(expansion)
       view.markDirty()
     except CatchableError as e:
       log lvlError, "Failed to restore Git UI session state: ", e.msg
@@ -272,12 +282,6 @@ when implModule:
     view.selectableNodes.setLen(0)
     view.registerNode(root)
     view.treeRoot = root
-    # Forget stale keys so nodes that reappear are expanded again.
-    var keep: HashSet[string]
-    for k in view.autoExpanded:
-      if k in view.nodesByKey:
-        keep.incl k
-    view.autoExpanded = keep
 
   proc syncRepos(view: GitUiView) =
     if view.vcsService == nil:
@@ -816,7 +820,7 @@ when implModule:
             options.highlightHoveredRow = true
             options.expandCollapseButtons = false
             options.indentationStep = 12.0'f32
-            nui.treeTable(cursorAt(self.treeRoot), options, renderGitRow)
+            nui.treeTable(self.treeState, cursorAt(self.treeRoot), options, renderGitRow)
           else:
             nui.node:
               discard nui.fit().textStyleIndex(int(UiStyleIndexMutedText))
@@ -835,7 +839,7 @@ when implModule:
     result["kind"] = "gitui".toJson
 
   proc newGitUiView*(): GitUiView =
-    result = GitUiView()
+    result = GitUiView(treeState: newTreeTable(TreeCursor()))
     result.renderNuiImpl = proc(view: View, nui: var UiBuilder) {.gcsafe, raises: [].} =
       renderGitUiNui(view.GitUiView, nui)
 

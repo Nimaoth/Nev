@@ -16,6 +16,7 @@ when implModule:
   import nuigi
   import nuigi/widgets
   import nuigi/widgets/tree_table
+  import tree_table_session
   import custom_widgets
   import nuigi/layout/flex
 
@@ -82,10 +83,10 @@ when implModule:
       extraArgs: Table[string, string] ## Additional arguments per build, saved in the session only.
       pinned: seq[string]
       treeRoot: BuildNode
+      treeState: TreeTable
       autoExpanded: HashSet[string]
       expandRequested: bool
-      expandedBuilds: HashSet[string] ## Keys of the expanded build nodes, restored from the session.
-      pendingExpand: HashSet[string]
+      pendingExpand: HashSet[string] ## Legacy session expansion keys.
       commandColor: UiColor
       commandWidth: float32
 
@@ -494,6 +495,15 @@ when implModule:
     node.path = parent.path & node.index
     parent.children.add node
 
+  proc clearTree(node: BuildNode) =
+    ## BuildNode has parent/children back-references; break them before dropping snapshots.
+    if node == nil:
+      return
+    for child in node.children:
+      child.clearTree()
+    node.children.setLen(0)
+    node.parent = nil
+
   proc categoryPath(config: BuildConfig): string =
     if config.category.strip().len > 0: config.category else: config.kind.sectionTitle
 
@@ -529,6 +539,9 @@ when implModule:
       category = category.parent
 
   proc rebuildTree(self: BuildsView, configs: seq[BuildConfig]) =
+    if self.treeRoot != nil:
+      self.treeRoot.clearTree()
+
     let root = BuildNode(kind: bnkRoot, key: "builds")
     let icons = getCategoryIcons()
     var pinnedConfigs: seq[BuildConfig] = @[]
@@ -546,19 +559,6 @@ when implModule:
     for config in configs:
       root.findOrAddCategory(config.categoryPath, icons).addBuildNode(config)
     self.treeRoot = root
-
-    # Forget stale keys so nodes that reappear are expanded again.
-    var keys: HashSet[string]
-    proc collect(node: BuildNode, keys: var HashSet[string]) =
-      keys.incl node.key
-      for child in node.children:
-        child.collect(keys)
-    root.collect(keys)
-    var keep: HashSet[string]
-    for key in self.autoExpanded:
-      if key in keys:
-        keep.incl key
-    self.autoExpanded = keep
 
   proc autoExpand(self: BuildsView, b: var UiBuilder, cursor: TreeCursor, bnode: BuildNode) =
     # The tree table keeps a single pending expansion, so request one node per frame.
@@ -617,10 +617,6 @@ when implModule:
         self.expandRequested = true
         discard b.requestTreeTableExpand(cursor)
         self.markDirty()
-    elif expanded:
-      self.expandedBuilds.incl bnode.key
-    else:
-      self.expandedBuilds.excl bnode.key
 
     b.node("build-row"):
       discard b.fitY().flexLayout().alignItems(FlexAlignCenter).backendGap(2)
@@ -824,12 +820,12 @@ when implModule:
               options.highlightHoveredRow = true
               options.expandCollapseButtons = false
               options.indentationStep = 12.0'f32
-              nui.treeTable(cursorAt(self.treeRoot), options, renderBuildTreeRow)
+              nui.treeTable(self.treeState, cursorAt(self.treeRoot), options, renderBuildTreeRow)
       except Exception as e:
         log lvlError, &"Failed to render builds view: {e.msg}"
 
   proc newBuildsView(): BuildsView =
-    result = BuildsView()
+    result = BuildsView(treeState: newTreeTable(TreeCursor()))
     result.renderNuiImpl = proc(view: View, nui: var UiBuilder) {.gcsafe, raises: [].} =
       renderBuildsNui(view.BuildsView, nui)
     result.kindImpl = proc(self: View): string = "builds"
@@ -851,14 +847,27 @@ when implModule:
         args[name] = extra.toJson
     result["args"] = args
     result["pinned"] = view.pinned.toJson
-    result["expanded"] = (view.expandedBuilds + view.pendingExpand).toSeq.toJson
+    result["treeExpansion"] = view.treeState.saveTreeExpansion()
+    result["autoExpanded"] = view.autoExpanded.saveTreeDefaults()
+    if view.pendingExpand.len > 0:
+      result["expanded"] = view.pendingExpand.saveTreeDefaults()
 
   proc loadBuildsSession(view: BuildsView, data: JsonNode) =
     view.extraArgs.clear()
     view.pinned.setLen(0)
     view.pendingExpand.clear()
     if data == nil or data.kind != JObject:
+      log lvlError, "Failed to restore builds session: expected an object"
       return
+    try:
+      let expansion = if data.hasKey("treeExpansion"):
+        loadTreeExpansion(data["treeExpansion"]) else: @[]
+      let defaults = if data.hasKey("autoExpanded"):
+        loadTreeDefaults(data["autoExpanded"]) else: initHashSet[string]()
+      view.treeState.restoreExpansionState(expansion)
+      view.autoExpanded = defaults
+    except CatchableError as e:
+      log lvlError, "Failed to restore builds tree expansion: ", e.msg
     if data.hasKey("expanded") and data["expanded"].kind == JArray:
       for key in data["expanded"]:
         if key.kind == JString:

@@ -10,6 +10,31 @@ import core_settings, platform, view_panel
 import nuigi
 import nuigi/widgets
 import nuigi/core/vecmath as nuiMath
+import view
+
+suite "Stable view identity":
+  test "view root and descendants ignore layout ancestry and inherited scopes":
+    var builder = newBuilder(nil)
+    let first = View()
+    let second = View()
+    first.renderNuiImpl = proc(v: View, b: var UiBuilder) {.gcsafe, raises: [].} =
+      b.node("content"):
+        discard b.fillX().fillY()
+    second.renderNuiImpl = first.renderNuiImpl
+    var roots, contents: seq[UiNodeId]
+    for frame in 0 .. 1:
+      discard builder.beginUiFrame(800, 600)
+      builder.pushId(uint64(frame + 10))
+      builder.node("layout-" & $frame):
+        first.render(builder)
+        roots.add builder.frame.nodes[builder.frame.nodes.len - 2].id
+        contents.add builder.frame.nodes[^1].id
+        second.render(builder)
+        check builder.frame.nodes[^1].id != contents[^1]
+      discard builder.popId()
+      builder.endUiFrame(buildMeshRenderCommands = false)
+    check roots[0] == roots[1]
+    check contents[0] == contents[1]
 
 proc measurePanelText(text: openArray[char], fontId: UiFontId,
     fontSize, maxWidth: float32, textFlags: UiTextFlags): UiTextArrangement {.raises: [].} =

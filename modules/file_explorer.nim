@@ -1,4 +1,4 @@
-#use layout command_service workspace vfs_service
+#use layout command_service workspace vfs_service session
 import std/[algorithm, json, os, sets, tables]
 import service, view
 import component
@@ -24,6 +24,7 @@ when implModule:
     tableColumnFit
   import nuigi/widgets/tree_table
   import file_icons
+  import session, tree_table_session
 
   logCategory "file-explorer"
 
@@ -60,7 +61,7 @@ when implModule:
       workspace: Workspace
       vfs: VFS
       cursor: VirtualFileSystemCursor
-      cursorVersion: int
+      treeStates: array[FileExplorerRoot, TreeTable]
       rootPath: string
       root: FileExplorerRoot = WorkspaceRoot
       rootFolders: seq[string]
@@ -115,11 +116,12 @@ when implModule:
 
   proc requestListing(
       cache: VirtualFileSystemCursorCache,
-      directoryPath: string): ptr seq[VirtualFileSystemEntry] =
+      directoryPath: string,
+      reload: bool = false): ptr seq[VirtualFileSystemEntry] =
     prof("requestListing")
-    if directoryPath notin cache.listings:
-      prof("list")
-      cache.listings[directoryPath] = @[]
+    if directoryPath notin cache.listings or reload:
+      if directoryPath notin cache.listings:
+        cache.listings[directoryPath] = @[]
       if directoryPath notin cache.loading:
         prof("load")
         cache.loading.incl(directoryPath)
@@ -326,7 +328,6 @@ when implModule:
   proc resetCursor(view: FileExplorerView) =
     let root = view.selectedRootPath()
     view.rootPath = root
-    inc view.cursorVersion
     view.rootFolders = view.workspaceFolderPaths()
     view.cursor = virtualFileSystemCursor(
       view.vfs,
@@ -354,7 +355,16 @@ when implModule:
 
   proc fileExplorerRefresh(view: FileExplorerView) {.gcsafe, raises: [].} =
     try:
-      view.resetCursor()
+      if view.cursor == nil or view.rootPath != view.selectedRootPath() or
+          view.rootFolders != view.workspaceFolderPaths():
+        view.resetCursor()
+      else:
+        var paths: seq[string]
+        for path in view.cursor.cache.listings.keys:
+          if path != "file-explorer-workspaces://":
+            paths.add path
+        for path in paths:
+          discard view.cursor.cache.requestListing(path, reload = true)
       view.markDirty()
     except:
       log lvlError, "Failed to refresh file explorer"
@@ -451,7 +461,7 @@ when implModule:
         if nui.wasClicked(includeChildren = true):
           getServiceChecked(LayoutService).tryActivateView(self)
 
-        nui.layoutVertical("file-explorer-tree-" & $self.cursorVersion):
+        nui.layoutVertical("file-explorer-tree-" & $self.root):
           discard nui.fillX().fillY()
           if self.cursor != nil:
             var options = defaultTreeTableOptions()
@@ -463,7 +473,7 @@ when implModule:
             options.showIndentationLines = true
             options.highlightHoveredRow = true
             options.expandCollapseButtons = false
-            nui.treeTable(self.cursor, options, renderFileExplorerRow)
+            nui.treeTable(self.treeStates[self.root], self.cursor, options, renderFileExplorerRow)
           else:
             nui.node:
               discard nui.fit().textStyleIndex(int(UiStyleIndexMutedText))
@@ -482,8 +492,36 @@ when implModule:
     result = newJObject()
     result["kind"] = "file-explorer".toJson
 
+  proc saveFileExplorerSession(view: FileExplorerView): JsonNode =
+    result = newJObject()
+    result["root"] = %($view.root)
+    for root in FileExplorerRoot:
+      result[$root] = view.treeStates[root].saveTreeExpansion()
+
+  proc loadFileExplorerSession(view: FileExplorerView, data: JsonNode) =
+    try:
+      if data == nil or data.kind != JObject:
+        raise newException(ValueError, "File explorer session must be an object")
+      var expansions: array[FileExplorerRoot, seq[TreeTableExpansionEntry]]
+      for root in FileExplorerRoot:
+        if data.hasKey($root):
+          expansions[root] = loadTreeExpansion(data[$root])
+      var selected = WorkspaceRoot
+      if data.hasKey("root"):
+        if data["root"].kind != JString:
+          raise newException(ValueError, "File explorer root must be a string")
+        selected = parseEnum[FileExplorerRoot](data["root"].getStr())
+      for root in FileExplorerRoot:
+        view.treeStates[root].restoreExpansionState(expansions[root])
+      view.selectRoot(selected)
+      view.markDirty()
+    except CatchableError as e:
+      log lvlError, "Failed to restore file explorer session: ", e.msg
+
   proc newFileExplorerView(workspace: Workspace, vfs: VFS): FileExplorerView =
     result = FileExplorerView(workspace: workspace, vfs: vfs)
+    for root in FileExplorerRoot:
+      result.treeStates[root] = newTreeTable(TreeCursor())
     result.renderNuiImpl = proc(
         view: View, nui: var UiBuilder) {.gcsafe, raises: [].} =
       renderFileExplorerNui(view.FileExplorerView, nui)
@@ -519,6 +557,10 @@ when implModule:
       services.getServiceChecked(VFSService).vfs)
     let view = gFileExplorerView
     let layout = services.getServiceChecked(LayoutService)
+
+    services.getServiceChecked(SessionService).addSaveHandler "file-explorer",
+      proc(): JsonNode = view.saveFileExplorerSession(),
+      proc(data: JsonNode) = view.loadFileExplorerSession(data)
 
     layout.addViewFactory "file-explorer", proc(config: JsonNode): View {.raises: [].} =
       return view
