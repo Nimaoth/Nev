@@ -19,6 +19,10 @@
 
   (enum DiagnosticsLocation line-end below line-end-or-below)
 
+  (group CommandServerRegistrySettings "command-server.registry"
+    (setting enabled "bool" false
+      "Publish this command server in the per-user instance registry. Requires a restart."))
+
   (group BackgroundSettings "ui.background"
     (setting transparent "bool" false
       "If true the background is transparent.")

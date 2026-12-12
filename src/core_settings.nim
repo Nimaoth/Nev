@@ -26,6 +26,12 @@ type CommandLineLocation* {.pure.} = enum StatusLine = "status-line", Floating =
 
 type DiagnosticsLocation* {.pure.} = enum LineEnd = "line-end", Below = "below", LineEndOrBelow = "line-end-or-below"
 
+# CommandServerRegistrySettings - command-server.registry
+proc getCommandServerRegistryEnabled*(s: ConfigStore, def = bool.default): bool =
+  s.get("command-server.registry.enabled", def)
+proc setCommandServerRegistryEnabled*(s: ConfigStore, value: bool) =
+  s.set("command-server.registry.enabled", value)
+
 # BackgroundSettings - ui.background
 proc getUiBackgroundTransparent*(s: ConfigStore, def = bool.default): bool =
   s.get("ui.background.transparent", def)

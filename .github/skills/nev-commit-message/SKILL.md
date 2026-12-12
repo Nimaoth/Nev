@@ -10,13 +10,14 @@ description: Generate a commit message for the agent's current changes and set i
    worktree. Follow any repository commit-message conventions.
 2. Resolve the repository root with `git rev-parse --show-toplevel`. The
    repository must already be open in Nev.
-3. Unless `-Port` or `-Instance` is supplied, use the local Nev instance
-   registry and match the live instance whose open Git repository root exactly
-   matches this worktree. `NEV_COMMAND_INSTANCE` or `NEV_COMMAND_PORT`, when
-   inherited, narrows selection to the originating Nev. If several verified
-   instances still match, stop and ask the user which instance to target;
-   never select the first arbitrarily. Do not scan ports, start another editor,
-   or enable the command server without permission.
+3. Use the script's inherited `NEV_COMMAND_PORT`, `NEV_COMMAND_INSTANCE`, and
+   `NEV_COMMAND_TOKEN` when available. Otherwise, it discovers instances via
+   the optional local registry and matches the live instance whose open Git
+   repository root exactly matches this worktree. Explicit `-Port` or
+   `-Instance` selects a target. If several verified instances match, stop and
+   ask the user which instance to target; never select the first arbitrarily.
+   Do not scan ports, start another editor, or enable the command server or
+   registry without permission.
 4. Pass the message directly to the script alongside this skill:
 
    ```powershell
@@ -39,8 +40,7 @@ This replaces the repository's current draft message. It does not stage files,
 commit, show the Git UI, or steal focus. If Nev reports an actively edited
 message, ask the user to finish editing before retrying.
 
-The listener is opt-in and loopback-only. Each registry entry contains an
-authentication token, protected by per-user file permissions, and is verified
-against the live server before use. The listener permits registered Nev
-commands; use it only in a trusted local environment. This protocol replaces
-the old TCP line-command format; legacy `--attach` IPC remains separate.
+The listener is opt-in and loopback-only. Its token is inherited by child
+processes and, when registry publication is enabled, stored in a per-user
+protected registry entry. The listener permits registered Nev commands; use it
+only in a trusted local environment. Legacy `--attach` IPC remains separate.

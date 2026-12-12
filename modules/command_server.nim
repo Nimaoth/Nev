@@ -44,6 +44,7 @@ when implModule and not defined(wasm):
     port: int
     started: float
     listener, vcsListener: Id
+    registryEnabled: bool
 
   var commandState: CommandServerState
 
@@ -80,7 +81,7 @@ when implModule and not defined(wasm):
       "workspace": workspaceLabel, "folders": folders, "session": sessionLabel}
 
   proc publishRegistry(self: CommandServerState) =
-    if self.server == nil:
+    if self.server == nil or not self.registryEnabled:
       return
     try:
       let entry = self.instanceInfo()
@@ -246,20 +247,28 @@ when implModule and not defined(wasm):
       self.token = commandSecret()
       self.instance = $newId()
       self.started = epochTime()
-      self.registryPath = commandRegistryDir() / (self.instance & ".json")
       self.server = server
       server.start()
-      let entry = self.instanceInfo()
-      entry["token"] = %self.token
-      writeCommandRegistry(self.registryPath, entry)
+      if self.registryEnabled:
+        self.registryPath = commandRegistryDir() / (self.instance & ".json")
+        let entry = self.instanceInfo()
+        entry["token"] = %self.token
+        writeCommandRegistry(self.registryPath, entry)
       putEnv("NEV_COMMAND_PORT", $self.port)
       putEnv("NEV_COMMAND_INSTANCE", self.instance)
+      putEnv("NEV_COMMAND_TOKEN", self.token)
       log lvlInfo, &"[command-server] Listen for connections on port {localAddress}"
     except CatchableError:
       if server != nil:
         server.close()
       let self = state()
       self.server = nil
+      try:
+        delEnv("NEV_COMMAND_PORT")
+        delEnv("NEV_COMMAND_INSTANCE")
+        delEnv("NEV_COMMAND_TOKEN")
+      except OSError as e:
+        log lvlError, "Failed to clear command-server environment: ", e.msg
       if self.registryPath.len > 0:
         try: removeFile(self.registryPath)
         except OSError as e:
@@ -272,6 +281,7 @@ when implModule and not defined(wasm):
       # A Nev launched inside another Nev must not advertise its parent's server.
       delEnv("NEV_COMMAND_PORT")
       delEnv("NEV_COMMAND_INSTANCE")
+      delEnv("NEV_COMMAND_TOKEN")
     except OSError as e:
       log lvlError, "Failed to clear inherited command-server port: ", e.msg
       return
@@ -289,13 +299,15 @@ when implModule and not defined(wasm):
       asyncSpawn listenForIpc(0)
       asyncSpawn listenForIpc(os.getCurrentProcessId())
 
-    self.vcsListener = getServiceChecked(VCSService).onVcsRegistered.subscribe proc(repo: VersionControlSystem) =
-      self.publishRegistry()
     let events = getServiceChecked(EventService)
-    events.listen(self.listener, "workspace/*", proc(event, payload: string) =
-      self.publishRegistry())
     events.listen(self.listener, "app/initialized",
       proc(event, payload: string) =
+        self.registryEnabled = config.runtime.get("command-server.registry.enabled", false)
+        if self.registryEnabled:
+          self.vcsListener = getServiceChecked(VCSService).onVcsRegistered.subscribe proc(repo: VersionControlSystem) =
+            self.publishRegistry()
+          events.listen(self.listener, "workspace/*", proc(event, payload: string) =
+            self.publishRegistry())
         let port = config.runtime.get("command-server.port", newJNull())
         if port.kind != JNull:
           if port.kind != JInt or port.getBiggestInt < 0 or port.getBiggestInt > 65535:
@@ -308,7 +320,8 @@ when implModule and not defined(wasm):
     if self == nil:
       return
     getServiceChecked(EventService).stopListen(self.listener)
-    getServiceChecked(VCSService).onVcsRegistered.unsubscribe(self.vcsListener)
+    if self.registryEnabled:
+      getServiceChecked(VCSService).onVcsRegistered.unsubscribe(self.vcsListener)
     if self.server != nil:
       self.server.close()
     if self.registryPath.len > 0:

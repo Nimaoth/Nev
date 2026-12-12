@@ -71,6 +71,39 @@ $Repository = Normalize-Repository $Repository
 $comparison = if ([System.Environment]::OSVersion.Platform -eq 'Win32NT') {
     [System.StringComparison]::OrdinalIgnoreCase
 } else { [System.StringComparison]::Ordinal }
+
+function Test-NevRepository($Info, [string]$Root) {
+    foreach ($candidate in $Info.repositories) {
+        if ($candidate -is [string] -and
+            [string]::Equals((Normalize-Repository $candidate), $Root, $comparison)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+$inheritedPort = 0
+$hasInheritedPort = [int]::TryParse($env:NEV_COMMAND_PORT, [ref]$inheritedPort) -and
+    $inheritedPort -ge 1 -and $inheritedPort -le 65535
+$useInheritedToken = $env:NEV_COMMAND_TOKEN -and
+    (-not $PSBoundParameters.ContainsKey('Port') -or ($hasInheritedPort -and $Port -eq $inheritedPort)) -and
+    (-not $PSBoundParameters.ContainsKey('Instance') -or $Instance -eq $env:NEV_COMMAND_INSTANCE)
+if ($useInheritedToken) {
+    if (-not $hasInheritedPort -or $env:NEV_COMMAND_TOKEN -notmatch '^[a-f0-9]{64}$' -or
+        $env:NEV_COMMAND_INSTANCE -notmatch '^[a-f0-9]{24}$') {
+        throw 'Invalid inherited Nev command-server environment'
+    }
+    $info = Invoke-NevRequest $inheritedPort $env:NEV_COMMAND_TOKEN 'command-server.info' @() |
+        ConvertFrom-Json
+    if ($info.version -ne 1 -or $info.instance -ne $env:NEV_COMMAND_INSTANCE -or
+        $info.port -ne $inheritedPort -or -not (Test-NevRepository $info $Repository)) {
+        throw 'Inherited Nev instance does not match the requested repository'
+    }
+    $null = Invoke-NevRequest $inheritedPort $env:NEV_COMMAND_TOKEN 'gitui.set-commit-message' @($Repository, $Message)
+    Write-Output 'Commit message updated in Nev (not committed).'
+    return
+}
+
 $stateRoot = if ([System.Environment]::OSVersion.Platform -eq 'Win32NT') {
     $env:APPDATA
 } elseif ($IsMacOS) {
@@ -93,7 +126,7 @@ if (-not $PSBoundParameters.ContainsKey('Port') -and -not $PSBoundParameters.Con
     }
 }
 if (-not (Test-Path -LiteralPath $registry -PathType Container)) {
-    throw "No Nev instance registry at '$registry'. Enable command-server.port and restart Nev."
+    throw "No Nev instance registry at '$registry'. Enable command-server.port and command-server.registry.enabled, then restart Nev."
 }
 
 $candidates = @(
@@ -133,14 +166,7 @@ $candidates = @(
                 $info.pid -ne $entry.pid -or $info.port -ne $entry.port) {
                 throw 'Registry identity does not match the live server'
             }
-            $matches = $false
-            foreach ($root in $info.repositories) {
-                if ([string]::Equals((Normalize-Repository $root), $Repository, $comparison)) {
-                    $matches = $true
-                    break
-                }
-            }
-            if ($matches) {
+            if (Test-NevRepository $info $Repository) {
                 [pscustomobject]@{ Entry = $entry; Info = $info }
             }
         }

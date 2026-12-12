@@ -7,6 +7,7 @@ import config_store
 export config_store
 
 proc fillDefaultSettings*(s: ConfigStore) =
+  s.set("command-server.registry.enabled", false)
   s.set("ui.background.transparent", false)
   s.set("ui.background.inactive-brightness-change", -0.025)
   s.set("ui.toast.style", "minimal")

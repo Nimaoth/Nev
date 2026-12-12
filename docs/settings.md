@@ -11,6 +11,7 @@ This file documents most settings. Some settings are not documented yet. You mig
 | `ui.highlight-yank` | bool | true | Highlight yanked ranges. |
 | . | . | . | . |
 | `agent-chat.acp.providers` | any | null | ACP agent server definitions keyed by stable provider ID. Each entry requires name and command; args defaults to an empty list and autoStart defaults to false. |
+| `command-server.registry.enabled` | bool | false | Publish this command server in the per-user instance registry. Requires a restart. |
 | `context-lines.enabled` | bool | true |  |
 | `context-lines.separator` | string | "»" |  |
 | `context-lines.show` | regex | "(definition\\.(.*))" |  |
