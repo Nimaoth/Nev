@@ -12,21 +12,26 @@ include module_base
 when implModule:
   import std/[math, strutils]
   import misc/[custom_async, custom_logger, id, myjsonutils]
-  import layout/layout, command_service, workspace, vfs, vfs_service, platform, view_panel, config_provider
+  import layout/layout, command_service, workspace, vfs, vfs_service, platform, view_panel, config_provider, custom_widgets
   from nuigi import UiBuilder, UiStyleIndex, UiTextStyleIndex,
     fillX, fillY, fit, fitY, fillBackground, styleIndex, textStyleIndex,
     text, padding, gap, layoutVertical, layoutHorizontal,
-    layoutHorizontalReverse, node, wasClicked, size, alignCenter,
+    node, wasClicked, wasHovered, size, alignCenter,
     UiBackendType, svg, themeTextStyle,
     height, currentNode, UiColor, rgba, position, getTextArrangement,
-    UiTextLayoutOptions, textLayout
-  from nuigi/widgets import button, tableColumnFill,
+    UiTextLayoutOptions, textLayout, withParent, absoluteNodePosPrev,
+    offsets, pivot, finishAnchors, noHover
+  from nuigi/widgets import tableColumnFill,
     tableColumnFit
   import nuigi/widgets/tree_table
   import file_icons
   import session, tree_table_session
 
   logCategory "file-explorer"
+
+  const
+    ExplorerRefreshIcon = smallIconSvg("M3 12 A9 9 0 0 1 18.7 5.7 L21 8 M21 3 V8 H16 M21 12 A9 9 0 0 1 5.3 18.3 L3 16 M3 21 V16 H8")
+    ExplorerVfsIcon = smallIconSvg("M12 3 A9 9 0 1 0 12 21 A9 9 0 1 0 12 3 M3 12 H21 M12 3 C7 7 7 17 12 21 M12 3 C17 7 17 17 12 21")
 
   type
     FileExplorerRoot = enum
@@ -450,13 +455,29 @@ when implModule:
         nui.node:
           discard nui.fit().textStyleIndex(int(UiStyleIndexHeaderText))
             .text("File Explorer")
-        nui.layoutHorizontalReverse:
-          discard nui.fillX().fitY().backendGap(4)
-          if nui.button("Refresh"):
-            self.fileExplorerRefresh()
-          if nui.button(if self.root == WorkspaceRoot: "Show VFS" else: "Show Workspaces"):
+      do:
+        if nui.smallIconButton("Refresh", ExplorerRefreshIcon, "⟳"):
+          self.fileExplorerRefresh()
+        let rootLabel = if self.root == WorkspaceRoot:
+          "Show Virtual File System" else: "Show Workspaces"
+        nui.node("file-explorer-root-button"):
+          discard nui.fit()
+          let hovered = nui.wasHovered(includeChildren = true)
+          let buttonId = nui.currentNode.id
+          if nui.smallIconButton(rootLabel, ExplorerVfsIcon, "VFS"):
             self.selectRoot(if self.root == WorkspaceRoot:
               VirtualFileSystemRoot else: WorkspaceRoot)
+          if hovered:
+            let buttonPos = nui.absoluteNodePosPrev(buttonId)
+            let buttonHeight = if nui.backendType == UiBackendType.Terminal: 1.0'f32 else: 18.0'f32
+            nui.withParent(nui.overlays):
+              nui.node("file-explorer-root-tooltip"):
+                discard nui.fit().fillBackground().styleIndex(UiStyleIndexTooltip)
+                  .backendBorderWidth(1, 0).backendPaddingX(6, 1).backendPaddingY(4, 0)
+                  .offsets(buttonPos.x, buttonPos.y + buttonHeight, 0, 0)
+                  .pivot(0, 0).finishAnchors().noHover()
+                nui.node:
+                  discard nui.fit().textStyleIndex(int(UiStyleIndexDefaultText)).text(rootLabel)
       do:
         if nui.wasClicked(includeChildren = true):
           getServiceChecked(LayoutService).tryActivateView(self)
