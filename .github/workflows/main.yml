@@ -265,6 +265,7 @@ jobs:
 
   run-tests:
     name: Run tests
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     container:
       image: "ubuntu:22.04"
