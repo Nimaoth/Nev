@@ -168,7 +168,13 @@
         "run-nev": {
             "kind": "run",
             "description": "Run Nev",
-            "command": "nev --monitor:1",
+            "command": "nev",
+            "group": "build-run"
+        },
+        "run-nev-perf": {
+            "kind": "run",
+            "description": "Run Nev Perf",
+            "command": "nev-perf",
             "group": "build-run"
         },
         "run-nev-wasm": {
