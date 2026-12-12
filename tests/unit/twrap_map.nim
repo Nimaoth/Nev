@@ -6,8 +6,8 @@ discard """
   matrix: ""
 """
 
-import std/[unittest, options, json, sequtils, strformat]
-import misc/[util, rope_utils]
+import std/[unittest, options, json, sequtils, strformat, strutils]
+import misc/[util, rope_utils, arena]
 import nimsumtree/[rope, sumtree, buffer, clock]
 import text/[display_map, wrap_map, tab_map]
 
@@ -71,6 +71,57 @@ suite "Wrap map":
   test "Initial update":
     let (b, dm) = prepareData(file)
     check dm.wrapMap.snapshot.map.toSeq() == fileMapRanges
+
+  test "replacement edits keep the interpolated map consistent with its input":
+    let content = "x".repeat(200) & "\n" & "y".repeat(200) & "\nlast"
+    for edit in [
+        (point(0, 54)...point(2, 4), "replacement\nnew line\nend"),
+        (point(0, 54)...point(1, 150), "replacement\nnew line\nend"),
+        (point(0, 54)...point(0, 150), "replacement\nnew line\nend"),
+        (point(0, 0)...point(2, 4), "all new\ntext"),
+        (point(0, 54)...point(0, 58), "abcd")]:
+      var (b, dm) = prepareData(content)
+      discard b.edit([edit])
+      for p in b.patches:
+        let patch = p.patch.convert(Point, dm.buffer.visibleText, b.visibleText)
+        dm.edit(b.snapshot.clone(), patch)
+      check dm.wrapMap.snapshot.validate()
+      var snapshot = dm.wrapMap.snapshot.clone()
+      var arena = initArena()
+      var iter = snapshot.iter(arena.addr)
+      iter.seekLine(0)
+      var text = ""
+      var finished = false
+      for _ in 0..<1000:
+        let chunk = iter.next()
+        if chunk.isNone:
+          finished = true
+          break
+        check chunk.get.wrapPoint == snapshot.toWrapPoint(chunk.get.inputChunk.outputPoint)
+        for c in chunk.get.toOpenArray:
+          text.add c
+      check finished
+      check text == ($b.visibleText).replace("\n", "")
+
+  test "full replacement in an unwrapped map uses the new input once":
+    var (b, dm) = prepareData("short")
+    discard b.edit([(point(0, 0)...point(0, 5), "replacement\ntext")])
+    for p in b.patches:
+      let patch = p.patch.convert(Point, dm.buffer.visibleText, b.visibleText)
+      dm.edit(b.snapshot.clone(), patch)
+    check dm.wrapMap.snapshot.validate()
+    check dm.wrapMap.snapshot.toWrapPoint(point(1, 4)) == wrapPoint(1, 4)
+
+  test "multiple replacements interpolate at their shifted positions":
+    let content = "x".repeat(200) & "\n" & "y".repeat(200) & "\nlast"
+    var (b, dm) = prepareData(content)
+    discard b.edit([
+      (point(0, 40)...point(0, 160), "new\nfirst"),
+      (point(1, 30)...point(1, 170), "new\nsecond")])
+    for p in b.patches:
+      let patch = p.patch.convert(Point, dm.buffer.visibleText, b.visibleText)
+      dm.edit(b.snapshot.clone(), patch)
+    check dm.wrapMap.snapshot.validate()
 
   test "Insert 0:0 'x'":
     check testEdit(file,

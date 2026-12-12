@@ -406,8 +406,13 @@ proc edit*(self: var WrapMapSnapshot, input: sink InputMapSnapshot, patch: Patch
     var newEdit = edit
     newEdit.old.a = newEdit.new.a
     newEdit.old.b = newEdit.old.a + (edit.old.b - edit.old.a).toInputPoint
-    p.edits[0] = newEdit
-      # todo: return val
+    if newEdit.old.a != newEdit.old.b and newEdit.new.a != newEdit.new.b:
+      # Interpolate removal and insertion separately when a replacement spans wrap chunks.
+      p.edits[0] = initEdit(newEdit.old, newEdit.new.a...newEdit.new.a)
+      discard self.editImpl(input.clone(), p)
+      p.edits[0] = initEdit(newEdit.new.a...newEdit.new.a, newEdit.new)
+    else:
+      p.edits[0] = newEdit
     discard self.editImpl(input.clone(), p)
 
 proc flushEdits(self: WrapMap) =
