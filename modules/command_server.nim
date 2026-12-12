@@ -5,7 +5,7 @@ import app_options
 const currentSourcePath2 = currentSourcePath()
 include module_base
 
-const commandServerEnabled = defined(appCommandServer) and not defined(wasm)
+const commandServerEnabled = defined(appCommandServer) and not defined(wasm) and defined(windows)
 
 when commandServerEnabled:
   # DLL API
@@ -20,7 +20,7 @@ else:
   proc tryAttach*(options: AppOptions, processId: int) = discard
 
 # Implementation
-when implModule and not defined(wasm):
+when implModule and not defined(wasm) and defined(windows):
   import std/[json, strformat, options, strutils, tables, times, os]
   import misc/[custom_logger, util, myjsonutils, rope_utils]
   import asynctools/asyncipc
@@ -328,3 +328,10 @@ when implModule and not defined(wasm):
       try: removeFile(self.registryPath)
       except OSError as e:
         log lvlError, "Failed to remove command-server registry: ", e.msg
+
+elif implModule and not defined(wasm):
+  proc init_module_command_server*() {.cdecl, exportc, dynlib.} =
+    discard
+
+  proc shutdown_module_command_server*() {.cdecl, exportc, dynlib.} =
+    discard
