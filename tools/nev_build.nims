@@ -86,6 +86,7 @@ var isCINimbleCached = "0"
 var cmds = newSeq[string]()
 var nuigiDir = getEnv("NUIGI_DIR", "deps" / "nuigi").absolutePath
 var nuigiPinDir = r"C:\dev\nuigi"
+var memoryProfilerDir = getEnv("MEMORY_PROFILER_DIR", r"C:\dev\memory-profiler").absolutePath
 var depsDir = "deps".absolutePath
 var lockFile = "atlas.lock".absolutePath
 var nimCompiler = "nim"
@@ -707,6 +708,11 @@ for kind, key, val in optParser.getopt():
         quit 1
       nuigiDir = val.absolutePath
       nuigiPinDir = nuigiDir
+    of "memory-profiler-dir":
+      if val.len == 0:
+        echo "[ERROR] --memory-profiler-dir requires a checkout path."
+        quit 1
+      memoryProfilerDir = val.absolutePath
     of "deps-dir", "lock-file":
       if val.len == 0:
         dependencyError("--" & key & " requires a path.")
@@ -734,6 +740,7 @@ for kind, key, val in optParser.getopt():
   test-list         List unit tests under tests/unit.
   test-clean        Remove binaries, logs, and Nim cache created by test commands.
   build-perf        Build nev-perf with .perfprof performance recording enabled.
+  build-memory-profiler  Build Nev recording allocations to a .memprof file for the Memory Profiler app.
   wasmtime          Build Wasmtime and copy its DLL into the repository root (Windows).
   deps              Clone/check out dependencies at the commits in atlas.lock.
   --deps-dir:PATH    Dependency destination (default: deps).
@@ -741,6 +748,8 @@ for kind, key, val in optParser.getopt():
   --nim:PATH         Nim compiler executable (default: nim on PATH).
   --nuigi-dir:PATH   Nuigi checkout (update-nuigi defaults to C:\dev\nuigi;
                      other commands default to NUIGI_DIR or deps/nuigi).
+  --memory-profiler-dir:PATH  Memory Profiler checkout (default: MEMORY_PROFILER_DIR
+                     or C:\dev\memory-profiler).
 The build-wasm target is experimental and expects an activated Emscripten SDK."""
       quit 0
 
@@ -862,6 +871,24 @@ while i < cmds.len:
   of "build-perf":
     let output = when defined(windows): "nev-perf.exe" else: "nev-perf"
     buildNev(output, "-d:perfProfiler -d:nuigiPerfProfiler", "nimcache/nev-perf")
+
+  of "build-memory-profiler":
+    let output = when defined(windows): "nev-memory-profiler.exe" else: "nev-memory-profiler"
+    let stacktracer = "stacktracer" / "target" / "release" /
+      (when defined(windows): "stacktracer.dll.lib" else: "libstacktracer.a")
+    if not fileExists(stacktracer):
+      echo "[ERROR] Missing ", stacktracer, ". Build stacktracer with cargo build --release first."
+      quit 1
+    if not fileExists(memoryProfilerDir / "lib" / "debug_allocator.nim"):
+      echo "[ERROR] Memory profiler checkout not found at ", memoryProfilerDir,
+        ". Set --memory-profiler-dir:<path> or MEMORY_PROFILER_DIR."
+      quit 1
+    let stacktracerArg = ("--passL:" & stacktracer.absolutePath.quoteShell).quoteShell
+    let profilerArgs = " " & ("--path:" & (memoryProfilerDir / "lib")).quoteShell &
+      " " & ("--path:" & (memoryProfilerDir / "src")).quoteShell &
+      " " & ("-d:memoryProfilerSessionsDir=" & (memoryProfilerDir / "sessions")).quoteShell
+    buildNev(output, "-d:memoryProfiler --debugger:native " & stacktracerArg & profilerArgs,
+      "nimcache/nev-memory-profiler")
 
   of "debug-win":
     echo &"Build debug for windows..."

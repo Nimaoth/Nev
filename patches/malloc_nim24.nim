@@ -16,7 +16,7 @@ when defined(mallocImport):
   proc reallocImpl(p: pointer, newSize: Natural): pointer = reallocImpl2(p, newSize)
   proc deallocImpl(p: pointer) = deallocImpl2(p)
 else:
-  when defined(profiler):
+  when defined(memoryProfiler):
     proc profilerAlloc(size: Natural): pointer {.importc.}
     proc profilerAlloc0(size: Natural): pointer {.importc.}
     proc profilerRealloc(p: pointer, newSize: Natural): pointer {.importc.}

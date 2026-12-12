@@ -11,20 +11,31 @@ type DaTag* = enum
   daProfiler
   daTreesitter
 
-when defined(profiler):
-  # Exp
-  when defined(useDynlib):
-    # We are compiling the file importing the declarations
-    {.pragma: apprtl, importc, dynlib: "nev.exe", cdecl.}
-  else:
-    # We are linking statically
-    {.pragma: apprtl, exportc, dynlib.}
+when defined(memoryProfiler):
+  # The memory profiler build is static, so the allocator is linked directly.
+  import debug_allocator
 
-  {.push apprtl, gcsafe, raises: [].}
-  proc daIncludeCurrentTagBit(bitIndex: uint64) {.importc.}
-  proc daExcludeCurrentTagBit(bitIndex: uint64) {.importc.}
-  proc profProcessAllocatorEvents*() {.importc.}
-  {.pop.}
+  proc daTagName(bitIndex: int): cstring {.nimcall, gcsafe, raises: [].} =
+    if bitIndex in 0 .. ord(DaTag.high):
+      case DaTag(bitIndex)
+      of daMain: "main"
+      of daRender: "render"
+      of daEvent: "event"
+      of daPoll: "poll"
+      of daMalebolgia: "malebolgia"
+      of daThreadpool: "threadpool"
+      of daLspClient: "lsp-client"
+      of daTerminal: "terminal"
+      of daTextEditorCommand: "text-editor-command"
+      of daProfiler: "profiler"
+      of daTreesitter: "treesitter"
+    else:
+      nil
+
+  daSetTagNameProvider(daTagName)
+
+  # Events are drained by the allocator's writer thread.
+  proc profProcessAllocatorEvents*() = discard
 
   template withDaTag*(tag: DaTag, body: untyped): untyped =
     block:

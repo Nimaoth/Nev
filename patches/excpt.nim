@@ -351,7 +351,7 @@ when hasSomeStackTrace:
   proc rawWriteStackTrace(s: var string) =
     ##### patch begin - Use stacktracer lib for stacktraces
     when defined(stacktracer):
-      when not defined(profiler):
+      when not defined(memoryProfiler):
         let bt = stacktracerGetStacktrace()
         add(s, bt)
         stacktracerFreeStacktrace(bt)

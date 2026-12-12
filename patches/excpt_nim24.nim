@@ -383,7 +383,7 @@ when hasSomeStackTrace:
   proc rawWriteStackTrace(s: var string) {.raises: [].} =
     ##### patch begin - Prefer the external stacktracer when enabled
     when defined(stacktracer):
-      when not defined(profiler):
+      when not defined(memoryProfiler):
         let bt = stacktracerGetStacktrace()
         add(s, cstrToStrBuiltin(bt))
         stacktracerFreeStacktrace(bt)

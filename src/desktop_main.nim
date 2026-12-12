@@ -11,9 +11,6 @@ else:
   static:
     echo "Compiling for unknown"
 
-when defined(profiler):
-  import debug_allocator
-
 import prof
 daGlobalTag(daMain)
 

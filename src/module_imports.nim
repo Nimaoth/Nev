@@ -26,7 +26,6 @@ when not defined(useDynlib):
   import "../modules/status_line.nim"
   import "../modules/workspace.nim"
   import "../modules/layout/layout.nim"
-  import "../modules/profiler.nim"
   import "../modules/sdl_platform/sdl_platform.nim"
   import "../modules/language_server_list.nim"
   import "../modules/language_server_component.nim"
@@ -118,7 +117,6 @@ proc initModules*() =
   when declared(init_module_status_line): init_module_status_line()
   when declared(init_module_workspace): init_module_workspace()
   when declared(init_module_layout): init_module_layout()
-  when declared(init_module_profiler): init_module_profiler()
   when declared(init_module_sdl_platform): init_module_sdl_platform()
   when declared(init_module_language_server_list): init_module_language_server_list()
   when declared(init_module_language_server_component): init_module_language_server_component()
@@ -253,7 +251,6 @@ proc shutdownModules*() =
   when declared(shutdown_module_language_server_component): shutdown_module_language_server_component()
   when declared(shutdown_module_language_server_list): shutdown_module_language_server_list()
   when declared(shutdown_module_sdl_platform): shutdown_module_sdl_platform()
-  when declared(shutdown_module_profiler): shutdown_module_profiler()
   when declared(shutdown_module_layout): shutdown_module_layout()
   when declared(shutdown_module_workspace): shutdown_module_workspace()
   when declared(shutdown_module_status_line): shutdown_module_status_line()
@@ -302,7 +299,6 @@ proc loadModulesDynamically*(loadModule: proc(name: string) {.raises: [].}) =
   loadModule("status_line")
   loadModule("workspace")
   loadModule("layout")
-  loadModule("profiler")
   loadModule("sdl_platform")
   loadModule("language_server_list")
   loadModule("language_server_component")

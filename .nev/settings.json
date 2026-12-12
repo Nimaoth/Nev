@@ -179,6 +179,13 @@
             "command": "nev-perf",
             "group": "build-run"
         },
+        "run-nev-memory-profiler": {
+            "kind": "run",
+            "description": "Nev Memory Profiler",
+            "category": "Run",
+            "command": "nev-memory-profiler",
+            "group": "build-run"
+        },
         "run-nev-wasm": {
             "kind": "run",
             "description": "Serve Nev WebAssembly",
@@ -277,6 +284,12 @@
             "description": "Nev profiled with Nim 2.4",
             "category": "Build.Nim 2-4",
             "command": "C:/dev/Nim_2.4.0/bin/nim.exe ./tools/nev_build.nims build-perf --nuigi-dir:C:/dev/nuigi --nim:C:/dev/Nim_2.4.0/bin/nim.exe",
+            "group": "build-run"
+        },
+        "nev-memory-profiler": {
+            "description": "Nev with memory profiler",
+            "category": "Build.Nev",
+            "command": "nim ./tools/nev_build.nims build-memory-profiler --nuigi-dir:C:/dev/nuigi",
             "group": "build-run"
         },
         "wasm-module": {
