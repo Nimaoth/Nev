@@ -50,10 +50,10 @@ when implModule:
     BuildNodeKind = enum
       bnkRoot, bnkCategory, bnkBuild, bnkDetails
 
-    # Immutable snapshot of the tree shown by the tree table; rebuilt every frame.
+    # Immutable snapshot of the tree shown by the tree table.
     BuildNode = ref object
       kind: BuildNodeKind
-      parent: BuildNode
+      parent {.cursor.}: BuildNode
       children: seq[BuildNode]
       key: string
       label: string
@@ -64,6 +64,7 @@ when implModule:
       path: seq[int]
 
     BuildTreeCursor = ref object of TreeCursor
+      root: BuildNode ## Owns the snapshot containing the non-owning parent links.
       node: BuildNode
 
     BuildState = ref object
@@ -83,6 +84,11 @@ when implModule:
       extraArgs: Table[string, string] ## Additional arguments per build, saved in the session only.
       pinned: seq[string]
       treeRoot: BuildNode
+      treeConfigs: seq[BuildConfig]
+      treeIcons: Table[string, string]
+      treePinned: seq[string]
+      treeConfigStore: ConfigStore
+      treeConfigRevision: int
       treeState: TreeTable
       autoExpanded: HashSet[string]
       expandRequested: bool
@@ -132,9 +138,8 @@ when implModule:
       return BuildConfig.none
     return config.some
 
-  proc getBuildConfigs(): seq[BuildConfig] =
-    let config = getServiceChecked(ConfigService)
-    let builds = config.runtime.get("builds", newJexObject())
+  proc getBuildConfigs(store = getServiceChecked(ConfigService).runtime): seq[BuildConfig] =
+    let builds = store.get("builds", newJexObject())
     if builds == nil or builds.kind != JsonexNodeKind.JObject:
       return
     for name, value in builds.fields.pairs:
@@ -445,10 +450,10 @@ when implModule:
   proc normalizeCategory(category: string): string =
     category.split('.').mapIt(it.strip()).filterIt(it.len > 0).join(".")
 
-  proc getCategoryIcons(): Table[string, string] =
+  proc getCategoryIcons(store = getServiceChecked(ConfigService).runtime): Table[string, string] =
     ## Reads the `build-categories` setting, a list like `[{"category": "Nim.Release", "icon": "run"}]`.
     ## (Dotted keys can't be used in an object because settings expand them into nested objects.)
-    let categories = getServiceChecked(ConfigService).runtime.get("build-categories", newJexArray())
+    let categories = store.get("build-categories", newJexArray())
     if categories == nil or categories.kind != JsonexNodeKind.JArray:
       return
     for entry in categories:
@@ -495,15 +500,6 @@ when implModule:
     node.path = parent.path & node.index
     parent.children.add node
 
-  proc clearTree(node: BuildNode) =
-    ## BuildNode has parent/children back-references; break them before dropping snapshots.
-    if node == nil:
-      return
-    for child in node.children:
-      child.clearTree()
-    node.children.setLen(0)
-    node.parent = nil
-
   proc categoryPath(config: BuildConfig): string =
     if config.category.strip().len > 0: config.category else: config.kind.sectionTitle
 
@@ -538,12 +534,10 @@ when implModule:
       inc category.buildCount
       category = category.parent
 
-  proc rebuildTree(self: BuildsView, configs: seq[BuildConfig]) =
-    if self.treeRoot != nil:
-      self.treeRoot.clearTree()
-
+  proc rebuildTree(self: BuildsView, configs: seq[BuildConfig], icons = getCategoryIcons()) =
+    # Retained table cursors still navigate old snapshots during reconciliation.
+    # Non-owning parent links let snapshots be freed when their last cursor is released.
     let root = BuildNode(kind: bnkRoot, key: "builds")
-    let icons = getCategoryIcons()
     var pinnedConfigs: seq[BuildConfig] = @[]
     for name in self.pinned:
       for config in configs:
@@ -559,6 +553,21 @@ when implModule:
     for config in configs:
       root.findOrAddCategory(config.categoryPath, icons).addBuildNode(config)
     self.treeRoot = root
+
+  proc updateBuildTree(self: BuildsView, store: ConfigStore) =
+    let configChanged = self.treeConfigStore != store or self.treeConfigRevision != store.revision
+    if self.treeRoot != nil and not configChanged and self.treePinned == self.pinned:
+      return
+    let configs = if configChanged or self.treeRoot == nil: getBuildConfigs(store) else: self.treeConfigs
+    let icons = if configChanged or self.treeRoot == nil: getCategoryIcons(store) else: self.treeIcons
+    if self.treeRoot == nil or configs != self.treeConfigs or icons != self.treeIcons or
+        self.treePinned != self.pinned:
+      self.rebuildTree(configs, icons)
+      self.treeConfigs = configs
+      self.treeIcons = icons
+      self.treePinned = self.pinned
+    self.treeConfigStore = store
+    self.treeConfigRevision = store.revision
 
   proc autoExpand(self: BuildsView, b: var UiBuilder, cursor: TreeCursor, bnode: BuildNode) =
     # The tree table keeps a single pending expansion, so request one node per frame.
@@ -734,11 +743,14 @@ when implModule:
     cursor.index = node.index
 
   proc cursorAt(node: BuildNode): BuildTreeCursor =
-    result = BuildTreeCursor()
+    var root = node
+    while root.parent != nil:
+      root = root.parent
+    result = BuildTreeCursor(root: root)
     result.applyNode(node)
 
   method clone(cursor: BuildTreeCursor): TreeCursor =
-    result = BuildTreeCursor(node: cursor.node)
+    result = BuildTreeCursor(root: cursor.root, node: cursor.node)
     result.fieldName = cursor.fieldName
     result.path = cursor.path
     result.index = cursor.index
@@ -783,9 +795,8 @@ when implModule:
       try:
         self.updateTerminalStates()
         let layout = getServiceChecked(LayoutService)
-        let configs = getBuildConfigs()
         self.expandRequested = false
-        self.rebuildTree(configs)
+        self.updateBuildTree(getServiceChecked(ConfigService).runtime)
         let mutedColor = nui.themeTextStyle(UiStyleIndexMutedText)[].textColor.toChromaColor
         self.commandColor = getServiceChecked(ThemeService).theme.tokenColor("comment", mutedColor).toUiColor
 
@@ -808,7 +819,7 @@ when implModule:
             # The scrollbar is drawn over the content, so keep it from covering the buttons and text.
             let scrollbarWidth = if nui.backendType == UiBackendType.Terminal: 0.0'f32 else: 12.0'f32
             discard nui.anchorsX(0, 1).offsetsX(0, -scrollbarWidth).anchorsY(0, 1).offsetsY(0, 0).finishAnchors()
-            if configs.len == 0:
+            if self.treeConfigs.len == 0:
               nui.node:
                 discard nui.fit().textStyleIndex(int(UiStyleIndexMutedText))
                   .text("No builds configured. Add them to the 'builds' setting.")
