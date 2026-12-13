@@ -150,6 +150,7 @@ when implModule:
       debugPanel2: DebugPanel
       themeEditor: ThemeEditor
       inputAccum: SdlInputAccum
+      deferredEvents: seq[sdl3.Event]
       pendingDropFiles: seq[string] ## Dropped files not yet claimed by a UI drop target.
       hadInput: bool
       redrawingUi: bool
@@ -1058,6 +1059,38 @@ when implModule:
       self.hadInput = true
     else:
       discard
+
+  proc conflictsWithFrame(input: SdlInputAccum, ev: sdl3.Event): bool =
+    case ev.`type`
+    of EVENT_KEY_DOWN, EVENT_KEY_UP:
+      let (found, key) = ev.key.key.toUiKey()
+      if not found: return false
+      if ev.`type` == EVENT_KEY_DOWN:
+        if ev.key.repeat:
+          return key in input.keysPressed or key in input.keysReleased
+        return key in input.keysPressed or key in input.keysReleased or key in input.keysRepeated
+      return key in input.keysPressed
+    of EVENT_MOUSE_BUTTON_DOWN, EVENT_MOUSE_BUTTON_UP:
+      if ev.button.button notin 1'u8..3'u8: return false
+      let button = case ev.button.button
+        of 1: MouseLeft
+        of 2: MouseMiddle
+        else: MouseRight
+      if ev.`type` == EVENT_MOUSE_BUTTON_DOWN:
+        return button in input.mousePressed or button in input.mouseReleased
+      return button in input.mousePressed
+    of EVENT_MOUSE_MOTION:
+      return input.mousePressed != {} or input.mouseReleased != {}
+    else:
+      return false
+
+  proc isDeferrable(ev: sdl3.Event): bool =
+    case ev.`type`
+    of EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_MOUSE_BUTTON_DOWN, EVENT_MOUSE_BUTTON_UP,
+        EVENT_MOUSE_MOTION, EVENT_MOUSE_WHEEL, sdl3.EVENT_WINDOW_FOCUS_LOST:
+      true
+    else:
+      false
 
   {.pop: raises.}
   {.pop: gcsafe.}
@@ -2045,7 +2078,16 @@ when implModule:
       # Reset per-frame input for nuigi
       self.beginNuiInputFrame()
       var ev: sdl3.Event
-      while sdl3.pollEvent(ev):
+      var carried = move(self.deferredEvents)
+      self.deferredEvents = @[]
+      var carriedIndex = 0
+      while true:
+        let replaying = carriedIndex < carried.len
+        if replaying:
+          ev = carried[carriedIndex]
+          inc carriedIndex
+        elif not sdl3.pollEvent(ev):
+          break
         if self.ignoreMouse:
           case ev.`type`
           of EVENT_MOUSE_MOTION, EVENT_MOUSE_BUTTON_DOWN, EVENT_MOUSE_BUTTON_UP, EVENT_MOUSE_WHEEL,
@@ -2054,6 +2096,10 @@ when implModule:
           else:
             discard
         inc self.eventCounter
+        if ev.isDeferrable and
+            (self.deferredEvents.len > 0 or self.inputAccum.conflictsWithFrame(ev)):
+          self.deferredEvents.add(ev)
+          continue
         # Feed to nuigi first (handles gamepad + ui input)
         self.accumulateNuiInput(ev)
         case ev.`type`
