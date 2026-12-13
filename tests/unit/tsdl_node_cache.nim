@@ -32,6 +32,82 @@ test "SDL keys map to platform input codes":
   check sdlKeyToInput(SDLK_SLASH) == ord('/')
   check sdlKeyToInput(0.Keycode) == 0
 
+proc recordSdlInput(platform: SdlPlatform, presses, runes: ref seq[int64]) =
+  discard platform.onKeyPress.subscribe proc(event: auto) {.gcsafe, raises: [].} =
+    presses[].add(event.input)
+  discard platform.onRune.subscribe proc(event: auto) {.gcsafe, raises: [].} =
+    runes[].add(event.input)
+
+suite "SDL input event ordering":
+  setup:
+    require sdl3.init(INIT_EVENTS)
+    let platform = SdlPlatform()
+    let presses = new(seq[int64])
+    let runes = new(seq[int64])
+    platform.recordSdlInput(presses, runes)
+
+  teardown:
+    sdl3.quitSubSystem(INIT_EVENTS)
+
+  test "text does not overtake a deferred key":
+    var down, up, key, text: sdl3.Event
+    down.button = MouseButtonEvent(`type`: EVENT_MOUSE_BUTTON_DOWN, button: 1)
+    up.button = MouseButtonEvent(`type`: EVENT_MOUSE_BUTTON_UP, button: 1)
+    key.key = KeyboardEvent(`type`: EVENT_KEY_DOWN, key: SDLK_A)
+    text.text = TextInputEvent(`type`: EVENT_TEXT_INPUT, text: "a")
+    require sdl3.pushEvent(down)
+    require sdl3.pushEvent(up)
+    require sdl3.pushEvent(key)
+    require sdl3.pushEvent(text)
+    discard platform.processEventsSdlPlatform()
+    check presses[].len == 0
+    check runes[].len == 0
+    discard platform.processEventsSdlPlatform()
+    check presses[].len == 0
+    check runes[] == @[ord('a').int64]
+
+  test "pending key waits for text across a frame boundary":
+    var key, down, up, text: sdl3.Event
+    key.key = KeyboardEvent(`type`: EVENT_KEY_DOWN, key: SDLK_A)
+    down.button = MouseButtonEvent(`type`: EVENT_MOUSE_BUTTON_DOWN, button: 1)
+    up.button = MouseButtonEvent(`type`: EVENT_MOUSE_BUTTON_UP, button: 1)
+    text.text = TextInputEvent(`type`: EVENT_TEXT_INPUT, text: "a")
+    require sdl3.pushEvent(key)
+    require sdl3.pushEvent(down)
+    require sdl3.pushEvent(up)
+    require sdl3.pushEvent(text)
+    discard platform.processEventsSdlPlatform()
+    check presses[].len == 0
+    discard platform.processEventsSdlPlatform()
+    check presses[].len == 0
+    check runes[] == @[ord('a').int64]
+
+  test "repeated printable keys produce one rune per event":
+    var key, text, repeated, repeatedText: sdl3.Event
+    key.key = KeyboardEvent(`type`: EVENT_KEY_DOWN, key: SDLK_A)
+    text.text = TextInputEvent(`type`: EVENT_TEXT_INPUT, text: "a")
+    repeated.key = KeyboardEvent(`type`: EVENT_KEY_DOWN, key: SDLK_A, repeat: true)
+    repeatedText.text = TextInputEvent(`type`: EVENT_TEXT_INPUT, text: "a")
+    require sdl3.pushEvent(key)
+    require sdl3.pushEvent(text)
+    require sdl3.pushEvent(repeated)
+    require sdl3.pushEvent(repeatedText)
+    discard platform.processEventsSdlPlatform()
+    check presses[].len == 0
+    check runes[] == @[ord('a').int64]
+    discard platform.processEventsSdlPlatform()
+    check presses[].len == 0
+    check runes[] == @[ord('a').int64, ord('a').int64]
+
+  test "distinct shortcuts still dispatch in order":
+    var first, second: sdl3.Event
+    first.key = KeyboardEvent(`type`: EVENT_KEY_DOWN, key: SDLK_A, `mod`: KMOD_CTRL.Keymod)
+    second.key = KeyboardEvent(`type`: EVENT_KEY_DOWN, key: SDLK_RETURN, `mod`: KMOD_CTRL.Keymod)
+    require sdl3.pushEvent(first)
+    require sdl3.pushEvent(second)
+    discard platform.processEventsSdlPlatform()
+    check presses[] == @[ord('a').int64, INPUT_ENTER.int64]
+
 proc measureSdlCacheText(text: openArray[char], fontId: UiFontId,
     fontSize, maxWidth: float32, textFlags: UiTextFlags): UiTextArrangement {.raises: [].} =
   result.size = nuiMath.vec2(text.len.float32 * 8, 20)

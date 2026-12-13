@@ -2110,7 +2110,9 @@ when implModule:
         if ev.isDeferrable and
             (self.deferredEvents.len > 0 or self.inputAccum.conflictsWithFrame(ev)):
           self.deferredEvents.add(ev)
-          continue
+          # Leave later events in SDL's queue so text stays with its key and
+          # SDL-owned text/drop pointers remain valid until they are handled.
+          break
         # Feed to nuigi first (handles gamepad + ui input)
         self.accumulateNuiInput(ev)
         case ev.`type`
@@ -2230,10 +2232,9 @@ when implModule:
           discard
         else:
           discard
-      # Flush a deferred printable that never produced text and never got a
-      # KEY_UP in this batch (e.g. key still held). Mirrors gui_platform
-      # flushing lastEvent at the end of processEvents.
-      self.dispatchPendingKeyPress()
+      # A conflicting event may have stopped polling before this key's text.
+      if self.deferredEvents.len == 0:
+        self.dispatchPendingKeyPress()
       if self.eventCounter > 0:
         inc self.eventCounter
       return self.eventCounter
