@@ -112,8 +112,18 @@ test("persistence failures remain visible when the loading status changes", asyn
 function persistenceFixture(existingFiles = {}) {
   const files = new Map(Object.entries({
     "/nev-browser-seed/README.md": "original readme",
+    "/nev-browser-seed/example.nim": 'echo "Nev"',
+    "/nev-browser-seed/.git/HEAD": "ref: refs/heads/main\n",
+    "/nev-browser-seed/.git/refs/heads/main": "example commit",
+    "/nev-browser-seed/.git/objects/ab/cdef": new Uint8Array([0, 255, 42]),
     ...existingFiles
   }));
+  const directories = new Set(["/home/web_user"]);
+  for (const path of files.keys()) {
+    for (let parent = path.slice(0, path.lastIndexOf("/")); parent; parent = parent.slice(0, parent.lastIndexOf("/"))) {
+      directories.add(parent);
+    }
+  }
   const pending = [];
   const errors = [];
   let running = 0;
@@ -135,7 +145,16 @@ function persistenceFixture(existingFiles = {}) {
     mount(_type, _options, path) { mount = path; },
     lookupPath() { return { node: root }; },
     syncfs(populate, callback) { idbfs.syncfs({}, populate, callback); },
-    analyzePath(path) { return { exists: files.has(path) }; },
+    analyzePath(path) { return { exists: files.has(path) || directories.has(path) }; },
+    readdir(path) {
+      const prefix = path + "/";
+      return [".", "..", ...new Set([...files.keys(), ...directories]
+        .filter(entry => entry.startsWith(prefix))
+        .map(entry => entry.slice(prefix.length).split("/")[0]))];
+    },
+    stat(path) { return { mode: directories.has(path) ? 1 : 0 }; },
+    isDir(mode) { return mode === 1; },
+    mkdir(path) { directories.add(path); },
     readFile(path) { return files.get(path); },
     writeFile(path, contents) {
       files.set(path, contents);
@@ -163,7 +182,7 @@ function persistenceFixture(existingFiles = {}) {
   };
 }
 
-test("persistent home restores before startup and seeds README only after embedded files initialize", () => {
+test("persistent home restores before startup and seeds the repository only after embedded files initialize", () => {
   const fixture = persistenceFixture();
   assert.equal(fixture.mount, "/home/web_user");
   assert.equal(fixture.dependencies, 1);
@@ -174,6 +193,10 @@ test("persistent home restores before startup and seeds README only after embedd
   assert.equal(fixture.dependencies, 0);
   fixture.context.Module.onRuntimeInitialized();
   assert.equal(fixture.files.get("/home/web_user/README.md"), "original readme");
+  assert.equal(fixture.files.get("/home/web_user/example.nim"), 'echo "Nev"');
+  assert.equal(fixture.files.get("/home/web_user/.git/HEAD"), "ref: refs/heads/main\n");
+  assert.equal(fixture.files.get("/home/web_user/.git/refs/heads/main"), "example commit");
+  assert.deepEqual(fixture.files.get("/home/web_user/.git/objects/ab/cdef"), new Uint8Array([0, 255, 42]));
   assert.equal(fixture.files.get("/home/web_user/.nev-browser-initialized"), "1\n");
   assert.equal(fixture.persisted, 0);
   const initialSave = fixture.pending.shift();
@@ -199,6 +222,8 @@ test("an initialized home does not recreate a deleted README", () => {
   fixture.pending.shift().callback(null);
   fixture.context.Module.onRuntimeInitialized();
   assert.equal(fixture.files.has("/home/web_user/README.md"), false);
+  assert.equal(fixture.files.has("/home/web_user/example.nim"), false);
+  assert.equal(fixture.files.has("/home/web_user/.git/HEAD"), false);
   assert.equal(fixture.running, 1);
   assert.equal(fixture.pending.length, 0);
 });
@@ -214,11 +239,17 @@ test("truncating a restored file preserves a valid, increasing modification time
   assert.equal(fixture.persisted, 1);
 });
 
-test("first initialization does not overwrite an existing README", () => {
-  const fixture = persistenceFixture({ "/home/web_user/README.md": "user content" });
+test("first initialization does not overwrite existing files, including Git metadata", () => {
+  const fixture = persistenceFixture({
+    "/home/web_user/README.md": "user content",
+    "/home/web_user/example.nim": "user example",
+    "/home/web_user/.git/HEAD": "user branch"
+  });
   fixture.pending.shift().callback(null);
   fixture.context.Module.onRuntimeInitialized();
   assert.equal(fixture.files.get("/home/web_user/README.md"), "user content");
+  assert.equal(fixture.files.get("/home/web_user/example.nim"), "user example");
+  assert.equal(fixture.files.get("/home/web_user/.git/HEAD"), "user branch");
   fixture.pending.shift().callback(null);
   assert.equal(fixture.running, 1);
 });

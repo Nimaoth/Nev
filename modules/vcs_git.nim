@@ -564,7 +564,9 @@ when implModule:
       return
 
     let vcs = services.getServiceChecked(VCSService)
-    vcs.detectors["git"] = detectGit
+    # The browser can't spawn git, vcs_libgit2 provides the local repository there.
+    when not defined(emscripten):
+      vcs.detectors["git"] = detectGit
 
     let vfsService = getServiceChecked(VFSService)
     vfsService.vfs.mount("git://", newVFSGit(vcs))

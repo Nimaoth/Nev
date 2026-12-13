@@ -6,6 +6,7 @@ when not defined(useDynlib):
   import "../modules/log.nim"
   import "../modules/lisp.nim"
   import "../modules/config_store.nim"
+  import "../modules/theme.nim"
   import "../modules/vfs_config.nim"
   import "../modules/vfs_local.nim"
   import "../modules/command_service.nim"
@@ -13,24 +14,24 @@ when not defined(useDynlib):
   import "../modules/vfs_service.nim"
   import "../modules/event_service.nim"
   import "../modules/session.nim"
+  import "../modules/sdl_platform/sdl_platform.nim"
   import "../modules/finder.nim"
-  import "../modules/theme.nim"
+  import "../modules/workspace.nim"
+  import "../modules/vcs_libgit2/vcs_libgit2.nim"
+  import "../modules/input_handler/input_handler.nim"
   import "../modules/wasm_engine.nim"
   import "../modules/treesitter/treesitter.nim"
-  import "../modules/move_database.nim"
-  import "../modules/move_component.nim"
-  import "../modules/input_handler/input_handler.nim"
   import "../modules/text_component.nim"
-  import "../modules/text_editor_component.nim"
-  import "../modules/open_editor_previewer.nim"
-  import "../modules/status_line.nim"
-  import "../modules/workspace.nim"
-  import "../modules/layout/layout.nim"
-  import "../modules/sdl_platform/sdl_platform.nim"
   import "../modules/language_server_list.nim"
   import "../modules/language_server_component.nim"
   import "../modules/language_component.nim"
   import "../modules/language_server_document_completion.nim"
+  import "../modules/move_database.nim"
+  import "../modules/move_component.nim"
+  import "../modules/text_editor_component.nim"
+  import "../modules/open_editor_previewer.nim"
+  import "../modules/status_line.nim"
+  import "../modules/layout/layout.nim"
   import "../modules/command_component.nim"
   import "../modules/undo_tree.nim"
   import "../modules/hover_component.nim"
@@ -97,6 +98,7 @@ proc initModules*() =
   when declared(init_module_log): init_module_log()
   when declared(init_module_lisp): init_module_lisp()
   when declared(init_module_config_store): init_module_config_store()
+  when declared(init_module_theme): init_module_theme()
   when declared(init_module_vfs_config): init_module_vfs_config()
   when declared(init_module_vfs_local): init_module_vfs_local()
   when declared(init_module_command_service): init_module_command_service()
@@ -104,24 +106,24 @@ proc initModules*() =
   when declared(init_module_vfs_service): init_module_vfs_service()
   when declared(init_module_event_service): init_module_event_service()
   when declared(init_module_session): init_module_session()
+  when declared(init_module_sdl_platform): init_module_sdl_platform()
   when declared(init_module_finder): init_module_finder()
-  when declared(init_module_theme): init_module_theme()
+  when declared(init_module_workspace): init_module_workspace()
+  when declared(init_module_vcs_libgit2): init_module_vcs_libgit2()
+  when declared(init_module_input_handler): init_module_input_handler()
   when declared(init_module_wasm_engine): init_module_wasm_engine()
   when declared(init_module_treesitter): init_module_treesitter()
-  when declared(init_module_move_database): init_module_move_database()
-  when declared(init_module_move_component): init_module_move_component()
-  when declared(init_module_input_handler): init_module_input_handler()
   when declared(init_module_text_component): init_module_text_component()
-  when declared(init_module_text_editor_component): init_module_text_editor_component()
-  when declared(init_module_open_editor_previewer): init_module_open_editor_previewer()
-  when declared(init_module_status_line): init_module_status_line()
-  when declared(init_module_workspace): init_module_workspace()
-  when declared(init_module_layout): init_module_layout()
-  when declared(init_module_sdl_platform): init_module_sdl_platform()
   when declared(init_module_language_server_list): init_module_language_server_list()
   when declared(init_module_language_server_component): init_module_language_server_component()
   when declared(init_module_language_component): init_module_language_component()
   when declared(init_module_language_server_document_completion): init_module_language_server_document_completion()
+  when declared(init_module_move_database): init_module_move_database()
+  when declared(init_module_move_component): init_module_move_component()
+  when declared(init_module_text_editor_component): init_module_text_editor_component()
+  when declared(init_module_open_editor_previewer): init_module_open_editor_previewer()
+  when declared(init_module_status_line): init_module_status_line()
+  when declared(init_module_layout): init_module_layout()
   when declared(init_module_command_component): init_module_command_component()
   when declared(init_module_undo_tree): init_module_undo_tree()
   when declared(init_module_hover_component): init_module_hover_component()
@@ -246,24 +248,24 @@ proc shutdownModules*() =
   when declared(shutdown_module_hover_component): shutdown_module_hover_component()
   when declared(shutdown_module_undo_tree): shutdown_module_undo_tree()
   when declared(shutdown_module_command_component): shutdown_module_command_component()
+  when declared(shutdown_module_layout): shutdown_module_layout()
+  when declared(shutdown_module_status_line): shutdown_module_status_line()
+  when declared(shutdown_module_open_editor_previewer): shutdown_module_open_editor_previewer()
+  when declared(shutdown_module_text_editor_component): shutdown_module_text_editor_component()
+  when declared(shutdown_module_move_component): shutdown_module_move_component()
+  when declared(shutdown_module_move_database): shutdown_module_move_database()
   when declared(shutdown_module_language_server_document_completion): shutdown_module_language_server_document_completion()
   when declared(shutdown_module_language_component): shutdown_module_language_component()
   when declared(shutdown_module_language_server_component): shutdown_module_language_server_component()
   when declared(shutdown_module_language_server_list): shutdown_module_language_server_list()
-  when declared(shutdown_module_sdl_platform): shutdown_module_sdl_platform()
-  when declared(shutdown_module_layout): shutdown_module_layout()
-  when declared(shutdown_module_workspace): shutdown_module_workspace()
-  when declared(shutdown_module_status_line): shutdown_module_status_line()
-  when declared(shutdown_module_open_editor_previewer): shutdown_module_open_editor_previewer()
-  when declared(shutdown_module_text_editor_component): shutdown_module_text_editor_component()
   when declared(shutdown_module_text_component): shutdown_module_text_component()
-  when declared(shutdown_module_input_handler): shutdown_module_input_handler()
-  when declared(shutdown_module_move_component): shutdown_module_move_component()
-  when declared(shutdown_module_move_database): shutdown_module_move_database()
   when declared(shutdown_module_treesitter): shutdown_module_treesitter()
   when declared(shutdown_module_wasm_engine): shutdown_module_wasm_engine()
-  when declared(shutdown_module_theme): shutdown_module_theme()
+  when declared(shutdown_module_input_handler): shutdown_module_input_handler()
+  when declared(shutdown_module_vcs_libgit2): shutdown_module_vcs_libgit2()
+  when declared(shutdown_module_workspace): shutdown_module_workspace()
   when declared(shutdown_module_finder): shutdown_module_finder()
+  when declared(shutdown_module_sdl_platform): shutdown_module_sdl_platform()
   when declared(shutdown_module_session): shutdown_module_session()
   when declared(shutdown_module_event_service): shutdown_module_event_service()
   when declared(shutdown_module_vfs_service): shutdown_module_vfs_service()
@@ -271,6 +273,7 @@ proc shutdownModules*() =
   when declared(shutdown_module_command_service): shutdown_module_command_service()
   when declared(shutdown_module_vfs_local): shutdown_module_vfs_local()
   when declared(shutdown_module_vfs_config): shutdown_module_vfs_config()
+  when declared(shutdown_module_theme): shutdown_module_theme()
   when declared(shutdown_module_config_store): shutdown_module_config_store()
   when declared(shutdown_module_lisp): shutdown_module_lisp()
   when declared(shutdown_module_log): shutdown_module_log()
@@ -279,6 +282,7 @@ proc loadModulesDynamically*(loadModule: proc(name: string) {.raises: [].}) =
   loadModule("log")
   loadModule("lisp")
   loadModule("config_store")
+  loadModule("theme")
   loadModule("vfs_config")
   loadModule("vfs_local")
   loadModule("command_service")
@@ -286,24 +290,24 @@ proc loadModulesDynamically*(loadModule: proc(name: string) {.raises: [].}) =
   loadModule("vfs_service")
   loadModule("event_service")
   loadModule("session")
+  loadModule("sdl_platform")
   loadModule("finder")
-  loadModule("theme")
+  loadModule("workspace")
+  loadModule("vcs_libgit2")
+  loadModule("input_handler")
   loadModule("wasm_engine")
   loadModule("treesitter")
-  loadModule("move_database")
-  loadModule("move_component")
-  loadModule("input_handler")
   loadModule("text_component")
-  loadModule("text_editor_component")
-  loadModule("open_editor_previewer")
-  loadModule("status_line")
-  loadModule("workspace")
-  loadModule("layout")
-  loadModule("sdl_platform")
   loadModule("language_server_list")
   loadModule("language_server_component")
   loadModule("language_component")
   loadModule("language_server_document_completion")
+  loadModule("move_database")
+  loadModule("move_component")
+  loadModule("text_editor_component")
+  loadModule("open_editor_previewer")
+  loadModule("status_line")
+  loadModule("layout")
   loadModule("command_component")
   loadModule("undo_tree")
   loadModule("hover_component")

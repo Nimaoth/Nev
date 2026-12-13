@@ -1,13 +1,26 @@
 if (!ENVIRONMENT_IS_PTHREAD) {
   const home = "/home/web_user";
   const marker = home + "/.nev-browser-initialized";
-  const readme = home + "/README.md";
-  const seed = "/nev-browser-seed/README.md";
+  const seed = "/nev-browser-seed";
   const dependency = "nev-home-restore";
   let initializing = true;
 
   function fail(error) {
     abort("Could not initialize browser file storage: " + error);
+  }
+
+  function copySeed(source, destination) {
+    for (const name of FS.readdir(source)) {
+      if (name === "." || name === "..") continue;
+      const sourcePath = source + "/" + name;
+      const destinationPath = destination + "/" + name;
+      if (FS.isDir(FS.stat(sourcePath).mode)) {
+        if (!FS.analyzePath(destinationPath).exists) FS.mkdir(destinationPath);
+        copySeed(sourcePath, destinationPath);
+      } else if (!FS.analyzePath(destinationPath).exists) {
+        FS.writeFile(destinationPath, FS.readFile(sourcePath));
+      }
+    }
   }
 
   Module.noInitialRun = true;
@@ -67,9 +80,7 @@ if (!ENVIRONMENT_IS_PTHREAD) {
         callMain();
         return;
       }
-      if (!FS.analyzePath(readme).exists) {
-        FS.writeFile(readme, FS.readFile(seed));
-      }
+      copySeed(seed, home);
       FS.writeFile(marker, "1\n");
       FS.syncfs(false, function (error) {
         if (error) {

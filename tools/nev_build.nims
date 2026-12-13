@@ -587,6 +587,8 @@ proc wasmCompilerArgs(): string =
     " -d:enableTerminal=false -d:sdlPlatform -d:freetypeStatic -d:sdl3" & pathArgs
 
 const wasmSdlDir = "nimcache" / "nuigi-wasm-pthreads"
+const libgit2Version = "v1.9.7"
+const wasmGitDir = "nimcache" / ("libgit2-wasm-" & libgit2Version)
 const coiServiceWorkerCommit = "7b1d2a092d0d2dd2b7270b6f12f13605de26f214"
 
 proc downloadCoiServiceWorker() =
@@ -620,19 +622,90 @@ proc buildWasmSdl() =
     " -DCMAKE_C_FLAGS=-pthread -DCMAKE_CXX_FLAGS=-pthread -DCMAKE_EXE_LINKER_FLAGS=-pthread"
   exec "cmake --build " & wasmSdlDir.quoteShell & " --parallel 4"
 
+proc buildWasmGit() =
+  let sourceDir = depsDir / "libgit2"
+  if not dirExists(sourceDir):
+    mkDir depsDir
+    exec "git clone --depth 1 --branch " & libgit2Version &
+      " https://github.com/libgit2/libgit2 " & sourceDir.quoteShell
+  let emcmake = when defined(windows): "emcmake.bat" else: "emcmake"
+  exec emcmake & " cmake -S " & sourceDir.quoteShell & " -B " & wasmGitDir.quoteShell &
+    " -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF" &
+    " -DBUILD_TESTS=OFF -DBUILD_CLI=OFF -DBUILD_EXAMPLES=OFF" &
+    " -DUSE_HTTPS=OFF -DUSE_SSH=OFF -DUSE_GSSAPI=OFF -DUSE_NTLMCLIENT=OFF" &
+    " -DUSE_BUNDLED_ZLIB=ON -DREGEX_BACKEND=builtin -DUSE_THREADS=ON" &
+    " -DCMAKE_C_FLAGS=-pthread -DCMAKE_EXE_LINKER_FLAGS=-pthread"
+  exec "cmake --build " & wasmGitDir.quoteShell & " --parallel 4"
+  if not fileExists(wasmGitDir / "libgit2.a"):
+    echo "[ERROR] libgit2 WASM archive not found at ", wasmGitDir / "libgit2.a"
+    quit 1
+
+proc prepareWasmRepository(): string =
+  result = "build" / "browser-seed"
+  if dirExists(result):
+    exec "git -C " & result.quoteShell & " --git-dir=.git rev-parse --verify HEAD"
+    return
+
+  let staging = result & "-staging"
+  if dirExists(staging):
+    echo "[ERROR] Incomplete browser seed repository at ", staging, ". Remove it before rebuilding."
+    quit 1
+  mkDir staging
+  try:
+    cpFile "README.md", staging / "README.md"
+    writeFile(staging / "example.nim", "proc greet(name: string): string =\n  \"Hello, \" & name\n\necho greet(\"world\")\n")
+    exec "git init --initial-branch=main --template= " & staging.quoteShell
+    let git = "git -C " & staging.quoteShell &
+      " -c user.name=\"Nev Example\" -c user.email=example@nev.invalid" &
+      " -c commit.gpgsign=false -c core.hooksPath= -c core.autocrlf=false"
+    let trailer = ""
+    exec git & " add README.md example.nim"
+    exec git & " commit -m \"Initial example repository\"" & trailer
+    writeFile(staging / "example.nim", "proc greet(name: string): string =\n  \"Hello, \" & name & \"!\"\n\necho greet(\"Nev\")\n")
+    exec git & " add example.nim"
+    exec git & " commit -m \"Update example greeting\"" & trailer
+    mvDir staging, result
+  finally:
+    if dirExists(staging):
+      rmDir staging
+
+proc wasmRepositoryEmbedArgs(): string =
+  mkDir "build"
+  let seedDir = prepareWasmRepository()
+  when defined(windows):
+    # Emscripten's file packager skips directories with the Windows hidden attribute.
+    exec "attrib -H " & (seedDir / ".git").quoteShell
+  " --embed-file " & (seedDir.replace('\\', '/') & "@/nev-browser-seed").quoteShell
+
+proc testWasmGit() =
+  buildWasmGit()
+  let embedArgs = wasmRepositoryEmbedArgs()
+  let emcc = when defined(windows): "emcc.bat" else: "emcc"
+  let output = wasmGitDir / "test-libgit2.js"
+  exec emcc & " " & ("tools" / "test_libgit2_wasm.c").quoteShell &
+    " " & ("-I" & (depsDir / "libgit2" / "include")).quoteShell &
+    " " & (wasmGitDir / "libgit2.a").quoteShell &
+    " -pthread -sENVIRONMENT=node -sEXIT_RUNTIME=1 -sSTACK_SIZE=1048576" & embedArgs &
+    " -o " & output.quoteShell
+  exec "node " & output.quoteShell
+
 proc buildNevWasm(release = false) =
   requireNuigi()
   mkDir "build"
   if not fileExists(wasmSdlDir / "libSDL3.a"):
     echo "[ERROR] Threaded SDL3 WASM archive not found. Run nuigi-deps-wasm first."
     quit 1
-  let compileArgs = if release: " --opt:size --debuginfo:off --passC:-g0" else: ""
+  buildWasmGit()
+  let embedArgs = wasmRepositoryEmbedArgs()
+  let gitArgs = " " & ("--passC:-I" & (depsDir / "libgit2" / "include").absolutePath).quoteShell &
+    " " & ("--passL:" & (wasmGitDir / "libgit2.a").absolutePath).quoteShell
+  let compileArgs = (if release: " --opt:size --debuginfo:off --passC:-g0" else: "") & gitArgs
   let linkMode = if release: "-Oz -g0" else: "-g -gsource-map"
   let cacheDir = if release: "nimcache/nev-wasm-release" else: "nimcache/nev-wasm"
   let linkArgs = " " & ("--passL:-L" & wasmSdlDir.absolutePath).quoteShell & " --passL:-lSDL3" &
-    " " & ("--passL:-pthread -sPTHREAD_POOL_SIZE=3 -sSTANDALONE_WASM=0 -sERROR_ON_UNDEFINED_SYMBOLS=0 " &
+    " " & ("--passL:-pthread -sPTHREAD_POOL_SIZE=3 -sSTANDALONE_WASM=0 -sERROR_ON_UNDEFINED_SYMBOLS=0 -sSTACK_SIZE=1048576 " &
       linkMode & " -lidbfs.js --pre-js assets/browser_persistence.js" &
-      " --embed-file README.md@/nev-browser-seed/README.md" &
+      embedArgs &
       " -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=134217728 -sMAXIMUM_MEMORY=4294967296 -obuild/nev.js").quoteShell
   exec wasmCompilerArgs() & compileArgs & " -o:build/nev.js --nimcache:" & cacheDir &
     linkArgs & " src/browser_main.nim"
@@ -724,6 +797,8 @@ for kind, key, val in optParser.getopt():
       echo """Nev build commands (run from the repository root):
   nuigi-deps-static  Build and stage Nuigi's static SDL3 and FreeType archives.
   nuigi-deps-wasm    Build Nuigi's SDL3 for WASM with pthread support.
+  libgit2-wasm       Clone libgit2 if absent and build a local-only WASM static library.
+  test-libgit2-wasm  Build libgit2 and test reading the embedded example repository.
   update-nuigi       Pin Nuigi to the local checkout's HEAD in nev.nimble and atlas.lock.
   build-static      Build nev-static using those archives, without HarfBuzz/FriBidi.
   build-static-incremental  Build static Nev with Nim's experimental incremental compiler.
@@ -827,6 +902,12 @@ while i < cmds.len:
 
   of "nuigi-deps-wasm":
     buildWasmSdl()
+
+  of "libgit2-wasm":
+    buildWasmGit()
+
+  of "test-libgit2-wasm":
+    testWasmGit()
 
   of "modules":
     buildModules(false)
