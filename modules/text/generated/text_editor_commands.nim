@@ -428,6 +428,17 @@ proc closeDiffWrapper(args: string): string {.gcsafe.} =
     except CatchableError:
       return "Failed to execute command text.close-diff: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()
 
+proc setDiffEditorActiveWrapper(args: string): string {.gcsafe.} =
+  ## Whether the old side (true) or the current side (false) of the diff view should receive input
+  {.gcsafe.}:
+    try:
+      let args {.used.} = args.parseJsonexArgs()
+      setDiffEditorActive(getArg[text_editor.TextDocumentEditor](args.unnamed, args.named, 0, "self"),
+        getArg[bool](args.unnamed, args.named, 1, "active", true))
+      return ""
+    except CatchableError:
+      return "Failed to execute command text.set-diff-editor-active: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()
+
 proc rerenderWrapper(args: string): string {.gcsafe.} =
   {.gcsafe.}:
     try:
@@ -1161,6 +1172,9 @@ proc registerCommands(commands: CommandService) =
     namespace: namespace, name: "add-cursor-above", execute: addCursorAboveWrapper, active: true,))
   discard commands.registerCommand(command_service.Command(
     namespace: namespace, name: "close-diff", execute: closeDiffWrapper, active: true,))
+  discard commands.registerCommand(command_service.Command(
+    namespace: namespace, name: "set-diff-editor-active", execute: setDiffEditorActiveWrapper, active: true,
+    description: """Whether the old side (true) or the current side (false) of the diff view should receive input""",))
   discard commands.registerCommand(command_service.Command(
     namespace: namespace, name: "rerender", execute: rerenderWrapper, active: true,))
   discard commands.registerCommand(command_service.Command(

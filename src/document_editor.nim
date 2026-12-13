@@ -47,6 +47,7 @@ type
     handleActionImpl*: proc(self: DocumentEditor, action: string, arg: string, record: bool): Option[JsonNode] {.gcsafe, raises: [].}
     setDocumentImpl*: proc(self: DocumentEditor, document: Document) {.gcsafe, raises: [].}
     getEventHandlersImpl*: proc(self: DocumentEditor, inject: Table[string, EventHandler]): seq[EventHandler] {.gcsafe, raises: [].}
+    getActiveSubEditorImpl*: proc(self: DocumentEditor): DocumentEditor {.gcsafe, raises: [].}
     handleActivateImpl*: proc(self: DocumentEditor) {.gcsafe, raises: [].}
     handleDeactivateImpl*: proc(self: DocumentEditor) {.gcsafe, raises: [].}
     getMemoryStatsImpl*: proc(self: DocumentEditor): JsonNode {.gcsafe, raises: [].}
@@ -132,6 +133,13 @@ proc getEventHandlers*(self: DocumentEditor, inject: Table[string, EventHandler]
   if self.getEventHandlersImpl != nil:
     return self.getEventHandlersImpl(self, inject)
   return newSeq[EventHandler]()
+
+proc getActiveSubEditor*(self: DocumentEditor): DocumentEditor {.inline.} =
+  ## The editor which receives input. Editors composed of multiple editors
+  ## (e.g. diffs) return the active child, all others return themselves.
+  if self.getActiveSubEditorImpl != nil:
+    return self.getActiveSubEditorImpl(self)
+  return self
 
 proc handleActivate*(self: DocumentEditor) =
   if self.handleActivateImpl != nil:

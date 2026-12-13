@@ -32,6 +32,7 @@ type HorizontalTextFixture = object
   builder: UiBuilder
   editor: TextDocumentEditor
   storage: TextDocumentEditorNuiStorage
+  diffStorage: TextDocumentEditorNuiStorage
   highlightNodeIndex: int
 
 proc newHorizontalTextFixture(content: string): HorizontalTextFixture =
@@ -49,6 +50,52 @@ proc newHorizontalTextFixture(content: string): HorizontalTextFixture =
   result.editor.decorations = newDecorationComponent(displayMap)
   result.editor.config.setTextWrapLines(false)
 
+proc buildTestPane(fixture: var HorizontalTextFixture, editor: TextDocumentEditor,
+    isDiffSide, fitContentY: bool, heightHint: float32, restoreAnchor,
+    consumeVerticalRequest: bool, leader: UiAnchoredVirtualListStorage
+    ): TextDocumentEditorNuiStorage =
+  var b = fixture.builder.addr
+  b[].nodeStorageParent()
+  let rootIndex = b[].currentNodeIndex
+  let storage = b[].getOrCreateTextEditorNuiStorage(b[].currentNode)
+  storage.editor = editor
+  if not storage.arena.isValid:
+    storage.arena = initArena()
+  storage.lineHeight = 20
+  storage.charWidth = 10
+  storage.itemHeightHint = heightHint
+  storage.lineNumbers = LineNumbers.None
+  storage.cursorDisplayLine = -1
+  storage.whitespaceChar = "."
+  storage.chunkIndex.setLen(0)
+  createNuiIter(editor, storage, b[])
+  storage.renderDiff = fixture.editor.diffEditor != nil and fixture.editor.diffChanges.isSome
+  storage.isDiffSide = isDiffSide
+  b[].node("horizontal-text-body"):
+    discard b[].fillX()
+    if fitContentY:
+      discard b[].fitY()
+    else:
+      discard b[].fillY()
+    discard b[].buildTextLinesListNui(rootIndex,
+      editor.nuiDisplayLineCount(storage.renderDiff), fitContentY, leader)
+    if restoreAnchor and leader == nil:
+      editor.restoreScrollAnchorNui(storage)
+      storage.cacheTextTrailingSpaceHeight(100)
+    if consumeVerticalRequest and leader == nil:
+      let tec = editor.textEditorComponent
+      if tec.nuiPendingScrollTo.isSome:
+        let request = tec.nuiPendingScrollTo.get
+        let row = editor.displayMap.toDisplayPoint(request.point).row.int
+        if storage.listStorage.scrollToItem(row, storage.listStorage.viewportHeight,
+            7.5, request.center, request.centerOffscreen, rangeHeight = storage.lineHeight):
+          tec.nuiPendingScrollTo = none(tuple[point: Point, center: bool, centerOffscreen: bool, snap: bool])
+  if leader == nil:
+    b[].node("horizontal-text-highlights"):
+      fixture.highlightNodeIndex = b[].currentNodeIndex
+      discard b[].noHover().deferBuild(buildTextHighlightsNui, rootIndex)
+  return storage
+
 proc renderFrame(fixture: var HorizontalTextFixture, fitContentY = false,
     heightHint = 20.0'f32, restoreAnchor = false, consumeVerticalRequest = false,
     input = default(UiInputSnapshot)) =
@@ -60,48 +107,24 @@ proc renderFrame(fixture: var HorizontalTextFixture, fitContentY = false,
       discard b[].fitY()
     else:
       discard b[].height(100)
-    b[].nodeStorageParent()
-    let rootIndex = b[].currentNodeIndex
-    let storage = b[].getOrCreateTextEditorNuiStorage(b[].currentNode)
-    fixture.storage = storage
-    storage.editor = fixture.editor
-    if not storage.arena.isValid:
-      storage.arena = initArena()
-    storage.lineHeight = 20
-    storage.charWidth = 10
-    storage.itemHeightHint = heightHint
-    storage.lineNumbers = LineNumbers.None
-    storage.cursorDisplayLine = -1
-    storage.whitespaceChar = "."
-    storage.chunkIndex.setLen(0)
-    createNuiIter(fixture.editor, storage, b[])
-    storage.renderDiff = fixture.editor.diffDocument != nil and fixture.editor.diffChanges.isSome
-    if storage.renderDiff:
-      storage.diffSplitWidth = 100
-      createNuiDiffIter(fixture.editor, storage, b[])
-    b[].node("horizontal-text-body"):
-      discard b[].fillX()
-      if fitContentY:
-        discard b[].fitY()
-      else:
-        discard b[].fillY()
-      discard b[].buildTextLinesListNui(rootIndex, fixture.editor.numDisplayLines, fitContentY)
-      if restoreAnchor:
-        fixture.editor.restoreScrollAnchorNui(storage)
-        storage.cacheTextTrailingSpaceHeight(100)
-      if consumeVerticalRequest:
-        let tec = fixture.editor.textEditorComponent
-        if tec.nuiPendingScrollTo.isSome:
-          let request = tec.nuiPendingScrollTo.get
-          let row = fixture.editor.displayMap.toDisplayPoint(request.point).row.int
-          if storage.listStorage.scrollToItem(row, storage.listStorage.viewportHeight,
-              7.5, request.center, request.centerOffscreen, rangeHeight = storage.lineHeight):
-            tec.nuiPendingScrollTo = none(tuple[point: Point, center: bool, centerOffscreen: bool, snap: bool])
-    b[].node("horizontal-text-highlights"):
-      fixture.highlightNodeIndex = b[].currentNodeIndex
-      discard b[].noHover().deferBuild(buildTextHighlightsNui, rootIndex)
+    if fixture.editor.diffEditor != nil and fixture.editor.diffChanges.isSome:
+      b[].node("text-current-pane"):
+        discard b[].anchorsX(0.5, 1).finishAnchors()
+        if fitContentY: discard b[].fitY()
+        else: discard b[].fillY()
+        fixture.storage = fixture.buildTestPane(fixture.editor, false, fitContentY,
+          heightHint, restoreAnchor, consumeVerticalRequest, nil)
+      b[].node("text-diff-pane"):
+        discard b[].anchorsX(0, 0.5).finishAnchors()
+        if fitContentY: discard b[].fitY()
+        else: discard b[].fillY()
+        fixture.diffStorage = fixture.buildTestPane(fixture.editor.diffEditor, true,
+          fitContentY, heightHint, restoreAnchor, consumeVerticalRequest,
+          fixture.storage.listStorage)
+    else:
+      fixture.storage = fixture.buildTestPane(fixture.editor, false, fitContentY,
+        heightHint, restoreAnchor, consumeVerticalRequest, nil)
   b[].endUiFrame(buildRenderCommands = false)
-
 proc addHeightOverlay(fixture: var HorizontalTextFixture, overlayHeight: ref float32,
     row = 7, location = overlay_map.OverlayRenderLocation.Below) =
   let renderId = fixture.editor.decorations.addCustomRenderer(
@@ -127,15 +150,24 @@ proc addHeightOverlay(fixture: var HorizontalTextFixture, overlayHeight: ref flo
 proc enableDiff(fixture: var HorizontalTextFixture, content: string) =
   let document = TextDocument(isInitialized: true, textComponent: newTextComponent())
   document.textComponent.buffer = initBuffer(content = content)
-  fixture.editor.diffDocument = document
-  fixture.editor.diffDisplayMap = DisplayMap.new()
-  fixture.editor.diffDisplayMap.setBuffer(document.buffer.snapshot.clone())
+  let displayMap = DisplayMap.new()
+  displayMap.setBuffer(document.buffer.snapshot.clone())
+  let diffEditor = TextDocumentEditor(document: document, displayMap: displayMap,
+    platform: Platform(supportsThinCursor: true),
+    config: ConfigStore.new("horizontal-diff-test", "", nil, newJexObject()),
+    textEditorComponent: newTextEditorComponent(document),
+    diffParent: fixture.editor)
+  diffEditor.textEditorComponent.displayMap = displayMap
+  diffEditor.addComponent(diffEditor.textEditorComponent)
+  diffEditor.decorations = newDecorationComponent(displayMap)
+  diffEditor.config.setTextWrapLines(false)
+  fixture.editor.diffEditor = diffEditor
   fixture.editor.diffChanges = newSeq[LineMapping]().some
 
 proc checkDiffLists(fixture: var HorizontalTextFixture) =
   let storage = fixture.storage
   let current = storage.listStorage
-  let old = storage.diffListStorage
+  let old = fixture.diffStorage.listStorage
   check current != old
   check current.scrollOffsetY == old.scrollOffsetY
   check current.scrollOffsetX == old.scrollOffsetX
@@ -143,7 +175,7 @@ proc checkDiffLists(fixture: var HorizontalTextFixture) =
   check current.viewportHeight == old.viewportHeight
   check current.maxItemWidth == old.maxItemWidth
   let currentViewport = fixture.builder.firstChildIndex(storage.textListNodeIndex)
-  let oldViewport = fixture.builder.firstChildIndex(storage.diffListNodeIndex)
+  let oldViewport = fixture.builder.firstChildIndex(fixture.diffStorage.textListNodeIndex)
   var currentRows: seq[int]
   var oldRows: seq[int]
   for row in fixture.builder.children(currentViewport): currentRows.add row
@@ -327,7 +359,7 @@ suite "Text horizontal scrolling":
     fixture.renderFrame()
     check fixture.storage.listStorage.viewportWidth == 90
     let highlights = fixture.builder.frame.nodes[fixture.highlightNodeIndex]
-    check highlights.pos.x == 100
+    check highlights.pos.x == 0
     check highlights.size.x == 90
     check highlights.size.y == 90
     for x in [25.0'f32, 125.0'f32]:
@@ -369,7 +401,7 @@ suite "Text horizontal scrolling":
     fixture.renderFrame()
     for useOld in [false, true]:
       for horizontal in [false, true]:
-        let list = if useOld: fixture.storage.diffListStorage else: fixture.storage.listStorage
+        let list = if useOld: fixture.diffStorage.listStorage else: fixture.storage.listStorage
         let track = if horizontal: list.horizontalScrollbarTrackIndex else: list.scrollbarTrackIndex
         let thumb = if horizontal: list.horizontalScrollbarThumbIndex else: list.scrollbarThumbIndex
         let thumbNode = fixture.builder.frame.nodes[thumb]
@@ -883,19 +915,15 @@ suite "Text horizontal scrolling":
     check anchor.found
     check anchor.cx == 188
 
-  test "diff cursor requests include the right pane offset":
+  test "diff cursor requests scroll the current pane by its own viewport":
     var fixture = newHorizontalTextFixture("x".repeat(100))
-    fixture.editor.diffDocument = fixture.editor.document
-    fixture.editor.diffDisplayMap = DisplayMap.new()
-    fixture.editor.diffDisplayMap.setBuffer(fixture.editor.document.buffer.snapshot.clone())
-    fixture.editor.diffChanges = newSeq[LineMapping]().some
+    fixture.enableDiff("x".repeat(100))
     fixture.editor.textEditorComponent.requestNuiScrollTo(point(0, 60))
     fixture.renderFrame()
     check fixture.storage.listStorage.scrollOffsetX == 512
-    let anchor = fixture.builder.nuiPopupAnchor(fixture.storage, point(0, 60),
-      fixture.storage.diffSplitWidth)
+    let anchor = fixture.builder.nuiPopupAnchor(fixture.storage, point(0, 60), 0.0'f32)
     check anchor.found
-    check anchor.cx == 188
+    check anchor.cx == 88
 
   test "first fit frame resolves cursor requests using the full viewport":
     var fixture = newHorizontalTextFixture("x".repeat(20))

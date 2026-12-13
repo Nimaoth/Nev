@@ -344,9 +344,6 @@ proc frame(fixture: var MouseSelectionFixture, input: UiInputSnapshot,
     fixture.storage = storage
     b[].node("mouse-test-list"):
       discard b[].fillX().fillY()
-      if storage.renderDiff:
-        discard b[].fillX(false).position(storage.diffSplitWidth, 0)
-          .width(200 - storage.diffSplitWidth)
       storage.textListNodeIndex = b[].currentNodeIndex
       for row, text in ["abc", "xyz"]:
         b[].node(row.uint64):
@@ -362,7 +359,7 @@ proc frame(fixture: var MouseSelectionFixture, input: UiInputSnapshot,
         storage.listStorage = UiAnchoredVirtualListStorage(
           scrollbarTrackIndex: b[].currentNodeIndex,
           horizontalScrollbarTrackIndex: -1, horizontalScrollbarThumbIndex: -1,
-          viewportWidth: if storage.renderDiff: 100 else: 200, viewportHeight: 100)
+          viewportWidth: 200, viewportHeight: 100)
     b[].node("mouse-test-input"):
       discard b[].noHover().deferBuild(buildTextMouseSelectionNui, rootIndex)
     if renderCursor:
@@ -556,22 +553,19 @@ suite "Text mouse selection gestures":
     fixture.builder.flushNextFrameActions()
     check not fixture.storage.mouseSelecting
 
-  test "read-only diff pane does not start text selection":
+  test "clicking the old diff side selects text and makes it the active diff editor":
     var fixture = newMouseSelectionFixture()
+    let main = TextDocumentEditor(layout: LayoutServiceImpl(), diffEditor: fixture.editor)
+    fixture.editor.diffParent = main
     fixture.frame(UiInputSnapshot(mouse: nuiMath.vec2(15, 10)))
     fixture.storage.renderDiff = true
-    fixture.storage.diffSplitWidth = 100
+    fixture.storage.isDiffSide = true
     fixture.frame(UiInputSnapshot(mouse: nuiMath.vec2(15, 10),
       mousePressed: {MouseLeft}, mouseDown: {MouseLeft}))
     fixture.builder.flushNextFrameActions()
-    check not fixture.storage.mouseSelecting
-    check fixture.commands[].len == 0
-    fixture.frame(UiInputSnapshot(mouse: nuiMath.vec2(115, 10)))
-    fixture.frame(UiInputSnapshot(mouse: nuiMath.vec2(115, 10),
-      mousePressed: {MouseLeft}, mouseDown: {MouseLeft}))
-    fixture.builder.flushNextFrameActions()
     check fixture.storage.mouseSelecting
-    check fixture.commands[].len == 1
+    check fixture.editor.selection == (0, 1).toSelection
+    check main.diffEditorActive
 
   test "queued click does not apply after switching documents":
     var fixture = newMouseSelectionFixture()

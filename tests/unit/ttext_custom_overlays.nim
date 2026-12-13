@@ -73,34 +73,18 @@ proc addInlineTestOverlay(fixture: var OverlayFixture, column: int, height: floa
     renderId = rendererId.int64, location = overlay_map.OverlayRenderLocation.Inline)
   overlays.onUpdated.invoke((overlays, oldSnapshot, patch, @[overlayId]))
 
-proc render(fixture: var OverlayFixture, renderDiff = false) =
+proc render(fixture: var OverlayFixture) =
   fixture.storage.chunkIndex.setLen(0)
   createNuiIter(fixture.editor, fixture.storage, fixture.builder)
   fixture.storage.textIter.seekLine(0)
   discard fixture.storage.textIter.next()
-  if renderDiff:
-    createNuiDiffIter(fixture.editor, fixture.storage, fixture.builder)
   discard fixture.builder.beginUiFrame(200, 200)
   fixture.builder.node:
     discard fixture.builder.size(200, 200)
     var lineHeight = 20.0'f32
-    if renderDiff:
-      fixture.builder.nodeStorage(fixture.builder.currentNode, fixture.storage)
-      let root = fixture.builder.currentNodeIndex
-      fixture.builder.layoutHorizontal:
-        discard fixture.builder.fillX().fitY()
-        fixture.builder.node:
-          discard fixture.builder.width(100).fitY()
-          fixture.builder.buildTextDiffLineNui(0, root)
-        fixture.builder.node:
-          discard fixture.builder.width(100).fitY()
-          fixture.builder.buildInteractiveTextLineNui(
-            0, fixture.storage, fixture.editor, lineHeight)
-      fixture.rowIndex = fixture.builder.firstChildIndex(root)
-    else:
-      fixture.builder.buildInteractiveTextLineNui(
-        0, fixture.storage, fixture.editor, lineHeight)
-      fixture.rowIndex = fixture.builder.lastNodeIndex
+    fixture.builder.buildInteractiveTextLineNui(
+      0, fixture.storage, fixture.editor, lineHeight)
+    fixture.rowIndex = fixture.builder.lastNodeIndex
   fixture.builder.endUiFrame(buildRenderCommands = false)
 
 suite "Text custom overlay collection and ordering":
@@ -165,32 +149,6 @@ suite "Text custom overlay collection and ordering":
     check fixture.builder.frame.nodes[fixture.rowIndex].size.y == 80
     for entry in fixture.storage.chunkIndex:
       check fixture.builder.absoluteNodePos(entry.nodeIndex).y == 30
-
-  test "both diff panes include exactly one line-gap spacer":
-    for gap in [0.0'f32, 5.0'f32]:
-      var fixture = newOverlayFixture()
-      fixture.storage.lineGap = gap
-      fixture.storage.diffSplitWidth = 100
-      fixture.editor.diffDocument = fixture.editor.document
-      fixture.editor.diffDisplayMap = DisplayMap.new()
-      fixture.editor.diffDisplayMap.setBuffer(
-        fixture.editor.document.textComponent.buffer.snapshot.clone())
-      fixture.render(renderDiff = true)
-      let panes = toSeq(fixture.builder.children(fixture.rowIndex))
-      require panes.len == 2
-      let leftContainer = toSeq(fixture.builder.children(panes[0]))
-      require leftContainer.len == 1
-      let leftRows = toSeq(fixture.builder.children(
-        fixture.builder.firstChildIndex(leftContainer[0])))
-      let rightContainer = toSeq(fixture.builder.children(panes[1]))
-      require rightContainer.len == 1
-      let rightRows = toSeq(fixture.builder.children(rightContainer[0]))
-      for rows in [leftRows, rightRows]:
-        require rows.len == (if gap == 0: 1 else: 2)
-        if gap != 0:
-          check fixture.builder.frame.nodes[rows[1]].pos.y == 20
-          check fixture.builder.frame.nodes[rows[1]].size.y == gap
-      check fixture.builder.frame.nodes[fixture.rowIndex].size.y == 20 + gap
 
   test "above container is built after text but ordered and positioned before it":
     var fixture = newOverlayFixture()

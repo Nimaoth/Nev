@@ -196,8 +196,7 @@ type TextDocumentEditorNuiStorage* = ref object of UiNodeStorageData
   multiClickValid*: bool
   highlightCommands*: seq[UiRenderCommand]
   listStorage*: UiAnchoredVirtualListStorage
-  diffListStorage*: UiAnchoredVirtualListStorage
-  diffListNodeIndex*: int
+  syncLeader*: UiAnchoredVirtualListStorage ## Scroll state owner for the diff side list which follows the current side.
   viewportRowEndAnchor: Anchor
   viewportRowEndValid: bool
   heightMap: DisplayMapSnapshot
@@ -217,10 +216,9 @@ type TextDocumentEditorNuiStorage* = ref object of UiNodeStorageData
   itemHeightHint*: float32
   textIter*: DisplayChunkIterator
   iterNextRow*: int
-  # The old and current documents have separate, synchronized virtual lists.
-  renderDiff*: bool
-  diffTextIter*: DisplayChunkIterator
-  diffIterNextRow*: int
+  # The old and current documents are independent editors with synchronized virtual lists.
+  renderDiff*: bool ## This pane is one side of a diff view.
+  isDiffSide*: bool ## This pane shows the old side of the diff.
   baseBackground*: Color
   insertedLineBg*: Color
   deletedLineBg*: Color
@@ -229,7 +227,6 @@ type TextDocumentEditorNuiStorage* = ref object of UiNodeStorageData
   deletedTextBg*: Color
   changedTextBg*: Color
   highlightInlineChanges*: bool
-  diffSplitWidth*: float32
 
 type TextContextChunk = object
   text: string
@@ -498,27 +495,6 @@ proc createNuiIter(self: TextDocumentEditor, storage: TextDocumentEditorNuiStora
       editor.document.rope.indentRunes(storage.cursorLine).int.some
   storage.iterNextRow = -1
 
-proc createNuiDiffIter(self: TextDocumentEditor, storage: TextDocumentEditorNuiStorage, b: UiBuilder) =
-  ## Fresh forward iterator over the diff (old) side for this frame, mirroring
-  ## legacy createDiffIter (widget_builder_text_document.nim:1393).
-  var editor = self
-  var highlighter = Highlighter.none
-  if storage.useHighlight and storage.theme != nil:
-    try:
-      if editor.diffDocument != nil:
-        let sm = editor.diffDocument.treesitterComponent.syntaxMap
-        if sm.snapshot.layers.len > 0:
-          highlighter = Highlighter.init(sm, storage.rainbowParens).some
-    except:
-      discard
-  try:
-    editor.diffDisplayMap.setWhitespaceRendering(storage.whitespaceChar, storage.whitespaceColor)
-    storage.diffTextIter = editor.diffDisplayMap.iter(storage.arena.addr, highlighter, storage.theme)
-    storage.diffTextIter.styledChunks.setThemeStyles(b)
-  except:
-    discard
-  storage.diffIterNextRow = -1
-
 var gParallelTextChunks* = true
 
 type PrecomputeShared = object
@@ -673,13 +649,15 @@ proc precomputedTextRowNui(self: TextDocumentEditor, storage: TextDocumentEditor
     return nil
   return storage.precomputedRows[index].addr
 
-proc nuiDiffLineBackground(self: TextDocumentEditor, storage: TextDocumentEditorNuiStorage,
-    itemIndex: int, isDiffSide: bool): tuple[bg: Color, hasBg: bool] {.nimcall, gcsafe, raises: [].} =
+proc nuiDiffLineBackground(editor: TextDocumentEditor, storage: TextDocumentEditorNuiStorage,
+    itemIndex: int): tuple[bg: Color, hasBg: bool] {.nimcall, gcsafe, raises: [].} =
   ## Whole-line diff background for one side of a diff row, mirroring legacy
   ## drawDiffBackgrounds (widget_builder_text_document.nim:988). Main (right)
   ## side uses diffReverse=true, diff (left) side uses diffReverse=false.
   {.cast(gcsafe).}:
     try:
+      let self = editor.diffMain
+      let isDiffSide = storage.isDiffSide
       if self.diffChanges.isNone:
         return (storage.baseBackground, false)
       let diffReverse = not isDiffSide
@@ -719,8 +697,8 @@ proc nuiDiffLineBackground(self: TextDocumentEditor, storage: TextDocumentEditor
     except:
       return (storage.baseBackground, false)
 
-proc nuiDiffChunkHighlight(self: TextDocumentEditor, storage: TextDocumentEditorNuiStorage,
-    chunkPoint: Point, chunkEnd: Point, isDiffSide: bool): tuple[bg: Color, hasBg: bool] {.nimcall, gcsafe, raises: [].} =
+proc nuiDiffChunkHighlight(editor: TextDocumentEditor, storage: TextDocumentEditorNuiStorage,
+    chunkPoint: Point, chunkEnd: Point): tuple[bg: Color, hasBg: bool] {.nimcall, gcsafe, raises: [].} =
   ## Precise inline diff highlight for one chunk, mirroring legacy
   ## drawPreciseDiffHighlights (widget_builder_text_document.nim:1011). Returns
   ## a single per-chunk background (changed wins over inserted/deleted tails);
@@ -728,6 +706,8 @@ proc nuiDiffChunkHighlight(self: TextDocumentEditor, storage: TextDocumentEditor
   ## Main (right) side uses reverse=false, diff (left) side uses reverse=true.
   {.cast(gcsafe).}:
     try:
+      let self = editor.diffMain
+      let isDiffSide = storage.isDiffSide
       if not storage.highlightInlineChanges or self.diffChanges.isNone:
         return (storage.baseBackground, false)
       let displayMap =
@@ -787,7 +767,7 @@ proc nuiDiffChunkHighlight(self: TextDocumentEditor, storage: TextDocumentEditor
     except:
       return (storage.baseBackground, false)
 
-proc nuiDiffDeletedSpanRows(self: TextDocumentEditor, sFirst, sLast: int): int {.nimcall, gcsafe, raises: [].} =
+proc nuiDiffDeletedSpanRows(editor: TextDocumentEditor, sFirst, sLast: int): int {.nimcall, gcsafe, raises: [].} =
   ## Display-row span of a deleted source range for scrollbar markers. Deleted
   ## blocks have an empty target range, so their height comes from the source
   ## (old) side measured in diff display rows (wrapping included), mirroring
@@ -795,6 +775,7 @@ proc nuiDiffDeletedSpanRows(self: TextDocumentEditor, sFirst, sLast: int): int {
   ## source line count.
   {.cast(gcsafe).}:
     try:
+      let self = editor.diffMain
       if self.diffDisplayMap.isNil or self.diffDocument == nil:
         return max(sLast - sFirst, 0)
       let maxOld = max(self.diffDocument.numLines - 1, 0)
@@ -927,11 +908,6 @@ proc buildTextMouseSelectionNui(b: var UiBuilder, nodeIdx: int, userData: int) {
       if storage.listStorage != nil and storage.listStorage.horizontalScrollbarTrackIndex >= 0:
         if b.wasPressed(storage.listStorage.horizontalScrollbarTrackIndex, includeChildren = true):
           pressed = false
-      if storage.renderDiff:
-        let listPos = b.absoluteNodePos(storage.textListNodeIndex)
-        let listWidth = b.frame.nodes[storage.textListNodeIndex].size.x
-        if input.mouse.x < listPos.x or input.mouse.x >= listPos.x + listWidth:
-          pressed = false
       if MouseLeft in input.mousePressed and not pressed:
         storage.mouseSelecting = false
         storage.multiClickValid = false
@@ -980,7 +956,8 @@ proc buildTextMouseSelectionNui(b: var UiBuilder, nodeIdx: int, userData: int) {
         if self.document != document or not document.isInitialized:
           return
         if pressed:
-          self.layout.tryActivateEditor(self)
+          self.layout.tryActivateEditor(self.diffMain)
+          self.diffMain.setDiffEditorActive(self.isDiffSide)
           self.lastPressedMouseButton = button
           self.selection = newCursor.toSelection
           self.dragStartSelection = self.selection
@@ -1207,7 +1184,7 @@ proc buildInteractiveTextLineHorizontalNui(b: var UiBuilder, itemIndex: int,
           chunkNodeIdx = b.currentNodeIndex
           discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).fontId(monoStyle.fontId)
           if highlightInlineDiff:
-            let (hlBg, hasHl) = self.nuiDiffChunkHighlight(storage, rc.point, rc.endPoint, false)
+            let (hlBg, hasHl) = self.nuiDiffChunkHighlight(storage, rc.point, rc.endPoint)
             if hasHl:
               discard b.fillBackground().backgroundColor(rgba(hlBg.r.float32, hlBg.g.float32, hlBg.b.float32, hlBg.a.float32))
           discard b.textColor(uiColor).textFlags(chunkTextFlags).underlineColor(underlineUiColor).underlineThickness(2)
@@ -1593,134 +1570,6 @@ proc buildTextSignColumnMenuNui(b: var UiBuilder, nodeIdx: int,
 proc nuiTextTrailingSpaceHeight(editorHeight, lineHeight: float32): float32 =
   max(0.0'f32, editorHeight - 5.0'f32 * lineHeight)
 
-proc buildTextDiffLineNui(b: var UiBuilder, itemIndex: int,
-    userData: int) {.nimcall, gcsafe, raises: [].} =
-  discard b.fillX().fitY()
-  {.cast(gcsafe).}:
-    try:
-      let storage = b.getOrCreateTextEditorNuiStorage(b.frame.nodes[userData].addr)
-      let self = storage.editor
-      if itemIndex == storage.displayLineCount:
-        discard b.fitY(false).height(nuiTextTrailingSpaceHeight(
-          b.frame.nodes[userData].size.y, storage.lineHeight))
-        return
-      if storage.diffIterNextRow > itemIndex:
-        createNuiDiffIter(self, storage, b)
-      if storage.diffIterNextRow != itemIndex:
-        storage.diffTextIter.seekLine(itemIndex)
-        discard storage.diffTextIter.next()
-      let arenaCheckpoint = storage.arena.checkpoint()
-      defer: storage.arena.restoreCheckpoint(arenaCheckpoint)
-      let lineNumbers = storage.lineNumbers
-      let cursorLine = storage.cursorLine
-      # Cursor line mapped onto the diff side (legacy diffState.cursorLine at
-      # widget_builder_text_document.nim:1478).
-      var diffCursorLine = -1
-      try:
-        if self.diffChanges.isSome:
-          let m = self.diffChanges.get.mapLine(cursorLine, true)
-          if m.isSome:
-            diffCursorLine = m.get.line
-      except:
-        discard
-      # Real lines + first display rows for line numbers (legacy drawLineNumber).
-      var realDiff = -1
-      var firstDiff = -1
-      if storage.diffTextIter.displayChunk.isSome:
-        try:
-          realDiff = storage.diffTextIter.displayChunk.get.point.row.int
-          firstDiff = self.diffDisplayMap.toDisplayPoint(point(realDiff, 0)).row.int
-        except:
-          discard
-      let monoStyle = b.nuiTextFontStyle(storage)
-      let baseFontSize = monoStyle.fontSize
-      let gutterPx = storage.gutterWidthPx
-      # Line-number digits per side (frame-arena, zero-alloc like single path).
-      var showNumDiff = false
-      var numBufDiff: ptr UncheckedArray[char]
-      var numLenDiff = 0
-      if lineNumbers != LineNumbers.None and realDiff >= 0 and firstDiff == itemIndex:
-        var num = -1
-        if diffCursorLine == realDiff:
-          num = realDiff + 1
-        elif lineNumbers == LineNumbers.Absolute:
-          num = realDiff + 1
-        elif lineNumbers == LineNumbers.Relative:
-          num = abs((realDiff + 1) - diffCursorLine)
-        if num >= 0:
-          showNumDiff = true
-          let t = b.nuiArenaIntText(num)
-          numBufDiff = t.buf
-          numLenDiff = t.len
-      let isContDiff = realDiff >= 0 and firstDiff != itemIndex
-      var indentDiff = 0.0'f32
-      if showNumDiff:
-        indentDiff = gutterPx
-      elif isContDiff:
-        indentDiff = gutterPx
-        var wrapIndentCols = 4
-        try:
-          if self.diffDisplayMap.wrapMap != nil:
-            wrapIndentCols = self.diffDisplayMap.wrapMap.snapshot.wrappedIndent
-        except:
-          discard
-        indentDiff += wrapIndentCols.float32 * storage.charWidth
-      # Whole-line backgrounds per side (legacy drawDiffBackgrounds).
-      let (bgL, hasBgL) = self.nuiDiffLineBackground(storage, itemIndex, true)
-      let bgLUi = rgba(bgL.r.float32, bgL.g.float32, bgL.b.float32, bgL.a.float32)
-      b.node:
-        discard b.fillX().fitY()
-        b.layoutVertical:
-          discard b.fillX().fitY()
-          if hasBgL:
-            discard b.fillBackground().backgroundColor(bgLUi)
-          b.layoutHorizontal:
-            discard b.fillX().fitY()
-            if showNumDiff:
-              b.layoutHorizontalReverse:
-                discard b.width(gutterPx).fitY()
-                b.node:
-                  discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).fontId(monoStyle.fontId).fontSize(baseFontSize).text(toOpenArray(numBufDiff, 0, numLenDiff - 1))
-            elif isContDiff:
-              b.node:
-                discard b.width(indentDiff).fitY()
-            var hasChunks = false
-            while storage.diffTextIter.displayChunk.isSome:
-              let chunk = storage.diffTextIter.displayChunk.get
-              if chunk.displayPoint.row.int != itemIndex:
-                break
-              let styled = chunk.styledChunk
-              let chunkColor = styled.color
-              let chunkScale = styled.fontScale
-              let chunkTextFlags = nuiChunkTextFlags(styled.fontStyle, styled.underline.isSome)
-              var underlineUiColor = rgba(chunkColor.r.float32, chunkColor.g.float32, chunkColor.b.float32, chunkColor.a.float32)
-              if styled.underline.getSome(underline):
-                underlineUiColor = rgba(underline.color.r.float32, underline.color.g.float32,
-                  underline.color.b.float32, underline.color.a.float32)
-              let chunkPoint = chunk.point
-              let chunkEndPoint = chunk.endPoint
-              discard storage.diffTextIter.next()
-              if chunk.len == 0:
-                continue
-              hasChunks = true
-              let uiColor = rgba(chunkColor.r.float32, chunkColor.g.float32, chunkColor.b.float32, chunkColor.a.float32)
-              let (hlBg, hasHl) = self.nuiDiffChunkHighlight(storage, chunkPoint, chunkEndPoint, true)
-              b.node:
-                discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).fontId(monoStyle.fontId)
-                if hasHl:
-                  discard b.fillBackground().backgroundColor(rgba(hlBg.r.float32, hlBg.g.float32, hlBg.b.float32, hlBg.a.float32))
-                discard b.textColor(uiColor).textFlags(chunkTextFlags).underlineColor(underlineUiColor).underlineThickness(2)
-                  .fontSize(baseFontSize * chunkScale.float32).text(chunk.toOpenArray)
-            if not hasChunks:
-              b.node:
-                discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).fontId(monoStyle.fontId).fontSize(baseFontSize).text(" ")
-          if storage.lineGap != 0.0'f32:
-            b.node:
-              discard b.fillX().height(storage.lineGap)
-      storage.diffIterNextRow = itemIndex + 1
-    except CatchableError as e:
-      log lvlError, "Failed to render diff line: ", e.msg
-
 proc cacheTextTrailingSpaceHeight(storage: TextDocumentEditorNuiStorage,
     editorHeight: float32) =
   if storage.fitContentY:
@@ -1808,7 +1657,7 @@ proc buildTextLineNui(b: var UiBuilder, itemIndex: int, userData: int) {.nimcall
       let arenaCheckpoint = storage.arena.checkpoint()
       var lineH = storage.lineHeight
       if storage.renderDiff:
-        let (bg, hasBg) = self.nuiDiffLineBackground(storage, itemIndex, false)
+        let (bg, hasBg) = self.nuiDiffLineBackground(storage, itemIndex)
         if hasBg:
           discard b.fillBackground().backgroundColor(
             rgba(bg.r.float32, bg.g.float32, bg.b.float32, bg.a.float32))
@@ -1862,8 +1711,23 @@ proc remapTextMeasuredHeightsNui(storage: TextDocumentEditorNuiStorage) =
   storage.heightWrappedIndent = displayMap.wrapMap.wrappedIndent
   storage.heightRenderDiff = storage.renderDiff
 
+proc nuiDisplayLineCount(self: TextDocumentEditor, renderDiff: bool): int =
+  ## Number of rows both sides of a diff share. Takes the max so the longer side is never clipped.
+  let main = self.diffMain
+  if main.document != nil and main.displayMap != nil:
+    result = main.numDisplayLines
+  if renderDiff:
+    try:
+      let diffCount = main.diffDisplayMap.toDisplayPoint(
+        main.diffDocument.rope.summary.lines).row.int + 1
+      result = max(result, diffCount)
+    except:
+      discard
+
 proc buildTextLinesListNui(b: var UiBuilder, rootIndex, lineCount: int,
-    fitContentY: bool): UiAnchoredVirtualListStorage =
+    fitContentY: bool, leader: UiAnchoredVirtualListStorage = nil): UiAnchoredVirtualListStorage =
+  ## Builds the virtual list of one editor. In a diff view the current side is the
+  ## synchronized leader and the old side follows it (`leader`).
   let storage = b.getOrCreateTextEditorNuiStorage(b.frame.nodes[rootIndex].addr)
   if storage.listStorage != nil and not storage.fitContentY and
       storage.displayLineCount != lineCount:
@@ -1871,54 +1735,44 @@ proc buildTextLinesListNui(b: var UiBuilder, rootIndex, lineCount: int,
     if list.heights.len > 0 and list.heights[^1].itemIndex == storage.displayLineCount:
       list.measuredHeightTotal -= list.heights[^1].height
       list.heights.setLen(list.heights.len - 1)
-  storage.remapTextMeasuredHeightsNui()
+  if leader == nil:
+    storage.remapTextMeasuredHeightsNui()
   storage.displayLineCount = lineCount
   storage.fitContentY = fitContentY
   let editor = storage.editor
   let revision = if editor.document != nil: editor.document.revision else: 0
-  let diffRevision = if editor.diffDocument != nil: editor.diffDocument.revision else: 0
+  let otherDocument = if storage.renderDiff and not storage.isDiffSide: editor.diffDocument else: nil
+  let otherRevision = if otherDocument != nil: otherDocument.revision else: 0
   let monoStyle = b.nuiTextFontStyle(storage)
   let fontChanged = storage.widthFontId != monoStyle.fontId or
     storage.widthFontSize != monoStyle.fontSize or storage.widthFontScale != b.fontScale
   if storage.widthDocument != editor.document or storage.widthRevision != revision or
-      storage.diffWidthDocument != editor.diffDocument or storage.diffWidthRevision != diffRevision or fontChanged:
-    storage.listStorage.clearMeasuredWidths()
-    storage.diffListStorage.clearMeasuredWidths()
+      storage.diffWidthDocument != otherDocument or storage.diffWidthRevision != otherRevision or fontChanged:
+    if storage.listStorage != nil:
+      storage.listStorage.clearMeasuredWidths()
     storage.widthDocument = editor.document
     storage.widthRevision = revision
-    storage.diffWidthDocument = editor.diffDocument
-    storage.diffWidthRevision = diffRevision
+    storage.diffWidthDocument = otherDocument
+    storage.diffWidthRevision = otherRevision
     storage.widthFontId = monoStyle.fontId
     storage.widthFontSize = monoStyle.fontSize
     storage.widthFontScale = b.fontScale
-  if fontChanged:
+  if fontChanged and storage.listStorage != nil:
     storage.listStorage.clearMeasuredHeights()
-    storage.diffListStorage.clearMeasuredHeights()
-  if storage.renderDiff:
-    b.node("text-current-pane"):
-      discard b.anchorsX(0.5, 1).finishAnchors()
-      if fitContentY: discard b.fitY()
-      else: discard b.fillY()
-      storage.textListNodeIndex = b.frame.nodes.len
-      result = b.anchoredVirtualList(lineCount + ord(not fitContentY),
-        storage.itemHeightHint, buildTextLineNui, rootIndex,
-        horizontalScroll = not editor.config.getTextWrapLines(), synchronized = true)
-    b.node("text-diff-pane"):
-      discard b.anchorsX(0, 0.5).finishAnchors()
-      if fitContentY: discard b.fitY()
-      else: discard b.fillY()
-      storage.diffListNodeIndex = b.frame.nodes.len
-      storage.diffListStorage = b.anchoredVirtualList(lineCount + ord(not fitContentY),
-        storage.itemHeightHint, buildTextDiffLineNui, rootIndex,
-        horizontalScroll = not editor.config.getTextWrapLines(), synchronizeWith = result)
-  else:
-    storage.textListNodeIndex = b.frame.nodes.len
+  storage.textListNodeIndex = b.frame.nodes.len
+  # Both sides must agree on horizontal scrolling to stay synchronized.
+  let horizontalScroll = not editor.diffMain.config.getTextWrapLines()
+  if leader != nil:
     result = b.anchoredVirtualList(lineCount + ord(not fitContentY),
       storage.itemHeightHint, buildTextLineNui, rootIndex,
-      horizontalScroll = not editor.config.getTextWrapLines())
+      horizontalScroll = horizontalScroll, synchronizeWith = leader)
+  else:
+    result = b.anchoredVirtualList(lineCount + ord(not fitContentY),
+      storage.itemHeightHint, buildTextLineNui, rootIndex,
+      horizontalScroll = horizontalScroll, synchronized = storage.renderDiff)
   storage.listStorage = result
+  storage.syncLeader = leader
   storage.cacheTextTrailingSpaceHeight(b.frame.nodes[rootIndex].size.y)
-
 proc isRealDisplayRow(displayMap: DisplayMap, row: int): bool =
   ## False for synthetic rows (diff gap rows) which don't start a buffer line
   ## segment of their own.
@@ -2057,8 +1911,6 @@ proc appendTextHighlightNui(b: var UiBuilder, storage: TextDocumentEditorNuiStor
 
     let firstX = b.nuiMeasuredPrefixWidth(fullText, textStart + firstByte, nodeText)
     let lastX = b.nuiMeasuredPrefixWidth(fullText, textStart + lastByte, nodeText)
-    # In diff view the indexed (right pane) chunks are pane-relative; the
-    # highlight layer spans both panes, so shift by half the layer width.
     var x = entry.posX + xOffset + firstX
     var y = entry.posY
     var w = max(lastX - firstX, ceil(storage.charWidth * 0.25'f32))
@@ -2110,12 +1962,9 @@ proc buildTextHighlightsNui(b: var UiBuilder, nodeIdx: int, userData: int) {.nim
       if userData < 0 or userData >= b.frame.nodes.len:
         return
       let storage = b.getOrCreateTextEditorNuiStorage(b.frame.nodes[userData].addr)
-      if storage.listStorage != nil and (storage.renderDiff or
-          storage.listStorage.horizontalScrollbarTrackIndex >= 0):
+      if storage.listStorage != nil and storage.listStorage.horizontalScrollbarTrackIndex >= 0:
         discard b.fillX(false).fillY(false).size(
           storage.listStorage.viewportWidth, storage.listStorage.viewportHeight).maskChildren()
-        if storage.renderDiff:
-          discard b.position(storage.diffSplitWidth, 0)
       if storage.listStorage != nil:
         let viewportIndex = b.firstChildIndex(storage.textListNodeIndex)
         let viewportY = b.absoluteNodePos(viewportIndex).y
@@ -2133,13 +1982,13 @@ proc buildTextHighlightsNui(b: var UiBuilder, nodeIdx: int, userData: int) {.nim
 
       storage.highlightCommands.setLen(0)
       # Chunk coordinates and this clipped layer are current-pane-relative.
-      var diffXOffset = 0.0'f32
+      var scrollXOffset = 0.0'f32
       if storage.listStorage != nil:
-        diffXOffset -= storage.listStorage.scrollOffsetX
+        scrollXOffset -= storage.listStorage.scrollOffsetX
       for highlights in self.decorations.customHighlights.values:
         for highlight in highlights:
           let highlightColor = b.highlightStyleColor(highlight.color).toColor * highlight.tint
-          b.appendTextHighlightNui(storage, highlight.selection, highlightColor, true, diffXOffset)
+          b.appendTextHighlightNui(storage, highlight.selection, highlightColor, true, scrollXOffset)
 
       let selectionColor = b.themeStyle(UiStyleIndexSelection)[].fillColor.toColor
       let inclusive = self.config.get("text.inclusive-selection", false)
@@ -2148,7 +1997,7 @@ proc buildTextHighlightsNui(b: var UiBuilder, nodeIdx: int, userData: int) {.nim
         var selection = selection.normalized
         if thick and inclusive:
           selection.last.column += 1
-        b.appendTextHighlightNui(storage, selection, selectionColor, false, diffXOffset)
+        b.appendTextHighlightNui(storage, selection, selectionColor, false, scrollXOffset)
 
       if storage.highlightCommands.len > 0:
         discard b.customRenderCommands(storage.highlightCommands)
@@ -2167,12 +2016,9 @@ proc buildTextCursorNui(b: var UiBuilder, nodeIdx: int, userData: int) {.nimcall
         return
       var storage = b.getOrCreateTextEditorNuiStorage(b.frame.nodes[userData].addr)
       var self = storage.editor
-      if storage.listStorage != nil and (storage.renderDiff or
-          storage.listStorage.horizontalScrollbarTrackIndex >= 0):
+      if storage.listStorage != nil and storage.listStorage.horizontalScrollbarTrackIndex >= 0:
         discard b.fillX(false).fillY(false).size(
           storage.listStorage.viewportWidth, storage.listStorage.viewportHeight).maskChildren()
-        if storage.renderDiff:
-          discard b.position(storage.diffSplitWidth, 0)
       if self.isNil or self.displayMap.isNil or self.document.isNil or storage.theme.isNil:
         return
       if not self.document.isInitialized or storage.chunkIndex.len == 0 or not self.cursorVisible:
@@ -2186,9 +2032,9 @@ proc buildTextCursorNui(b: var UiBuilder, nodeIdx: int, userData: int) {.nimcall
       let charW = storage.charWidth
       let thick = self.isThickCursor()
       # Chunk coordinates and this clipped layer are current-pane-relative.
-      var diffXOffset = 0.0'f32
+      var scrollXOffset = 0.0'f32
       if storage.listStorage != nil:
-        diffXOffset -= storage.listStorage.scrollOffsetX
+        scrollXOffset -= storage.listStorage.scrollOffsetX
       for s in self.selections:
         let p = s.last.toPoint
         # Last entry starting at/before the cursor on its row (entries are built in
@@ -2224,7 +2070,7 @@ proc buildTextCursorNui(b: var UiBuilder, nodeIdx: int, userData: int) {.nimcall
           let arr = b.getTextArrangement(tmp.addr, -1)
           if arr != nil:
             prefixW = arr.size.x
-        var cx = e.posX + diffXOffset + prefixW
+        var cx = e.posX + scrollXOffset + prefixW
         var cy = e.posY
         var ch = max(storage.lineHeight, entryNode.size.y) + storage.lineGap
         var cw = if thick: charW else: charW * 0.2'f32
@@ -2420,12 +2266,7 @@ proc buildTextCompletionsNui(b: var UiBuilder, nodeIdx: int, userData: int) {.ni
           b.measuredTextSize(textStyle.addr).y)
       let completionRowHeight = completionTextHeight +
         max(0.0'f32, b.themeStyle(UiStyleIndexMenuItem)[].paddingY) * 2.0'f32
-      # In diff view the cursor lives in the right pane; shift the anchor by
-      # the diff split width.
-      var diffXOffset = 0.0'f32
-      if storage.renderDiff:
-        diffXOffset = storage.diffSplitWidth
-      let anchor = b.nuiPopupAnchor(storage, self.selection.last.toPoint, diffXOffset)
+      let anchor = b.nuiPopupAnchor(storage, self.selection.last.toPoint, 0.0'f32)
       if not anchor.found:
         return
       const maxLabelLen = 30
@@ -2525,10 +2366,7 @@ proc buildTextHoverNui(b: var UiBuilder, nodeIdx: int, userData: int) {.nimcall,
       if not self.document.isInitialized or storage.chunkIndex.len == 0:
         return
       let lineH = if storage.lineHeight > 0.0'f32: storage.lineHeight else: textLineHeightHint
-      var diffXOffset = 0.0'f32
-      if storage.renderDiff:
-        diffXOffset = storage.diffSplitWidth
-      let anchor = b.nuiPopupAnchor(storage, self.hoverComponent.hoverLocation, diffXOffset)
+      let anchor = b.nuiPopupAnchor(storage, self.hoverComponent.hoverLocation, 0.0'f32)
       if not anchor.found:
         return
       let bg = b.themeStyle(UiStyleIndexTooltip)[].fillColor.toColor
@@ -2600,13 +2438,7 @@ proc buildTextSignatureHelpNui(b: var UiBuilder, nodeIdx: int, userData: int) {.
       if not self.document.isInitialized or storage.chunkIndex.len == 0:
         return
       let lineH = if storage.lineHeight > 0.0'f32: storage.lineHeight else: textLineHeightHint
-      var diffXOffset = 0.0'f32
-      if storage.renderDiff and nodeIdx >= 0 and nodeIdx < b.frame.nodes.len:
-        try:
-          diffXOffset = b.frame.nodes[nodeIdx].size.x * 0.5'f32
-        except:
-          discard
-      let anchor = b.nuiPopupAnchor(storage, self.signatureHelpLocation.toPoint, diffXOffset)
+      let anchor = b.nuiPopupAnchor(storage, self.signatureHelpLocation.toPoint, 0.0'f32)
       if not anchor.found:
         return
       let bg = b.themeStyle(UiStyleIndexTooltip)[].fillColor.toColor
@@ -2708,7 +2540,7 @@ proc buildTextDiffNavNui(b: var UiBuilder, nodeIdx: int, userData: int) {.nimcal
       var self = storage.editor
       if self.isNil or self.document.isNil or self.diffChanges.isNone:
         return
-      if not storage.renderDiff:
+      if not storage.renderDiff or storage.isDiffSide:
         return
       var showNav = false
       try:
@@ -2732,7 +2564,8 @@ proc buildTextDiffNavNui(b: var UiBuilder, nodeIdx: int, userData: int) {.nimcal
       let btnBg = storage.baseBackground.darken(0.1)
       let btnBgUi = rgba(btnBg.r.float32, btnBg.g.float32, btnBg.b.float32, btnBg.a.float32)
       b.layoutVertical:
-        discard b.anchors(0.5, 0.5, 0.5, 0.5).fit().finishAnchors()
+        # Sits on the seam between both sides, at the left edge of the current side.
+        discard b.anchors(0, 0.5, 0, 0.5).fit().finishAnchors()
         if hasPrev:
           var prevIdx = -1
           b.node:
@@ -2759,6 +2592,324 @@ proc buildTextDiffNavNui(b: var UiBuilder, nodeIdx: int, userData: int) {.nimcal
                 self.markDirty())
     except:
       discard
+
+proc buildTextEditorPaneNui(nui: var UiBuilder, self: TextDocumentEditor,
+    fitContentY, proportional, renderDiff, isDiffSide: bool,
+    leader: UiAnchoredVirtualListStorage): UiAnchoredVirtualListStorage {.gcsafe, raises: [].} =
+  ## Builds one editor (text body, selections, cursors, popups) into the current node. In a
+  ## diff view the old and the current side are built as independent editors, each with its
+  ## own node storage. The old side (isDiffSide) follows the scroll state of leader.
+  {.cast(gcsafe).}:
+    let bgColor = nui.themeStyle(
+      if self.diffMain.active: UiStyleIndexPanelActive else: UiStyleIndexPanel)[].fillColor
+    nui.nodeStorageParent()
+    nui.getOrCreateTextEditorNuiStorage(nui.currentNode).editor = self
+    let rootIndex = nui.currentNodeIndex
+    # Snapshot per-frame settings for the deferred line builder (buildTextLineNui
+    # runs later and only sees the storage, not self).
+    let storage = nui.getOrCreateTextEditorNuiStorage(nui.frame.nodes[rootIndex].addr)
+    block:
+      if not storage.arena.isValid:
+        storage.arena = initArena()
+      try:
+        storage.theme = self.services.getServiceChecked(ThemeService).theme
+      except:
+        discard
+      try:
+        storage.useHighlight = self.config.getUiSyntaxHighlighting()
+        storage.rainbowParens = self.config.getUiRainbowParentheses()
+        storage.indentGuide = self.config.getUiIndentGuide()
+        storage.whitespaceChar = self.config.getUiWhitespaceChar()
+        storage.lineNumbers = self.config.getUiLineNumbers()
+        storage.cursorLine = self.selection.last.line
+        storage.highlightCurrentLine = self.config.getUiHighlightCurrentLine()
+        storage.proportionalFont = proportional
+        storage.diagnosticsLocation = self.config.getUiDiagnosticsLocation()
+      except:
+        discard
+      try:
+        let foreground = nui.themeTextStyle(UiStyleIndexDefaultText)[].textColor.toColor
+        let colorName = self.config.getUiWhitespaceColor()
+        storage.whitespaceColor = if storage.theme != nil:
+          if colorName.startsWith("&"):
+            storage.theme.colors.getOrDefault(colorName[1..^1],
+              storage.theme.tokenColor("comment", foreground))
+          else:
+            storage.theme.tokenColor(colorName, foreground)
+        else:
+          foreground
+      except:
+        storage.whitespaceColor = color(225/255, 200/255, 200/255)
+      storage.cursorDisplayLine = -1
+      try:
+        if self.displayMap != nil:
+          storage.cursorDisplayLine = self.displayMap.toDisplayPoint(
+            self.selection.last.toPoint).row.int
+      except:
+        discard
+      # Fresh chunk index every frame; the deferred line builder appends while
+      # rendering (mirrors legacy per-frame chunkBounds).
+      storage.chunkIndex.setLen(0)
+      storage.precomputedRows.setLen(0)
+      storage.precomputedIndex.clear()
+      storage.lastRequestedRow = -1
+      # Character metrics measured from the mono font like terminal/render.nim:479,
+      # so the line-number gutter gets an explicit pixel width instead of spaces.
+      var charW = 8.0'f32
+      var charH = 16.0'f32
+      if self.platform != nil:
+        try:
+          charW = self.platform.charWidth.float32
+          charH = self.platform.lineHeight.float32
+        except: discard
+      try:
+        let monoStyle = nui.themeTextStyle(
+          if proportional: UiStyleIndexDefaultText else: UiStyleIndexDefaultMono)[]
+        var tmpText = UiNodeText(text: "M".uiString, fontId: monoStyle.fontId, fontSize: monoStyle.fontSize.float32)
+        let arr = nui.getTextArrangement(tmpText.addr, -1)
+        if arr != nil:
+          if arr.size.x > 0: charW = arr.size.x
+          if arr.size.y > 0: charH = arr.size.y
+      except:
+        discard
+      if charW <= 0: charW = 8.0'f32
+      if charH <= 0: charH = 16.0'f32
+      storage.charWidth = charW
+      storage.lineHeight = charH
+      let lineGap = if self.platform != nil:
+          self.platform.lineDistance.float32
+        else:
+          0.0'f32
+      if storage.lineGap != lineGap and storage.listStorage != nil:
+        storage.listStorage.clearMeasuredHeights()
+      storage.lineGap = lineGap
+      storage.itemHeightHint = charH + storage.lineGap
+      # Total line-number column width ahead of time (mirrors lineNumberBounds in
+      # text_editor.nim:672: digits of the largest number + 1 padding, in pixels).
+      var gutterPx = 0.0'f32
+      try:
+        case storage.lineNumbers
+        of LineNumbers.Absolute:
+          if self.document != nil:
+            gutterPx = (($self.document.numLines).len + 1).float32 * charW
+        of LineNumbers.Relative:
+          gutterPx = (($99).len + 1).float32 * charW
+        else: discard
+      except:
+        discard
+      try:
+        storage.signColumnShow = self.config.getTextSignsShow()
+        if storage.signColumnShow == core_settings.SignColumnShowKind.Number and gutterPx > 0:
+          gutterPx = max(gutterPx, 3 * charW)
+        storage.signColumnWidth =
+          if storage.signColumnShow == core_settings.SignColumnShowKind.Number:
+            max((gutterPx / charW).int - 1, 0)
+          else:
+            self.requiredSignColumnWidth()
+        storage.signColumnWidthPx = storage.signColumnWidth.float32 * charW
+      except:
+        storage.signColumnShow = core_settings.SignColumnShowKind.No
+        storage.signColumnWidth = 0
+        storage.signColumnWidthPx = 0.0'f32
+      storage.gutterWidthPx = gutterPx
+      # Snapshot both diff iterators and their theme colors for the lists.
+      storage.renderDiff = renderDiff
+      storage.isDiffSide = isDiffSide
+      # UiColor -> chroma for the gap-darken fallback (legacy darken(0.03)).
+      try:
+        storage.baseBackground = color(bgColor.r, bgColor.g, bgColor.b, bgColor.a)
+      except:
+        storage.baseBackground = color(0.1, 0.1, 0.1)
+      try:
+        storage.highlightInlineChanges = self.config.getUiHighlightInlineChanges()
+      except:
+        storage.highlightInlineChanges = false
+      storage.insertedLineBg = nui.themeStyle(UiStyleIndexDiffInsertedLine)[].fillColor.toColor
+      storage.deletedLineBg = nui.themeStyle(UiStyleIndexDiffRemovedLine)[].fillColor.toColor
+      storage.changedLineBg = nui.themeStyle(UiStyleIndexDiffChangedLine)[].fillColor.toColor
+      storage.insertedTextBg = nui.themeStyle(UiStyleIndexDiffInsertedText)[].fillColor.toColor
+      storage.deletedTextBg = nui.themeStyle(UiStyleIndexDiffRemovedText)[].fillColor.toColor
+      storage.changedTextBg = nui.themeStyle(UiStyleIndexDiffChangedText)[].fillColor.toColor
+      # Fresh forward iterator for this frame, reused across lines (one
+      # construction per frame instead of per line).
+      if self.document != nil and self.displayMap != nil:
+        createNuiIter(self, storage, nui)
+    # Body – lines via dynamic virtual list; each line is a horizontal node with one child node per chunk.
+    # In fit mode the body uses fitY so the list sizes to its rows (immediate
+    # build, no scrollbar when everything fits).
+    nui.node("text-body"):
+      discard nui.fillX()
+      if fitContentY:
+        discard nui.fitY()
+      else:
+        discard nui.fillY()
+      var lineCount = 0
+      try:
+        lineCount = self.nuiDisplayLineCount(storage.renderDiff)
+      except:
+        lineCount = 0
+      if lineCount <= 0:
+        let path = if self.document != nil: self.document.filename
+                   elif self.currentDocument != nil: self.currentDocument.filename
+                   else: ""
+        let displayPath = if path.len > 0: path else: "untitled"
+        nui.node:
+          discard nui.fit().textStyleIndex(int(UiStyleIndexDefaultText)).text(displayPath)
+      else:
+        # Keep the list storage so the deferred line builder can replicate
+        # itemTop math for chunk index positions.
+        result = nui.buildTextLinesListNui(rootIndex, lineCount, fitContentY, leader)
+        # Scrollbar change markers for the diff view. Buffer lines from
+        # diffChanges are converted to display lines (the list rows) and
+        # normalized by content height including the trailing spacer; the widget draws
+        # them inside the scrollbar-background node via a deferred build.
+        # Rebuilt every frame so stale markers never linger.
+        block:
+          prof("diff-scrollbar-markers")
+          let editorStorage = nui.getOrCreateTextEditorNuiStorage(nui.frame.nodes[rootIndex].addr)
+          let listStorage = editorStorage.listStorage
+          if listStorage != nil:
+            listStorage.scrollbarMarkers.setLen(0)
+            if editorStorage.renderDiff and self.diffChanges.isSome and
+                self.displayMap != nil and lineCount > 0:
+              try:
+                let maxLine = max(self.document.numLines - 1, 0)
+                for mapping in self.diffChanges.get:
+                  let sFirst = mapping.source.first
+                  let sLast = mapping.source.last
+                  let sEmpty = sFirst == sLast
+                  let tEmpty = mapping.target.first == mapping.target.last
+                  if sEmpty and tEmpty:
+                    continue
+                  # Same kind classification as drawDiffBackgrounds: lines
+                  # only in current are inserted, only in old are deleted,
+                  # present in both are changed.
+                  let kindBg =
+                    if sEmpty: editorStorage.insertedTextBg
+                    elif tEmpty: editorStorage.deletedTextBg
+                    else: editorStorage.changedTextBg
+                  # Target buffer range -> display rows (inclusive start,
+                  # exclusive end). Deleted blocks have an empty target, so
+                  # their height spans the deleted source lines, extending
+                  # upward from the deletion point: the gap sits before the
+                  # surviving line the deletion point maps to.
+                  let cFirst = clamp(mapping.target.first, 0, maxLine)
+                  let cLast = clamp(mapping.target.last, 0, self.document.numLines)
+                  var dFirst = cFirst
+                  var dEnd = cLast
+                  try:
+                    dFirst = self.displayMap.toDisplayPoint(point(cFirst, 0)).row.int
+                    if cLast > cFirst:
+                      dEnd = self.displayMap.toDisplayPoint(point(cLast, 0)).row.int
+                    elif not sEmpty:
+                      dEnd = dFirst
+                      dFirst = dFirst - self.nuiDiffDeletedSpanRows(sFirst, sLast)
+                    else:
+                      dEnd = dFirst
+                  except:
+                    dFirst = cFirst
+                    dEnd = cLast
+                  dFirst = clamp(dFirst, 0, lineCount)
+                  dEnd = clamp(dEnd, dFirst, lineCount)
+                  let span = editorStorage.nuiTextScrollbarSpan(dFirst, dEnd,
+                    nui.frame.nodes[rootIndex].size.y)
+                  listStorage.scrollbarMarkers.add UiScrollbarMarker(
+                    yFrac: span.yFrac,
+                    hFrac: span.hFrac,
+                    color: rgba(kindBg.r.float32, kindBg.g.float32, kindBg.b.float32, kindBg.a.float32))
+              except:
+                discard
+        # Restore the content scroll anchor if the display map changed, then
+        # apply pending scroll requests stored by scrollTo*/scrollLines.
+        # Request targets are buffer points, converted to rows with the
+        # current display map. Consumed here so the deferred list build lays
+        # out from the new offset this frame.
+        # Requests are kept pending when the viewport height is still unknown.
+        # Skipped in fit mode: all rows are visible, scroll range is zero.
+        if not fitContentY:
+          block:
+            let editorStorage = nui.getOrCreateTextEditorNuiStorage(nui.frame.nodes[rootIndex].addr)
+            let listStorage = editorStorage.listStorage
+            let tec = self.textEditorComponent
+            if listStorage != nil and tec != nil:
+              if leader == nil:
+                self.restoreScrollAnchorNui(editorStorage)
+              # The old side follows the current side's list, so scroll requests move the leader.
+              let scrollList = if leader != nil: leader else: listStorage
+              editorStorage.cacheTextTrailingSpaceHeight(nui.frame.nodes[rootIndex].size.y)
+              var vpH = listStorage.viewportHeight
+              if vpH <= 0.0'f32:
+                try:
+                  vpH = nui.currentNode.size.y
+                except:
+                  discard
+              # Cursor margin mirrors the legacy path: relative fraction of the
+              # viewport or margin-in-lines, clamped to the viewport.
+              var marginPx = 0.0'f32
+              try:
+                if not self.disableScrolling:
+                  let lineH = if editorStorage.lineHeight > 0.0'f32: editorStorage.lineHeight else: textLineHeightHint
+                  if self.config.getTextCursorMarginRelative():
+                    marginPx = clamp(self.config.getTextCursorMargin(), 0.0, 1.0).float32 * 0.5'f32 * vpH
+                  else:
+                    marginPx = clamp(self.config.getTextCursorMargin().float32 * lineH, 0.0'f32, vpH * 0.5'f32 - lineH * 0.5'f32)
+              except:
+                discard
+              if marginPx < 0.0'f32:
+                marginPx = 0.0'f32
+              if tec.nuiPendingScrollDeltaY != 0:
+                scrollList.scrollByY(tec.nuiPendingScrollDeltaY.float32)
+                tec.nuiPendingScrollDeltaY = 0
+              if tec.nuiPendingScrollToY.isSome:
+                let t = tec.nuiPendingScrollToY.get
+                let row = self.displayMap.toDisplayPoint(t.point).row.int
+                if scrollList.scrollToItemAtOffset(row, t.yOffset.float32, vpH):
+                  tec.nuiPendingScrollToY = none(tuple[point: Point, yOffset: float])
+              elif tec.nuiPendingScrollTo.isSome:
+                let t = tec.nuiPendingScrollTo.get
+                let row = self.displayMap.toDisplayPoint(t.point).row.int
+                if scrollList.scrollToItem(row, vpH, marginPx, t.center, t.centerOffscreen,
+                    rangeHeight = editorStorage.lineHeight):
+                  tec.nuiPendingScrollTo = none(tuple[point: Point, center: bool, centerOffscreen: bool, snap: bool])
+        nui.node("text-mouse-selection"):
+          discard nui.noHover()
+          discard nui.deferBuild(buildTextMouseSelectionNui, rootIndex)
+        nui.node("text-highlight-layer"):
+          discard nui.fillX().fillY().noHover()
+          discard nui.deferBuild(buildTextHighlightsNui, rootIndex)
+        if not storage.renderDiff and self.config.getContextLinesEnabled():
+          nui.node("text-context-lines-layer"):
+            discard nui.fillX().fillY().noHover()
+            discard nui.deferBuild(buildTextContextOverlayNui, rootIndex)
+        # Cursor overlay after the selection layer (paints on top); positions
+        # resolve from the chunk index once the list is laid out.
+        nui.node("text-cursor-layer"):
+          discard nui.fillX().fillY().noHover()
+          discard nui.deferBuild(buildTextCursorNui, rootIndex)
+        # Diff change navigation (▲/▼) after cursors, before popups;
+        # the builder itself gates on renderDiff + config + changes.
+        if storage.renderDiff and not storage.isDiffSide:
+          nui.node("text-diff-nav-layer"):
+            discard nui.fillX().fillY().noHover()
+            discard nui.deferBuild(buildTextDiffNavNui, rootIndex)
+        # Popup overlays after cursors (paint on top); anchors resolve from
+        # the chunk index once the list is laid out (mirrors the legacy
+        # OverlayFunctions at widget_builder_text_document:1877).
+        if self.showCompletions and self.active:
+          nui.node("text-completions-layer"):
+            discard nui.fillX().fillY().noHover()
+            discard nui.deferBuild(buildTextCompletionsNui, rootIndex)
+        if self.hoverComponent != nil and self.hoverComponent.showHover:
+          nui.node("text-hover-layer"):
+            discard nui.fillX().fillY().noHover()
+            discard nui.deferBuild(buildTextHoverNui, rootIndex)
+        if self.showSignatureHelp:
+          nui.node("text-signature-layer"):
+            discard nui.fillX().fillY().noHover()
+            discard nui.deferBuild(buildTextSignatureHelpNui, rootIndex)
+        nui.node("text-sign-column-menu-layer"):
+          discard nui.fillX().fillY().noHover()
+          discard nui.deferBuild(buildTextSignColumnMenuNui, rootIndex)
 
 proc createUINui*(self: TextDocumentEditor, nui: var UiBuilder) {.gcsafe, raises: [].} =
   # If the parent sizes to content (fitY, e.g. inside a note with fitY), the
@@ -2790,18 +2941,30 @@ proc createUINui*(self: TextDocumentEditor, nui: var UiBuilder) {.gcsafe, raises
         self.wrapCharWidth = arr.size.x / sample.len.float32 * 1.1'f32
     except:
       discard
-  self.preRender(rect(0, 0, max(nui.currentNode.size.x - sbW, 0), nui.currentNode.size.y))
+  let renderDiff = self.diffEditor != nil and self.diffEditor.document != nil and
+    self.diffEditor.document.isInitialized and self.diffChanges.isSome
+  if renderDiff:
+    # Both sides are independent editors which each get half of the width.
+    let paneBounds = rect(0, 0, max(nui.currentNode.size.x * 0.5'f32 - sbW, 0), nui.currentNode.size.y)
+    self.diffEditor.preRender(paneBounds)
+    self.preRender(paneBounds)
+  else:
+    self.preRender(rect(0, 0, max(nui.currentNode.size.x - sbW, 0), nui.currentNode.size.y))
 
-  let dirty = self.dirty
-
+  # Each editor tracks its own dirty state, the cached panel is only reused when none changed.
+  let dirty = self.dirty or (renderDiff and self.diffEditor.dirty)
   {.cast(gcsafe).}:
     self.resetDirty()
+    if renderDiff:
+      self.diffEditor.resetDirty()
     let bgColor = nui.themeStyle(
       if self.active: UiStyleIndexPanelActive else: UiStyleIndexPanel)[].fillColor
     let tec = self.textEditorComponent
-    let pendingScroll = tec != nil and (
-      tec.nuiPendingScrollDeltaY != 0 or tec.nuiPendingScrollToY.isSome or
-      tec.nuiPendingScrollTo.isSome or tec.nuiPendingScrollToX.isSome)
+    func hasPendingScroll(tec: TextEditorComponent): bool =
+      tec != nil and (tec.nuiPendingScrollDeltaY != 0 or tec.nuiPendingScrollToY.isSome or
+        tec.nuiPendingScrollTo.isSome or tec.nuiPendingScrollToX.isSome)
+    let pendingScroll = tec.hasPendingScroll or
+      (renderDiff and self.diffEditor.textEditorComponent.hasPendingScroll)
     let isMarkdown = self.document != nil and self.document.languageId == "markdown"
     let showPreview = isMarkdown and self.markdownPreview
     var panelOptions = ViewPanelOptions(fitContentY: fitContentY,
@@ -2824,7 +2987,6 @@ proc createUINui*(self: TextDocumentEditor, nui: var UiBuilder) {.gcsafe, raises
         # Right side – mirrors `createHeader` onRight: customHeader, readOnly, staged, diff, rune, cursor positions
         let readOnlyText = if self.document != nil and self.document.readOnly: "-readonly- " else: ""
         let stagedText = if self.document != nil and self.document.staged: "-staged- " else: ""
-        let renderDiff = self.diffDocument != nil and self.diffDocument.isInitialized and self.diffChanges.isSome
         let diffText = if renderDiff: "-diff- " else: ""
         let currentRune = if self.document != nil: self.document.runeAt(self.selection.last) else: 0.Rune
         let currentRuneText = if currentRune == 0.Rune: "\\0"
@@ -2886,325 +3048,17 @@ proc createUINui*(self: TextDocumentEditor, nui: var UiBuilder) {.gcsafe, raises
       else:
         discard nui.fillBackground().styleIndex(
           if self.active: UiStyleIndexPanelActive else: UiStyleIndexPanel)
-      nui.nodeStorageParent()
-      nui.getOrCreateTextEditorNuiStorage(nui.currentNode).editor = self
-      let rootIndex = nui.currentNodeIndex
-      # Snapshot per-frame settings for the deferred line builder (buildTextLineNui
-      # runs later and only sees the storage, not self).
-      let storage = nui.getOrCreateTextEditorNuiStorage(nui.frame.nodes[rootIndex].addr)
-      block:
-        if not storage.arena.isValid:
-          storage.arena = initArena()
-        try:
-          storage.theme = self.services.getServiceChecked(ThemeService).theme
-        except:
-          discard
-        try:
-          storage.useHighlight = self.config.getUiSyntaxHighlighting()
-          storage.rainbowParens = self.config.getUiRainbowParentheses()
-          storage.indentGuide = self.config.getUiIndentGuide()
-          storage.whitespaceChar = self.config.getUiWhitespaceChar()
-          storage.lineNumbers = self.config.getUiLineNumbers()
-          storage.cursorLine = self.selection.last.line
-          storage.highlightCurrentLine = self.config.getUiHighlightCurrentLine()
-          storage.proportionalFont = proportional
-          storage.diagnosticsLocation = self.config.getUiDiagnosticsLocation()
-        except:
-          discard
-        try:
-          let foreground = nui.themeTextStyle(UiStyleIndexDefaultText)[].textColor.toColor
-          let colorName = self.config.getUiWhitespaceColor()
-          storage.whitespaceColor = if storage.theme != nil:
-            if colorName.startsWith("&"):
-              storage.theme.colors.getOrDefault(colorName[1..^1],
-                storage.theme.tokenColor("comment", foreground))
-            else:
-              storage.theme.tokenColor(colorName, foreground)
-          else:
-            foreground
-        except:
-          storage.whitespaceColor = color(225/255, 200/255, 200/255)
-        storage.cursorDisplayLine = -1
-        try:
-          if self.displayMap != nil:
-            storage.cursorDisplayLine = self.displayMap.toDisplayPoint(
-              self.selection.last.toPoint).row.int
-        except:
-          discard
-        # Fresh chunk index every frame; the deferred line builder appends while
-        # rendering (mirrors legacy per-frame chunkBounds).
-        storage.chunkIndex.setLen(0)
-        storage.precomputedRows.setLen(0)
-        storage.precomputedIndex.clear()
-        storage.lastRequestedRow = -1
-        # Character metrics measured from the mono font like terminal/render.nim:479,
-        # so the line-number gutter gets an explicit pixel width instead of spaces.
-        var charW = 8.0'f32
-        var charH = 16.0'f32
-        if self.platform != nil:
-          try:
-            charW = self.platform.charWidth.float32
-            charH = self.platform.lineHeight.float32
-          except: discard
-        try:
-          let monoStyle = nui.themeTextStyle(
-            if proportional: UiStyleIndexDefaultText else: UiStyleIndexDefaultMono)[]
-          var tmpText = UiNodeText(text: "M".uiString, fontId: monoStyle.fontId, fontSize: monoStyle.fontSize.float32)
-          let arr = nui.getTextArrangement(tmpText.addr, -1)
-          if arr != nil:
-            if arr.size.x > 0: charW = arr.size.x
-            if arr.size.y > 0: charH = arr.size.y
-        except:
-          discard
-        if charW <= 0: charW = 8.0'f32
-        if charH <= 0: charH = 16.0'f32
-        storage.charWidth = charW
-        storage.lineHeight = charH
-        let lineGap = if self.platform != nil:
-            self.platform.lineDistance.float32
-          else:
-            0.0'f32
-        if storage.lineGap != lineGap and storage.listStorage != nil:
-          storage.listStorage.clearMeasuredHeights()
-        storage.lineGap = lineGap
-        storage.itemHeightHint = charH + storage.lineGap
-        # Total line-number column width ahead of time (mirrors lineNumberBounds in
-        # text_editor.nim:672: digits of the largest number + 1 padding, in pixels).
-        var gutterPx = 0.0'f32
-        try:
-          case storage.lineNumbers
-          of LineNumbers.Absolute:
-            if self.document != nil:
-              gutterPx = (($self.document.numLines).len + 1).float32 * charW
-          of LineNumbers.Relative:
-            gutterPx = (($99).len + 1).float32 * charW
-          else: discard
-        except:
-          discard
-        try:
-          storage.signColumnShow = self.config.getTextSignsShow()
-          if storage.signColumnShow == core_settings.SignColumnShowKind.Number and gutterPx > 0:
-            gutterPx = max(gutterPx, 3 * charW)
-          storage.signColumnWidth =
-            if storage.signColumnShow == core_settings.SignColumnShowKind.Number:
-              max((gutterPx / charW).int - 1, 0)
-            else:
-              self.requiredSignColumnWidth()
-          storage.signColumnWidthPx = storage.signColumnWidth.float32 * charW
-        except:
-          storage.signColumnShow = core_settings.SignColumnShowKind.No
-          storage.signColumnWidth = 0
-          storage.signColumnWidthPx = 0.0'f32
-        storage.gutterWidthPx = gutterPx
-        # Snapshot both diff iterators and their theme colors for the lists.
-        storage.renderDiff = self.diffDocument != nil and
-          self.diffDocument.isInitialized and self.diffChanges.isSome and
-          self.diffDisplayMap != nil
-        # UiColor -> chroma for the gap-darken fallback (legacy darken(0.03)).
-        try:
-          storage.baseBackground = color(bgColor.r, bgColor.g, bgColor.b, bgColor.a)
-        except:
-          storage.baseBackground = color(0.1, 0.1, 0.1)
-        try:
-          storage.highlightInlineChanges = self.config.getUiHighlightInlineChanges()
-        except:
-          storage.highlightInlineChanges = false
-        storage.insertedLineBg = nui.themeStyle(UiStyleIndexDiffInsertedLine)[].fillColor.toColor
-        storage.deletedLineBg = nui.themeStyle(UiStyleIndexDiffRemovedLine)[].fillColor.toColor
-        storage.changedLineBg = nui.themeStyle(UiStyleIndexDiffChangedLine)[].fillColor.toColor
-        storage.insertedTextBg = nui.themeStyle(UiStyleIndexDiffInsertedText)[].fillColor.toColor
-        storage.deletedTextBg = nui.themeStyle(UiStyleIndexDiffRemovedText)[].fillColor.toColor
-        storage.changedTextBg = nui.themeStyle(UiStyleIndexDiffChangedText)[].fillColor.toColor
-        # Fresh forward iterator for this frame, reused across lines (one
-        # construction per frame instead of per line).
-        if self.document != nil and self.displayMap != nil:
-          createNuiIter(self, storage, nui)
-        if storage.renderDiff:
-          createNuiDiffIter(self, storage, nui)
-      # Body – lines via dynamic virtual list; each line is a horizontal node with one child node per chunk.
-      # In fit mode the body uses fitY so the list sizes to its rows (immediate
-      # build, no scrollbar when everything fits).
-      nui.node("text-body"):
-        discard nui.fillX()
-        if fitContentY:
-          discard nui.fitY()
-        else:
-          discard nui.fillY()
-        var lineCount = 0
-        try:
-          if self.document != nil and self.displayMap != nil:
-            lineCount = self.numDisplayLines
-          # In diff view both sides share aligned display rows (diffMap gaps),
-          # but take the max so a longer side is never clipped.
-          if self.diffDocument != nil and self.diffDisplayMap != nil and
-              self.diffChanges.isSome:
-            try:
-              let diffCount = self.diffDisplayMap.toDisplayPoint(
-                self.diffDocument.rope.summary.lines).row.int + 1
-              lineCount = max(lineCount, diffCount)
-            except:
-              discard
-        except:
-          lineCount = 0
-        if lineCount <= 0:
-          let path = if self.document != nil: self.document.filename
-                     elif self.currentDocument != nil: self.currentDocument.filename
-                     else: ""
-          let displayPath = if path.len > 0: path else: "untitled"
-          nui.node:
-            discard nui.fit().textStyleIndex(int(UiStyleIndexDefaultText)).text(displayPath)
-        else:
-          # Calculate diff split width (half the viewport width) for overlay
-          # offsets (highlights, cursors, popups).
-          if storage.renderDiff:
-            storage.diffSplitWidth = nui.currentNode.size.x * 0.5'f32
-          # Keep the list storage so the deferred line builder can replicate
-          # itemTop math for chunk index positions.
-          discard nui.buildTextLinesListNui(rootIndex, lineCount, fitContentY)
-          # Scrollbar change markers for the diff view. Buffer lines from
-          # diffChanges are converted to display lines (the list rows) and
-          # normalized by content height including the trailing spacer; the widget draws
-          # them inside the scrollbar-background node via a deferred build.
-          # Rebuilt every frame so stale markers never linger.
-          block:
-            prof("diff-scrollbar-markers")
-            let editorStorage = nui.getOrCreateTextEditorNuiStorage(nui.frame.nodes[rootIndex].addr)
-            let listStorage = editorStorage.listStorage
-            if listStorage != nil:
-              listStorage.scrollbarMarkers.setLen(0)
-              if editorStorage.renderDiff and self.diffChanges.isSome and
-                  self.displayMap != nil and lineCount > 0:
-                try:
-                  let maxLine = max(self.document.numLines - 1, 0)
-                  for mapping in self.diffChanges.get:
-                    let sFirst = mapping.source.first
-                    let sLast = mapping.source.last
-                    let sEmpty = sFirst == sLast
-                    let tEmpty = mapping.target.first == mapping.target.last
-                    if sEmpty and tEmpty:
-                      continue
-                    # Same kind classification as drawDiffBackgrounds: lines
-                    # only in current are inserted, only in old are deleted,
-                    # present in both are changed.
-                    let kindBg =
-                      if sEmpty: editorStorage.insertedTextBg
-                      elif tEmpty: editorStorage.deletedTextBg
-                      else: editorStorage.changedTextBg
-                    # Target buffer range -> display rows (inclusive start,
-                    # exclusive end). Deleted blocks have an empty target, so
-                    # their height spans the deleted source lines, extending
-                    # upward from the deletion point: the gap sits before the
-                    # surviving line the deletion point maps to.
-                    let cFirst = clamp(mapping.target.first, 0, maxLine)
-                    let cLast = clamp(mapping.target.last, 0, self.document.numLines)
-                    var dFirst = cFirst
-                    var dEnd = cLast
-                    try:
-                      dFirst = self.displayMap.toDisplayPoint(point(cFirst, 0)).row.int
-                      if cLast > cFirst:
-                        dEnd = self.displayMap.toDisplayPoint(point(cLast, 0)).row.int
-                      elif not sEmpty:
-                        dEnd = dFirst
-                        dFirst = dFirst - self.nuiDiffDeletedSpanRows(sFirst, sLast)
-                      else:
-                        dEnd = dFirst
-                    except:
-                      dFirst = cFirst
-                      dEnd = cLast
-                    dFirst = clamp(dFirst, 0, lineCount)
-                    dEnd = clamp(dEnd, dFirst, lineCount)
-                    let span = editorStorage.nuiTextScrollbarSpan(dFirst, dEnd,
-                      nui.frame.nodes[rootIndex].size.y)
-                    listStorage.scrollbarMarkers.add UiScrollbarMarker(
-                      yFrac: span.yFrac,
-                      hFrac: span.hFrac,
-                      color: rgba(kindBg.r.float32, kindBg.g.float32, kindBg.b.float32, kindBg.a.float32))
-                except:
-                  discard
-          # Restore the content scroll anchor if the display map changed, then
-          # apply pending scroll requests stored by scrollTo*/scrollLines.
-          # Request targets are buffer points, converted to rows with the
-          # current display map. Consumed here so the deferred list build lays
-          # out from the new offset this frame.
-          # Requests are kept pending when the viewport height is still unknown.
-          # Skipped in fit mode: all rows are visible, scroll range is zero.
-          if not fitContentY:
-            block:
-              let editorStorage = nui.getOrCreateTextEditorNuiStorage(nui.frame.nodes[rootIndex].addr)
-              let listStorage = editorStorage.listStorage
-              let tec = self.textEditorComponent
-              if listStorage != nil and tec != nil:
-                self.restoreScrollAnchorNui(editorStorage)
-                editorStorage.cacheTextTrailingSpaceHeight(nui.frame.nodes[rootIndex].size.y)
-                var vpH = listStorage.viewportHeight
-                if vpH <= 0.0'f32:
-                  try:
-                    vpH = nui.currentNode.size.y
-                  except:
-                    discard
-                # Cursor margin mirrors the legacy path: relative fraction of the
-                # viewport or margin-in-lines, clamped to the viewport.
-                var marginPx = 0.0'f32
-                try:
-                  if not self.disableScrolling:
-                    let lineH = if editorStorage.lineHeight > 0.0'f32: editorStorage.lineHeight else: textLineHeightHint
-                    if self.config.getTextCursorMarginRelative():
-                      marginPx = clamp(self.config.getTextCursorMargin(), 0.0, 1.0).float32 * 0.5'f32 * vpH
-                    else:
-                      marginPx = clamp(self.config.getTextCursorMargin().float32 * lineH, 0.0'f32, vpH * 0.5'f32 - lineH * 0.5'f32)
-                except:
-                  discard
-                if marginPx < 0.0'f32:
-                  marginPx = 0.0'f32
-                if tec.nuiPendingScrollDeltaY != 0:
-                  listStorage.scrollByY(tec.nuiPendingScrollDeltaY.float32)
-                  tec.nuiPendingScrollDeltaY = 0
-                if tec.nuiPendingScrollToY.isSome:
-                  let t = tec.nuiPendingScrollToY.get
-                  let row = self.displayMap.toDisplayPoint(t.point).row.int
-                  if listStorage.scrollToItemAtOffset(row, t.yOffset.float32, vpH):
-                    tec.nuiPendingScrollToY = none(tuple[point: Point, yOffset: float])
-                elif tec.nuiPendingScrollTo.isSome:
-                  let t = tec.nuiPendingScrollTo.get
-                  let row = self.displayMap.toDisplayPoint(t.point).row.int
-                  if listStorage.scrollToItem(row, vpH, marginPx, t.center, t.centerOffscreen,
-                      rangeHeight = editorStorage.lineHeight):
-                    tec.nuiPendingScrollTo = none(tuple[point: Point, center: bool, centerOffscreen: bool, snap: bool])
-          nui.node("text-mouse-selection"):
-            discard nui.noHover()
-            discard nui.deferBuild(buildTextMouseSelectionNui, rootIndex)
-          nui.node("text-highlight-layer"):
-            discard nui.fillX().fillY().noHover()
-            discard nui.deferBuild(buildTextHighlightsNui, rootIndex)
-          if not storage.renderDiff and self.config.getContextLinesEnabled():
-            nui.node("text-context-lines-layer"):
-              discard nui.fillX().fillY().noHover()
-              discard nui.deferBuild(buildTextContextOverlayNui, rootIndex)
-          # Cursor overlay after the selection layer (paints on top); positions
-          # resolve from the chunk index once the list is laid out.
-          nui.node("text-cursor-layer"):
-            discard nui.fillX().fillY().noHover()
-            discard nui.deferBuild(buildTextCursorNui, rootIndex)
-          # Diff change navigation (▲/▼) after cursors, before popups;
-          # the builder itself gates on renderDiff + config + changes.
-          nui.node("text-diff-nav-layer"):
-            discard nui.fillX().fillY().noHover()
-            discard nui.deferBuild(buildTextDiffNavNui, rootIndex)
-          # Popup overlays after cursors (paint on top); anchors resolve from
-          # the chunk index once the list is laid out (mirrors the legacy
-          # OverlayFunctions at widget_builder_text_document:1877).
-          if self.showCompletions and self.active:
-            nui.node("text-completions-layer"):
-              discard nui.fillX().fillY().noHover()
-              discard nui.deferBuild(buildTextCompletionsNui, rootIndex)
-          if self.hoverComponent != nil and self.hoverComponent.showHover:
-            nui.node("text-hover-layer"):
-              discard nui.fillX().fillY().noHover()
-              discard nui.deferBuild(buildTextHoverNui, rootIndex)
-          if self.showSignatureHelp:
-            nui.node("text-signature-layer"):
-              discard nui.fillX().fillY().noHover()
-              discard nui.deferBuild(buildTextSignatureHelpNui, rootIndex)
-          nui.node("text-sign-column-menu-layer"):
-            discard nui.fillX().fillY().noHover()
-            discard nui.deferBuild(buildTextSignColumnMenuNui, rootIndex)
+      var leader: UiAnchoredVirtualListStorage = nil
+      if renderDiff:
+        nui.node("text-current-pane"):
+          discard nui.anchorsX(0.5, 1).finishAnchors()
+          if fitContentY: discard nui.fitY()
+          else: discard nui.fillY()
+          leader = nui.buildTextEditorPaneNui(self, fitContentY, proportional, true, false, nil)
+        nui.node("text-diff-pane"):
+          discard nui.anchorsX(0, 0.5).finishAnchors()
+          if fitContentY: discard nui.fitY()
+          else: discard nui.fillY()
+          discard nui.buildTextEditorPaneNui(self.diffEditor, fitContentY, proportional, true, true, leader)
+      else:
+        discard nui.buildTextEditorPaneNui(self, fitContentY, proportional, false, false, nil)

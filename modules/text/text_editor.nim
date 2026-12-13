@@ -91,11 +91,12 @@ type TextDocumentEditor* = ref object of DocumentEditor
   selectionAnchors: seq[(Anchor, Anchor)]
 
   displayMap*: DisplayMap
-  diffDisplayMap*: DisplayMap
 
   showDiff: bool = false
   diffTarget: string = ""
-  diffDocument*: TextDocument
+  diffEditor*: TextDocumentEditor ## Independent editor showing the old side of the diff.
+  diffParent*: TextDocumentEditor ## Set on the diff editor, the editor it is the old side of.
+  diffEditorActive*: bool ## Whether the diff editor is the active editor of the diff view.
   diffChanges*: Option[seq[LineMapping]]
   diffRevision: int = 0
 
@@ -179,7 +180,7 @@ type TextDocumentEditor* = ref object of DocumentEditor
   onEditHandle: Id
   onEditHandle2: Id
   onRequestRerenderHandle: Id
-  onRequestRerenderDiffHandle: Id
+  onDiffEditorDirtyHandle: Id
   loadedHandle: Id
   preLoadedHandle: Id
   savedHandle: Id
@@ -328,6 +329,22 @@ proc handleDisplayMapUpdated(self: TextDocumentEditor, displayMap: DisplayMap, o
 proc updateColorOverlays(self: TextDocumentEditor) {.async.}
 proc showSignatureHelpForDelayed*(self: TextDocumentEditor, cursor: Cursor)
 proc hideSignatureHelp*(self: TextDocumentEditor)
+
+proc diffDocument*(self: TextDocumentEditor): TextDocument =
+  if self.diffEditor == nil: nil else: self.diffEditor.document
+
+proc diffDisplayMap*(self: TextDocumentEditor): DisplayMap =
+  if self.diffEditor == nil: nil else: self.diffEditor.displayMap
+
+proc diffMain*(self: TextDocumentEditor): TextDocumentEditor =
+  ## The editor owning the diff state, which is the editor itself unless this is the diff side editor.
+  if self.diffParent != nil: self.diffParent else: self
+
+proc isDiffSide*(self: TextDocumentEditor): bool = self.diffParent != nil
+
+proc activeDiffEditor*(self: TextDocumentEditor): TextDocumentEditor =
+  ## The editor of a diff view which currently receives input.
+  if self.diffEditor != nil and self.diffEditorActive: self.diffEditor else: self
 
 template withoutScrollRequest(self: TextDocumentEditor, body: untyped): untyped =
   ## Run `body` while ignoring scroll requests (e.g. when selections only move
@@ -582,10 +599,8 @@ proc textEditorDeinit*(self: DocumentEditor) =
 
   self.configService.removeStore(self.config)
 
-  if self.diffDocument.isNotNil:
-    self.diffDocument.onRequestRerender.unsubscribe(self.onRequestRerenderDiffHandle)
-    self.diffDocument.deinit()
-    self.diffDocument = nil
+  if self.diffEditor.isNotNil:
+    self.closeDiff()
 
   self.clearDocument()
 
@@ -738,17 +753,12 @@ proc preRender*(self: TextDocumentEditor, bounds: Rect) =
 
   self.textEditorComponent.lineNumberBounds = self.lineNumberBounds()
 
-  let diff = self.diffDocument != nil and self.diffDocument.isInitialized
-
   let charWidth = if self.wrapCharWidth > 0: self.wrapCharWidth.float else: self.platform.charWidth
   # todo: this should account for the line number width
-  let wrapWidth = if self.config.getTextWrapLines():
+  let wrapWidth = if self.diffMain.config.getTextWrapLines():
     let wrapMargin = self.config.getTextWrapMargin()
     let lineNumberWidth = self.lineNumberWidth()
-    var wrapWidth = max(floor((bounds.w - lineNumberWidth) / charWidth).int - wrapMargin, 10)
-    if diff:
-      wrapWidth = max(floor((bounds.w / 2 - lineNumberWidth) / charWidth).int - wrapMargin, 10)
-    wrapWidth
+    max(floor((bounds.w - lineNumberWidth) / charWidth).int - wrapMargin, 10)
   else:
     0
 
@@ -756,12 +766,6 @@ proc preRender*(self: TextDocumentEditor, bounds: Rect) =
 
   if self.displayMap.remoteId != self.document.buffer.remoteId:
     self.displayMap.setBuffer(self.document.buffer.snapshot.clone())
-
-  if diff:
-    if self.diffDisplayMap.remoteId != self.diffDocument.buffer.remoteId:
-      self.diffDisplayMap.setBuffer(self.diffDocument.buffer.snapshot.clone())
-    if self.diffDocument.rope.len > 1:
-      self.diffDisplayMap.update(wrapWidth)
 
   if self.document.rope.len > 1:
     self.displayMap.update(wrapWidth)
@@ -791,14 +795,33 @@ proc handleDocumentChanged*(self: TextDocumentEditor) =
 proc textEditorHandleActivate(self: DocumentEditor) =
   let self = self.TextDocumentEditor
   self.startBlinkCursorTask()
+  if self.diffEditor.isNotNil and self.diffEditorActive:
+    self.diffEditor.active = true
 
 proc textEditorHandleDeactivate(self: DocumentEditor) =
   let self = self.TextDocumentEditor
   log lvlInfo, fmt"Deactivate '{self.document.filename}'"
+  if self.diffEditor.isNotNil:
+    self.diffEditor.active = false
   if self.blinkCursorTask.isNotNil:
     self.blinkCursorTask.pause()
     self.cursorVisible = true
     self.markDirty()
+
+proc textEditorGetActiveSubEditor(self: DocumentEditor): DocumentEditor {.gcsafe, raises: [].} =
+  self.TextDocumentEditor.activeDiffEditor()
+
+proc setDiffEditorActive*(self: TextDocumentEditor, active: bool) =
+  ## Makes the diff (old) side or the main side of a diff view receive input.
+  let self = self.diffMain
+  let active = active and self.diffEditor.isNotNil
+  if self.diffEditorActive == active:
+    return
+  self.diffEditorActive = active
+  if self.diffEditor.isNotNil:
+    self.diffEditor.active = active and self.active
+    self.diffEditor.markDirty()
+  self.markDirty()
 
 proc disableScrolling*(self: TextDocumentEditor): bool =
   self.config.getTextDisableScrolling()
@@ -2047,20 +2070,43 @@ proc getNextDiagnostic*(self: TextDocumentEditor, cursor: Cursor, severity: int 
   return cursor.toSelection
 
 proc closeDiff*(self: TextDocumentEditor) =
-  if self.diffDocument.isNil:
+  if self.diffEditor.isNil:
     return
   self.showDiff = false
   self.displayMap.diffMap.clear()
-  self.diffDisplayMap = DisplayMap.new()
-  discard self.diffDisplayMap.wrapMap.onUpdated.subscribe (args: (WrapMap, WrapMapSnapshot)) => self.handleWrapMapUpdated(args[0], args[1])
-  discard self.diffDisplayMap.onUpdated.subscribe (args: (DisplayMap, DisplayMapSnapshot)) => self.handleDisplayMapUpdated(args[0], args[1])
 
   self.cursorHistories.setLen(0)
-  self.diffDocument.onRequestRerender.unsubscribe(self.onRequestRerenderDiffHandle)
-  self.diffDocument.deinit()
-  self.diffDocument = nil
+  let diffEditor = self.diffEditor
+  let diffDocument = diffEditor.document
+  self.diffEditor = nil
+  self.diffEditorActive = false
+  diffEditor.onMarkedDirty.unsubscribe(self.onDiffEditorDirtyHandle)
+  diffEditor.diffParent = nil
+  diffEditor.deinit()
+  if diffDocument.isNotNil:
+    diffDocument.deinit()
   self.diffTarget = ""
   self.markDirty()
+
+proc ensureDiffEditor(self: TextDocumentEditor): TextDocumentEditor =
+  ## Creates the independent editor for the old side of the diff if it doesn't exist yet.
+  if self.diffEditor.isNotNil:
+    return self.diffEditor
+
+  let diffDocument = newTextDocument(self.services, language=self.document.languageId.some, createLanguageServer = false)
+  diffDocument.usage = "text-diff"
+  let diffEditor = newTextEditor(diffDocument, self.services, newJexObject())
+  diffEditor.usage = "text-diff"
+  diffEditor.renderHeader = false
+  diffEditor.diffParent = self
+  self.diffEditor = diffEditor
+
+  # The diff editor isn't part of a view, so forward render requests to the main editor.
+  self.onDiffEditorDirtyHandle = diffEditor.onMarkedDirty.subscribe () => self.onMarkedDirty.invoke()
+  discard diffEditor.displayMap.wrapMap.onUpdated.subscribe (args: (WrapMap, WrapMapSnapshot)) => self.handleWrapMapUpdated(args[0], args[1])
+  discard diffEditor.displayMap.onUpdated.subscribe (args: (DisplayMap, DisplayMapSnapshot)) => self.handleDisplayMapUpdated(args[0], args[1])
+  discard diffEditor.displayMap.diffMap.onInlineDiffsUpdated.subscribe (args: (DiffMap,)) => self.markDirty()
+  return diffEditor
 
 proc getPrevChange*(self: TextDocumentEditor, cursor: Cursor): Selection =
   if self.diffChanges.isNone:
@@ -2125,11 +2171,7 @@ proc updateDiffAsync*(self: TextDocumentEditor, gotoFirstDiff: bool = false, for
       if self.document.isNil or self.diffRevision > revision or not self.showDiff:
         return
 
-      if self.diffDocument.isNil:
-        self.diffDocument = newTextDocument(self.services, language=self.document.languageId.some, createLanguageServer = false)
-        self.diffDocument.usage = "text-diff"
-        self.onRequestRerenderDiffHandle = self.diffDocument.onRequestRerender.subscribe () =>
-          self.markDirty()
+      discard self.ensureDiffEditor()
 
       self.diffChanges = some(diffLines(diffContent, self.document.rope))
       self.diffDocument.languageId = self.document.languageId
@@ -2152,11 +2194,7 @@ proc updateDiffAsync*(self: TextDocumentEditor, gotoFirstDiff: bool = false, for
       # Note: this currently clears the diff document
       self.document.content = stagedFileContent
 
-      if self.diffDocument.isNil:
-        self.diffDocument = newTextDocument(self.services, language=self.document.languageId.some, createLanguageServer = false)
-        self.diffDocument.usage = "text-diff"
-        self.onRequestRerenderDiffHandle = self.diffDocument.onRequestRerender.subscribe () =>
-          self.markDirty()
+      discard self.ensureDiffEditor()
 
       self.diffChanges = changes
       self.diffDocument.languageId = self.document.languageId
@@ -2172,11 +2210,7 @@ proc updateDiffAsync*(self: TextDocumentEditor, gotoFirstDiff: bool = false, for
       if self.document.isNil or self.diffRevision > revision or not self.showDiff:
         return
 
-      if self.diffDocument.isNil:
-        self.diffDocument = newTextDocument(self.services, language=self.document.languageId.some, createLanguageServer = false)
-        self.diffDocument.usage = "text-diff"
-        self.onRequestRerenderDiffHandle = self.diffDocument.onRequestRerender.subscribe () =>
-          self.markDirty()
+      discard self.ensureDiffEditor()
 
       self.diffChanges = changes
       self.diffDocument.languageId = self.document.languageId
@@ -2184,7 +2218,7 @@ proc updateDiffAsync*(self: TextDocumentEditor, gotoFirstDiff: bool = false, for
       self.diffDocument.content = stagedFileContent
 
     assert self.diffDocument.isNotNil
-    self.diffDisplayMap.setBuffer(self.diffDocument.buffer.snapshot.clone())
+    self.diffEditor.displayMap.setBuffer(self.diffDocument.buffer.snapshot.clone())
     self.displayMap.diffMap.update(self.diffChanges, self.diffDisplayMap.wrapMap.snapshot, reverse = true)
     self.diffDisplayMap.diffMap.update(self.diffChanges, self.displayMap.wrapMap.snapshot, reverse = false)
 
@@ -4741,24 +4775,21 @@ proc newTextEditor*(document: TextDocument, services: Services, initialSettings:
   self.vfs = self.services.getServiceChecked(VFSService).vfs
   self.commands = self.services.getServiceChecked(CommandService)
   self.displayMap = DisplayMap.new()
-  self.diffDisplayMap = DisplayMap.new()
   self.getStateImpl = textEditorGetStateJson
   self.restoreStateImpl = textEditorRestoreStateJson
   self.deinitImpl = textEditorDeinit
   self.handleActionImpl = textEditorHandleAction
   self.setDocumentImpl = textEditorSetDocument
   self.getEventHandlersImpl = textEditorGetEventHandlers
+  self.getActiveSubEditorImpl = textEditorGetActiveSubEditor
   self.handleActivateImpl = textEditorHandleActivate
   self.handleDeactivateImpl = textEditorHandleDeactivate
   discard self.displayMap.overlay.onUpdated.subscribe proc(args: (OverlayMap, OverlayMapSnapshot, Patch[OverlayPoint], seq[int])) =
     if not self.textEditorComponent.isNil:
       self.textEditorComponent.onOverlaysChanged.invoke((args[3],))
   discard self.displayMap.wrapMap.onUpdated.subscribe (args: (WrapMap, WrapMapSnapshot)) => self.handleWrapMapUpdated(args[0], args[1])
-  discard self.diffDisplayMap.wrapMap.onUpdated.subscribe (args: (WrapMap, WrapMapSnapshot)) => self.handleWrapMapUpdated(args[0], args[1])
   discard self.displayMap.onUpdated.subscribe (args: (DisplayMap, DisplayMapSnapshot)) => self.handleDisplayMapUpdated(args[0], args[1])
-  discard self.diffDisplayMap.onUpdated.subscribe (args: (DisplayMap, DisplayMapSnapshot)) => self.handleDisplayMapUpdated(args[0], args[1])
   discard self.displayMap.diffMap.onInlineDiffsUpdated.subscribe (args: (DiffMap,)) => self.markDirty()
-  discard self.diffDisplayMap.diffMap.onInlineDiffsUpdated.subscribe (args: (DiffMap,)) => self.markDirty()
 
   assert initialSettings != nil
   self.config = self.configService.addStore("editor/" & $self.id, &"settings://editor/{self.id}", settings = initialSettings)

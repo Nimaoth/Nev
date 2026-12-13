@@ -47,6 +47,7 @@
   (active-command addCursorBelow [] () "")
   (active-command addCursorAbove [] () "")
   (active-command closeDiff [] () "")
+  (active-command setDiffEditorActive [(active bool true)] () "Whether the old side (true) or the current side (false) of the diff view should receive input")
   (active-command rerender [] () "")
   (active-command clearOverlays [(id int -1)] () "")
   (active-command addOverlay [(selection Selection) (text string) (id int) (scope string) (bias Bias) (renderId int 0) (location overlay_map.OverlayRenderLocation overlay_map.OverlayRenderLocation.Inline)] () "")

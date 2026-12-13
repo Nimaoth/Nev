@@ -47,7 +47,7 @@ proc newCommandFixture(content: string, split = false): CommandFixture =
     let patch = overlay.snapshot.addOverlay(point(0, 1)...point(0, 1), "XY", id)
     overlay.onUpdated.invoke((overlay, old, patch, @[id]))
 
-proc render(f: var CommandFixture, mesh = false, diff = false) =
+proc render(f: var CommandFixture, mesh = false) =
   discard f.builder.beginUiFrame(300, 200)
   createNuiIter(f.editor, f.storage, f.builder)
   f.storage.textIter.seekLine(0)
@@ -55,17 +55,8 @@ proc render(f: var CommandFixture, mesh = false, diff = false) =
   f.storage.chunkIndex.setLen(0)
   f.builder.node:
     discard f.builder.size(300, 200)
-    if diff:
-      f.builder.nodeStorage(f.builder.currentNode, f.storage)
-      let root = f.builder.currentNodeIndex
-      f.editor.diffDocument = f.editor.document
-      f.editor.diffDisplayMap = f.editor.displayMap
-      createNuiDiffIter(f.editor, f.storage, f.builder)
-      f.storage.diffIterNextRow = -1
-      f.builder.buildTextDiffLineNui(0, root)
-    else:
-      var height = 20.0'f32
-      f.builder.buildInteractiveTextLineNui(0, f.storage, f.editor, height)
+    var height = 20.0'f32
+    f.builder.buildInteractiveTextLineNui(0, f.storage, f.editor, height)
   f.builder.endUiFrame(buildMeshRenderCommands = mesh)
 
 suite "Text line rendering":
@@ -150,14 +141,6 @@ suite "Text line rendering":
     check f.builder.frame.texts[node.textIndex.int - 1].text.value == " "
     check entry.point == entry.endPoint
 
-  test "read-only diff chunks retain separate text nodes":
-    var f = newCommandFixture("abc", split = true)
-    f.render(diff = true)
-    var texts: seq[string]
-    for i, node in f.builder.frame.nodes:
-      if node.textIndex > 0:
-        texts.add f.builder.nodeText(i).text.value
-    check texts == @["a", "XY", "bc"]
 
   test "context chunk styles sizes and underlines survive rendering":
     var b = newBuilder(measureCommandText)

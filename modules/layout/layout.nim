@@ -585,7 +585,7 @@ when implModule:
     view.editor.markDirty(notify)
 
   proc editorViewGetEventHandlers(view: EditorView, inject: Table[string, EventHandler]): seq[EventHandler] =
-    view.editor.getEventHandlers(inject)
+    view.editor.getActiveSubEditor().getEventHandlers(inject)
 
   proc editorViewGetActiveEditor(self: EditorView): Option[DocumentEditor] =
     self.editor.some
