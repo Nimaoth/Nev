@@ -11,8 +11,8 @@ include module_base
 
 # Implementation
 when implModule:
-  import std/[sets, math, sequtils, os, osproc, streams, uri]
-  import misc/[custom_logger, util, id, myjsonutils, jsonex, rope_utils, async_process, custom_async, delayed_task]
+  import std/[sets, math, sequtils, os, uri]
+  import misc/[custom_logger, util, id, myjsonutils, jsonex, rope_utils, custom_async, delayed_task]
   import text_component, event_service, document_editor, document, view, layout/layout, command_component, platform, view_panel, config_provider
   import nimsumtree/[buffer, clock, rope]
   import command_service, workspace, config_component, text_editor_component, session
@@ -183,12 +183,6 @@ when implModule:
       discard text.edit([range], [range], [message])
     view.commitEditor.getTextEditorComponent().get.selection = text.content.endPoint.toRange
 
-  proc runGitCommand*(self: GitUiView, args: seq[string], workingDir: string): Future[seq[string]] {.gcsafe, async: (raises: []).} =
-    try:
-      return await runProcessAsync("git", args, workingDir = workingDir, log = false)
-    except CatchableError:
-      return @[]
-
   proc requestRender(self: GitUiView) =
     self.markDirty()
     let platformService = getServiceChecked(PlatformService)
@@ -339,12 +333,7 @@ when implModule:
   proc refreshBranchesAsync(self: GitUiView, repo: RepoState) {.async: (raises: []).} =
     if repo.vcs.name != "Git":
       return
-    let output = await self.runGitCommand(@["branch", "-a"], repo.vcs.root)
-    var branchesSeq: seq[string] = @["HEAD"]
-    for line in output:
-      if line.len > 0 and not line.startsWith("* "):
-        branchesSeq.add line.strip()
-    repo.branches = branchesSeq
+    repo.branches = @["HEAD"] & await repo.vcs.getBranches()
     self.rebuildTree()
     self.requestRender()
 
@@ -436,11 +425,12 @@ when implModule:
   proc stageChangelist(view: GitUiView, repo: RepoState, changelist: VCSChangelist,
       stage: bool) {.async: (raises: []).} =
     if repo.vcs.name == "Git":
-      let output = await view.runGitCommand(
-        if stage: @["add", "-A"] else: @["reset", "-q"], repo.vcs.root)
-      let message = output.join("\n").strip()
-      if message.len > 0:
-        view.setMessage(message)
+      let res = await (if stage: repo.vcs.stageAll() else: repo.vcs.unstageAll())
+      if res.message.len > 0:
+        if res.success:
+          view.setMessage(res.message)
+        else:
+          view.setError(res.message)
     else:
       for file in changelist.files:
         discard await (if stage: repo.vcs.stageFile(file.path) else: repo.vcs.unstageFile(file.path))
@@ -877,22 +867,20 @@ when implModule:
         view.markDirty()
         view.platform.requestRender()
 
-  # Runs git in `repo`; `onComplete` runs after the command finished.
-  template runGitAsync(view: GitUiView, repo: RepoState, args: seq[string], onComplete: untyped): untyped =
+  # Runs a VCS operation for `repo`; `onComplete` runs after it succeeded.
+  template runVcsAsync(view: GitUiView, repo: RepoState, operation: untyped, onComplete: untyped): untyped =
     if repo == nil:
       view.setError("No git repository found")
       return
-    let root = repo.vcs.root
-    proc gitTask() {.async: (raises: []).} =
-      try:
-        let output = await runProcessAsync("git", args, workingDir = root)
-        let msg = output.join("\n").strip()
-        if msg != "":
-          view.setMessage(msg)
-        onComplete
-      except CatchableError as e:
-        log lvlWarn, "Failed to run git command: " & $e.msg
-    asyncSpawn gitTask()
+    proc vcsTask() {.async: (raises: []).} =
+      let res = await operation
+      if not res.success:
+        view.setError(if res.message.len > 0: res.message else: "Command failed")
+        return
+      if res.message != "":
+        view.setMessage(res.message)
+      onComplete
+    asyncSpawn vcsTask()
 
   proc gitUiToggle(view: GitUiView) =
     let layout = getServiceChecked(LayoutService)
@@ -930,7 +918,7 @@ when implModule:
       view.setError("Finish editing first")
       return
     let repo = view.currentRepo()
-    view.runGitAsync(repo, @["push"]):
+    view.runVcsAsync(repo, repo.vcs.push()):
       view.setMessage("Pushed")
       asyncSpawn view.refreshStatusAsync()
 
@@ -939,7 +927,7 @@ when implModule:
       view.setError("Finish editing first")
       return
     let repo = view.currentRepo()
-    view.runGitAsync(repo, @["pull"]):
+    view.runVcsAsync(repo, repo.vcs.pull()):
       view.setMessage("Pulled")
       asyncSpawn view.refreshStatusAsync()
       asyncSpawn view.refreshRepoAsync(repo)
@@ -949,7 +937,7 @@ when implModule:
       view.setError("Finish editing first")
       return
     let repo = view.currentRepo()
-    view.runGitAsync(repo, @["stash"]):
+    view.runVcsAsync(repo, repo.vcs.stash()):
       asyncSpawn view.refreshStatusAsync()
       asyncSpawn view.refreshChangelistsAsync(repo)
 
@@ -958,12 +946,12 @@ when implModule:
       view.setError("Finish editing first")
       return
     let repo = view.currentRepo()
-    view.runGitAsync(repo, @["stash", "pop"]):
+    view.runVcsAsync(repo, repo.vcs.stashPop()):
       asyncSpawn view.refreshStatusAsync()
       asyncSpawn view.refreshChangelistsAsync(repo)
 
-  proc commitRepo(view: GitUiView, repo: RepoState, args: seq[string]) =
-    view.runGitAsync(repo, args):
+  proc commitRepo(view: GitUiView, repo: RepoState, message: string, amend = false) =
+    view.runVcsAsync(repo, repo.vcs.commit(message, amend)):
       view.messages.del(repo.vcs.root)
       asyncSpawn view.refreshStatusAsync()
       asyncSpawn view.refreshCommitsAsync(repo)
@@ -1011,7 +999,7 @@ when implModule:
       view.startMessageEdit(repo)
       view.setError("No commit message specified")
       return
-    view.commitRepo(repo, @["commit", "-m", msg.strip()])
+    view.commitRepo(repo, msg.strip())
 
   proc gitUiCommitAmend(view: GitUiView) =
     if view.editCommit:
@@ -1022,7 +1010,7 @@ when implModule:
       view.setError("No git repository found")
       return
     let msg = view.messages.getOrDefault(repo.vcs.root).strip()
-    view.commitRepo(repo, if msg.len > 0: @["commit", "--amend", "-m", msg] else: @["commit", "--amend", "--no-edit"])
+    view.commitRepo(repo, msg, amend = true)
 
   proc gitUiCommitEditStart(view: GitUiView) =
     let repo = view.currentRepo()
@@ -1059,7 +1047,7 @@ when implModule:
       if msg.strip().len == 0:
         view.setError("No commit message specified")
       else:
-        view.commitRepo(repo, @["commit", "-m", msg.strip()])
+        view.commitRepo(repo, msg.strip())
 
   proc gitUiSwitchBranch(view: GitUiView) =
     if view.editCommit:
@@ -1070,7 +1058,7 @@ when implModule:
       view.setError("Select a commit or branch first")
       return
     let repo = selected.repo
-    view.runGitAsync(repo, @["checkout", selected.id]):
+    view.runVcsAsync(repo, repo.vcs.checkoutRevision(selected.id)):
       asyncSpawn view.refreshStatusAsync()
       asyncSpawn view.refreshRepoAsync(repo)
 
@@ -1079,7 +1067,7 @@ when implModule:
       view.setError("Finish editing first")
       return
     let repo = view.currentRepo()
-    view.runGitAsync(repo, @["fetch", "--all"]):
+    view.runVcsAsync(repo, repo.vcs.fetch()):
       asyncSpawn view.refreshStatusAsync()
 
   proc gitUiResetSoft(view: GitUiView) =
@@ -1087,7 +1075,7 @@ when implModule:
       view.setError("Finish editing first")
       return
     let repo = view.currentRepo()
-    view.runGitAsync(repo, @["reset", "--soft", "HEAD~1"]):
+    view.runVcsAsync(repo, repo.vcs.resetSoft()):
       discard
 
   proc gitUiStageAll(view: GitUiView) =
@@ -1095,7 +1083,7 @@ when implModule:
       view.setError("Finish editing first")
       return
     let repo = view.currentRepo()
-    view.runGitAsync(repo, @["add", "-A"]):
+    view.runVcsAsync(repo, repo.vcs.stageAll()):
       asyncSpawn view.refreshStatusAsync()
       asyncSpawn view.refreshChangelistsAsync(repo)
 
@@ -1179,28 +1167,12 @@ when implModule:
     if not view.refreshing:
       view.refreshTask.reschedule()
 
-  proc checkIgnoredPaths(args: tuple[root: string, paths: seq[string], directories: bool]):
-      tuple[output: string, exitCode: int, error: string] {.gcsafe, raises: [].} =
-    prof("checkIgnoredPaths")
-    try:
-      var commandArgs = @["check-ignore", "-z", "--stdin"]
-      if args.directories:
-        commandArgs.add "--no-index"
-      let process = startProcess("git", workingDir = args.root,
-        args = commandArgs,
-        options = {poUsePath, poStdErrToStdOut})
-      defer: process.close()
-      process.inputStream.write(args.paths.join("\0") & "\0")
-      process.inputStream.close()
-      var buffer = newString(4096)
-      while true:
-        let count = process.outputStream.readData(buffer[0].addr, buffer.len)
-        if count == 0:
-          break
-        result.output.add buffer[0 ..< count]
-      result.exitCode = process.waitForExit()
-    except CatchableError as e:
-      result.error = e.msg
+  proc vcsForRoot(view: GitUiView, root: string): Option[VersionControlSystem] =
+    if root.len == 0:
+      return
+    for vcs in view.vcsService.versionControlSystems:
+      if vcs.root == root:
+        return vcs.some
 
   proc watchablePaths(view: GitUiView, paths: seq[string],
       root: string, directories: bool = false): Future[seq[string]] {.async: (raises: []).} =
@@ -1212,7 +1184,8 @@ when implModule:
           (directories and symlinkExists(vfs.localize(path))):
         continue
       candidates.add path
-    if root.len == 0:
+    let vcs = view.vcsForRoot(root)
+    if vcs.isNone:
       return candidates
     # Bound pipe traffic, and use NUL delimiters for unusual folder names.
     for start in countup(0, candidates.high, 32):
@@ -1221,19 +1194,13 @@ when implModule:
       for path in batch:
         let kind = if directories: FileKind.Directory.some else: await vfs.getFileKind(path)
         localPaths.add vfs.localize(path) & (if kind == FileKind.Directory.some: "/" else: "")
-      try:
-        let checked = await spawnAsync(checkIgnoredPaths,
-          (root: vfs.localize(root), paths: localPaths, directories: directories))
-        if checked.error.len > 0 or checked.exitCode notin {0, 1}:
-          log lvlError, &"Failed to check Git ignore rules in '{root}': {checked.error} {checked.output}"
-          continue
-        let ignored = checked.output.split('\0').toHashSet
-        for i, path in batch:
-          if localPaths[i] notin ignored:
-            result.add path
-      except CancelledError as e:
-        log lvlWarn, &"Cancelled Git ignore check in '{root}': {e.msg}"
-        return
+      let checked = await vcs.get.checkIgnored(localPaths, directories)
+      if checked.isNone:
+        continue
+      let ignored = checked.get.toHashSet
+      for i, path in batch:
+        if localPaths[i] notin ignored:
+          result.add path
 
   proc watchRepositoryDirectory(view: GitUiView, path: string,
     rescan: bool = false, root: string = "") {.async: (raises: []).}

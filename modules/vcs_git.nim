@@ -11,7 +11,7 @@ include module_base
 {.push raises: [].}
 
 when implModule:
-  import std/[tables, uri, algorithm]
+  import std/[tables, uri, algorithm, osproc, streams]
   import misc/diff
   import service, config_provider
   import misc/[delayed_task]
@@ -136,61 +136,21 @@ when implModule:
     if vcs.isNone:
       return
 
-    var reff: string
-    if staged:
-      reff = "HEAD"
-    elif commit.len > 0:
-      reff = commit
-    else:
-      reff = "HEAD"
-
-    if staged:
-      try:
-        let stagedArgs = @["diff", "--staged", "--name-only"]
-        let stagedLines = runProcessAsync("git", stagedArgs, workingDir=vcs.get.root, log = true).await
-        for line in stagedLines:
-          if line.len == 0:
-            continue
-          let fullPath = vcs.get.root // line
-          let name = line.splitPath.tail
-          if dirExists(fullPath):
-            if name notin listing.folders:
-              listing.folders.add name
-          else:
-            if name notin listing.files:
-              listing.files.add name
-      except CatchableError:
-        discard
-    elif reff.startsWith("stash@{"):
-      try:
-        let args = @["stash", "show", reff]
-        let lines = runProcessAsync("git", args, workingDir=vcs.get.root, log = false).await
-
-        for line in lines:
-          if line.len == 0:
-            continue
-          let i = line.rfind("|")
-          if i == -1:
-            continue
-          let fullPath = line[0..<i].strip()
-          let name = fullPath
-          if name notin listing.files:
-            listing.files.add name
-      except CatchableError:
-        discard
-
-    else:
-      try:
-        let args = @["diff-tree", "--no-commit-id", "--name-only", "-r", reff]
-        let lines = runProcessAsync("git", args, workingDir=vcs.get.root, log = true).await
-
-        for line in lines:
-          if line.len == 0:
-            continue
-          listing.files.add line
-      except CatchableError:
-        discard
-
+    let reff = if commit.len > 0 and not staged: commit else: "HEAD"
+    let files = await vcs.get.getRevisionFiles(if staged: "staged" else: reff)
+    for line in files:
+      if line.len == 0:
+        continue
+      if staged:
+        # Staged changes are listed by file name only.
+        let name = line.splitPath.tail
+        if dirExists(vcs.get.root // line):
+          if name notin listing.folders:
+            listing.folders.add name
+        elif name notin listing.files:
+          listing.files.add name
+      elif line notin listing.files:
+        listing.files.add line
     listing.folders.sort()
     listing.files.sort()
     return listing
@@ -494,6 +454,75 @@ when implModule:
     except CatchableError:
       return @[]
 
+  proc runGit(self: VersionControlSystemGit, args: seq[string]): Future[VCSCommandResult] {.gcsafe, async: (raises: []).} =
+    try:
+      let output = await runProcessAsync("git", args, workingDir = self.root)
+      return VCSCommandResult(success: true, message: output.join("\n").strip())
+    except CatchableError as e:
+      log lvlWarn, "Failed to run git command: " & e.msg
+      return VCSCommandResult(success: false, message: e.msg)
+
+  proc gitGetBranches(self: VersionControlSystemGit): Future[seq[string]] {.gcsafe, async: (raises: []).} =
+    try:
+      let lines = await runProcessAsync("git", @["branch", "-a"], workingDir = self.root, log = false)
+      for line in lines:
+        if line.len > 0 and not line.startsWith("* "):
+          result.add line.strip()
+    except CatchableError:
+      discard
+
+  proc gitGetRevisionFiles(self: VersionControlSystemGit, revision: string): Future[seq[string]] {.gcsafe, async: (raises: []).} =
+    try:
+      if revision == "staged":
+        return await runProcessAsync("git", @["diff", "--staged", "--name-only"], workingDir = self.root)
+      elif revision.startsWith("stash@{"):
+        let lines = await runProcessAsync("git", @["stash", "show", revision], workingDir = self.root, log = false)
+        for line in lines:
+          let i = line.rfind("|")
+          if i != -1:
+            result.add line[0..<i].strip()
+      else:
+        return await runProcessAsync("git", @["diff-tree", "--no-commit-id", "--name-only", "-r", revision], workingDir = self.root)
+    except CatchableError:
+      discard
+
+  proc checkIgnoredPaths(args: tuple[root: string, paths: seq[string], directories: bool]):
+      tuple[output: string, exitCode: int, error: string] {.gcsafe, raises: [].} =
+    try:
+      var commandArgs = @["check-ignore", "-z", "--stdin"]
+      if args.directories:
+        commandArgs.add "--no-index"
+      let process = startProcess("git", workingDir = args.root,
+        args = commandArgs,
+        options = {poUsePath, poStdErrToStdOut})
+      defer: process.close()
+      process.inputStream.write(args.paths.join("\0") & "\0")
+      process.inputStream.close()
+      var buffer = newString(4096)
+      while true:
+        let count = process.outputStream.readData(buffer[0].addr, buffer.len)
+        if count == 0:
+          break
+        result.output.add buffer[0 ..< count]
+      result.exitCode = process.waitForExit()
+    except CatchableError as e:
+      result.error = e.msg
+
+  proc gitCheckIgnored(self: VersionControlSystemGit, paths: seq[string], directories: bool): Future[Option[seq[string]]] {.gcsafe, async: (raises: []).} =
+    try:
+      let checked = await spawnAsync(checkIgnoredPaths, (root: self.root, paths: paths, directories: directories))
+      if checked.error.len > 0 or checked.exitCode notin {0, 1}:
+        log lvlError, &"Failed to check Git ignore rules in '{self.root}': {checked.error} {checked.output}"
+        return seq[string].none
+      var ignored = newSeq[string]()
+      for path in checked.output.split('\0'):
+        if path.len > 0:
+          ignored.add path
+      return ignored.some
+    except CatchableError as e:
+      log lvlWarn, &"Cancelled Git ignore check in '{self.root}': {e.msg}"
+      return seq[string].none
+
   proc newVersionControlSystemGit*(root: string, settings: ConfigStore): VersionControlSystemGit =
     new result
     result.name = "Git"
@@ -521,6 +550,35 @@ when implModule:
       return await self.VersionControlSystemGit.gitGetFileChanges(path, staged)
     result.getStashesImpl = proc(self: VersionControlSystem, maxCount: int = 50, filter: string = ""): Future[seq[VCSStashInfo]] {.gcsafe, async: (raises: []).} =
       return await self.VersionControlSystemGit.gitGetStashes(maxCount, filter)
+    result.getBranchesImpl = proc(self: VersionControlSystem): Future[seq[string]] {.gcsafe, async: (raises: []).} =
+      return await self.VersionControlSystemGit.gitGetBranches()
+    result.getRevisionFilesImpl = proc(self: VersionControlSystem, revision: string): Future[seq[string]] {.gcsafe, async: (raises: []).} =
+      return await self.VersionControlSystemGit.gitGetRevisionFiles(revision)
+    result.checkIgnoredImpl = proc(self: VersionControlSystem, paths: seq[string], directories: bool): Future[Option[seq[string]]] {.gcsafe, async: (raises: []).} =
+      return await self.VersionControlSystemGit.gitCheckIgnored(paths, directories)
+    result.stageAllImpl = proc(self: VersionControlSystem): Future[VCSCommandResult] {.gcsafe, async: (raises: []).} =
+      return await self.VersionControlSystemGit.runGit(@["add", "-A"])
+    result.unstageAllImpl = proc(self: VersionControlSystem): Future[VCSCommandResult] {.gcsafe, async: (raises: []).} =
+      return await self.VersionControlSystemGit.runGit(@["reset", "-q"])
+    result.commitImpl = proc(self: VersionControlSystem, message: string, amend: bool): Future[VCSCommandResult] {.gcsafe, async: (raises: []).} =
+      let args = if not amend: @["commit", "-m", message]
+        elif message.len > 0: @["commit", "--amend", "-m", message]
+        else: @["commit", "--amend", "--no-edit"]
+      return await self.VersionControlSystemGit.runGit(args)
+    result.checkoutRevisionImpl = proc(self: VersionControlSystem, revision: string): Future[VCSCommandResult] {.gcsafe, async: (raises: []).} =
+      return await self.VersionControlSystemGit.runGit(@["checkout", revision])
+    result.resetSoftImpl = proc(self: VersionControlSystem): Future[VCSCommandResult] {.gcsafe, async: (raises: []).} =
+      return await self.VersionControlSystemGit.runGit(@["reset", "--soft", "HEAD~1"])
+    result.stashImpl = proc(self: VersionControlSystem): Future[VCSCommandResult] {.gcsafe, async: (raises: []).} =
+      return await self.VersionControlSystemGit.runGit(@["stash"])
+    result.stashPopImpl = proc(self: VersionControlSystem): Future[VCSCommandResult] {.gcsafe, async: (raises: []).} =
+      return await self.VersionControlSystemGit.runGit(@["stash", "pop"])
+    result.pushImpl = proc(self: VersionControlSystem): Future[VCSCommandResult] {.gcsafe, async: (raises: []).} =
+      return await self.VersionControlSystemGit.runGit(@["push"])
+    result.pullImpl = proc(self: VersionControlSystem): Future[VCSCommandResult] {.gcsafe, async: (raises: []).} =
+      return await self.VersionControlSystemGit.runGit(@["pull"])
+    result.fetchImpl = proc(self: VersionControlSystem): Future[VCSCommandResult] {.gcsafe, async: (raises: []).} =
+      return await self.VersionControlSystemGit.runGit(@["fetch", "--all"])
 
     let self = result
     asyncSpawn self.gitUpdateStatus()

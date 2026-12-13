@@ -37,6 +37,10 @@ type
     date*: string
     author*: string
 
+  VCSCommandResult* = object
+    success*: bool
+    message*: string
+
   VersionControlSystem* = ref object of RootObj
     name*: string
     root*: string
@@ -54,6 +58,19 @@ type
     getChangedFilesImpl*: proc(self: VersionControlSystem): Future[seq[VCSChangelist]] {.gcsafe, async: (raises: []).}
     getCommitHistoryImpl*: proc(self: VersionControlSystem, maxCount: int = 50): Future[seq[VCSCommitInfo]] {.gcsafe, async: (raises: []).}
     getStashesImpl*: proc(self: VersionControlSystem, maxCount: int = 50, filter: string = ""): Future[seq[VCSStashInfo]] {.gcsafe, async: (raises: []).}
+    getBranchesImpl*: proc(self: VersionControlSystem): Future[seq[string]] {.gcsafe, async: (raises: []).}
+    getRevisionFilesImpl*: proc(self: VersionControlSystem, revision: string): Future[seq[string]] {.gcsafe, async: (raises: []).}
+    checkIgnoredImpl*: proc(self: VersionControlSystem, paths: seq[string], directories: bool): Future[Option[seq[string]]] {.gcsafe, async: (raises: []).}
+    stageAllImpl*: proc(self: VersionControlSystem): Future[VCSCommandResult] {.gcsafe, async: (raises: []).}
+    unstageAllImpl*: proc(self: VersionControlSystem): Future[VCSCommandResult] {.gcsafe, async: (raises: []).}
+    commitImpl*: proc(self: VersionControlSystem, message: string, amend: bool): Future[VCSCommandResult] {.gcsafe, async: (raises: []).}
+    checkoutRevisionImpl*: proc(self: VersionControlSystem, revision: string): Future[VCSCommandResult] {.gcsafe, async: (raises: []).}
+    resetSoftImpl*: proc(self: VersionControlSystem): Future[VCSCommandResult] {.gcsafe, async: (raises: []).}
+    stashImpl*: proc(self: VersionControlSystem): Future[VCSCommandResult] {.gcsafe, async: (raises: []).}
+    stashPopImpl*: proc(self: VersionControlSystem): Future[VCSCommandResult] {.gcsafe, async: (raises: []).}
+    pushImpl*: proc(self: VersionControlSystem): Future[VCSCommandResult] {.gcsafe, async: (raises: []).}
+    pullImpl*: proc(self: VersionControlSystem): Future[VCSCommandResult] {.gcsafe, async: (raises: []).}
+    fetchImpl*: proc(self: VersionControlSystem): Future[VCSCommandResult] {.gcsafe, async: (raises: []).}
 
 type
   VCSDetector* = proc(rootDir: string): seq[VersionControlSystem] {.gcsafe, raises: [].}
@@ -125,6 +142,48 @@ proc getCommitHistory*(self: VersionControlSystem, maxCount: int = 50): Future[s
 proc getStashes*(self: VersionControlSystem, maxCount: int = 50, filter: string = ""): Future[seq[VCSStashInfo]] {.gcsafe, async: (raises: []).} =
   if self.getStashesImpl != nil:
     return await self.getStashesImpl(self, maxCount, filter)
+
+proc getBranches*(self: VersionControlSystem): Future[seq[string]] {.gcsafe, async: (raises: []).} =
+  if self.getBranchesImpl != nil:
+    return await self.getBranchesImpl(self)
+
+## Lists the paths (relative to the root) changed by a commit, a stash (`stash@{n}`) or the index (`staged`).
+proc getRevisionFiles*(self: VersionControlSystem, revision: string): Future[seq[string]] {.gcsafe, async: (raises: []).} =
+  if self.getRevisionFilesImpl != nil:
+    return await self.getRevisionFilesImpl(self, revision)
+
+## Returns the subset of `paths` (absolute, directories with trailing slash) which are ignored, or none on failure.
+proc checkIgnored*(self: VersionControlSystem, paths: seq[string], directories: bool): Future[Option[seq[string]]] {.gcsafe, async: (raises: []).} =
+  if self.checkIgnoredImpl != nil:
+    return await self.checkIgnoredImpl(self, paths, directories)
+
+const unsupportedMessage = "Operation not supported by this version control system"
+
+template vcsCommand(procName: untyped, implField: untyped) =
+  proc procName*(self: VersionControlSystem): Future[VCSCommandResult] {.gcsafe, async: (raises: []).} =
+    if self.implField == nil:
+      return VCSCommandResult(success: false, message: unsupportedMessage)
+    return await self.implField(self)
+
+vcsCommand(stageAll, stageAllImpl)
+vcsCommand(unstageAll, unstageAllImpl)
+vcsCommand(resetSoft, resetSoftImpl)
+vcsCommand(stash, stashImpl)
+vcsCommand(stashPop, stashPopImpl)
+vcsCommand(push, pushImpl)
+vcsCommand(pull, pullImpl)
+vcsCommand(fetch, fetchImpl)
+
+## Commits the staged changes. With `amend`, replaces the last commit; an empty message then keeps the old one.
+proc commit*(self: VersionControlSystem, message: string, amend: bool = false): Future[VCSCommandResult] {.gcsafe, async: (raises: []).} =
+  if self.commitImpl == nil:
+    return VCSCommandResult(success: false, message: unsupportedMessage)
+  return await self.commitImpl(self, message, amend)
+
+proc checkoutRevision*(self: VersionControlSystem, revision: string): Future[VCSCommandResult] {.gcsafe, async: (raises: []).} =
+  if self.checkoutRevisionImpl == nil:
+    return VCSCommandResult(success: false, message: unsupportedMessage)
+  return await self.checkoutRevisionImpl(self, revision)
 
 func isUntracked*(fileInfo: VCSFileInfo): bool = fileInfo.unstagedStatus == Untracked
 

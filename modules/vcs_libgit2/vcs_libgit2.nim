@@ -25,6 +25,8 @@ when implModule and defined(emscripten):
     LogCallback = proc(ctx: pointer, id, summary, date, author: cstring) {.cdecl, gcsafe, raises: [].}
     HunkCallback = proc(ctx: pointer, oldStart, oldLines, newStart, newLines: cint) {.cdecl, gcsafe, raises: [].}
     LineCallback = proc(ctx: pointer, content: cstring, length: csize_t) {.cdecl, gcsafe, raises: [].}
+    NameCallback = proc(ctx: pointer, name: cstring) {.cdecl, gcsafe, raises: [].}
+    StashCallback = proc(ctx: pointer, index: cint, message: cstring) {.cdecl, gcsafe, raises: [].}
 
   proc nevGitOpen(path: cstring): pointer {.importc: "nev_git_open", cdecl.}
   proc nevGitBranch(repo: pointer, name: cstring, nameSize: csize_t, ahead, behind: ptr cint): cint {.importc: "nev_git_branch", cdecl.}
@@ -37,6 +39,17 @@ when implModule and defined(emscripten):
   proc nevGitUnstage(repo: pointer, path: cstring): cint {.importc: "nev_git_unstage", cdecl.}
   proc nevGitRevert(repo: pointer, path: cstring): cint {.importc: "nev_git_revert", cdecl.}
   proc nevGitLastError(): cstring {.importc: "nev_git_last_error", cdecl.}
+  proc nevGitBranches(repo: pointer, callback: NameCallback, ctx: pointer): cint {.importc: "nev_git_branches", cdecl.}
+  proc nevGitRevisionFiles(repo: pointer, revision: cstring, callback: NameCallback, ctx: pointer): cint {.importc: "nev_git_revision_files", cdecl.}
+  proc nevGitIsIgnored(repo: pointer, path: cstring, useIndex: cint): cint {.importc: "nev_git_is_ignored", cdecl.}
+  proc nevGitStageAll(repo: pointer): cint {.importc: "nev_git_stage_all", cdecl.}
+  proc nevGitUnstageAll(repo: pointer): cint {.importc: "nev_git_unstage_all", cdecl.}
+  proc nevGitCommit(repo: pointer, message: cstring, amend: cint): cint {.importc: "nev_git_commit", cdecl.}
+  proc nevGitCheckout(repo: pointer, revision: cstring): cint {.importc: "nev_git_checkout", cdecl.}
+  proc nevGitResetSoft(repo: pointer): cint {.importc: "nev_git_reset_soft", cdecl.}
+  proc nevGitStash(repo: pointer): cint {.importc: "nev_git_stash", cdecl.}
+  proc nevGitStashPop(repo: pointer): cint {.importc: "nev_git_stash_pop", cdecl.}
+  proc nevGitStashes(repo: pointer, callback: StashCallback, ctx: pointer): cint {.importc: "nev_git_stashes", cdecl.}
 
   type
     VersionControlSystemLibgit2* = ref object of VersionControlSystem
@@ -186,6 +199,49 @@ when implModule and defined(emscripten):
       return seq[LineMapping].none
     return context.mappings.some
 
+  proc nameCallback(ctx: pointer, name: cstring) {.cdecl, gcsafe, raises: [].} =
+    cast[ptr seq[string]](ctx)[].add $name
+
+  proc stashCallback(ctx: pointer, index: cint, message: cstring) {.cdecl, gcsafe, raises: [].} =
+    cast[ptr seq[VCSStashInfo]](ctx)[].add VCSStashInfo(id: "stash@{" & $index & "}", description: $message)
+
+  proc commandResult(res: cint, message = ""): VCSCommandResult =
+    if res == 0:
+      VCSCommandResult(success: true, message: message)
+    else:
+      VCSCommandResult(success: false, message: lastError())
+
+  proc libgit2GetBranches(self: VersionControlSystemLibgit2): Future[seq[string]] {.gcsafe, async: (raises: []).} =
+    var branches: seq[string]
+    if nevGitBranches(self.repo, nameCallback, addr branches) == 0:
+      return branches
+
+  proc libgit2GetRevisionFiles(self: VersionControlSystemLibgit2, revision: string): Future[seq[string]] {.gcsafe, async: (raises: []).} =
+    if revision == "staged":
+      var context = StatusContext(root: "")
+      if nevGitStatus(self.repo, statusCallback, addr context) == 0:
+        for info in context.staged:
+          result.add info.path
+      return
+    var files: seq[string]
+    if nevGitRevisionFiles(self.repo, revision.cstring, nameCallback, addr files) == 0:
+      return files
+
+  proc libgit2CheckIgnored(self: VersionControlSystemLibgit2, paths: seq[string], directories: bool): Future[Option[seq[string]]] {.gcsafe, async: (raises: []).} =
+    var ignored = newSeq[string]()
+    for path in paths:
+      let relative = self.relativePath(path)
+      let checked = if path.endsWith("/"): relative & "/" else: relative
+      if nevGitIsIgnored(self.repo, checked.cstring, (not directories).cint) != 0:
+        ignored.add path
+    return ignored.some
+
+  proc libgit2GetStashes(self: VersionControlSystemLibgit2, maxCount: int): Future[seq[VCSStashInfo]] {.gcsafe, async: (raises: []).} =
+    var stashes: seq[VCSStashInfo]
+    if nevGitStashes(self.repo, stashCallback, addr stashes) == 0:
+      stashes.setLen(min(stashes.len, maxCount))
+      return stashes
+
   proc newVersionControlSystemLibgit2*(root: string, repo: pointer, settings: ConfigStore): VersionControlSystemLibgit2 =
     new result
     result.name = "Git"
@@ -212,6 +268,28 @@ when implModule and defined(emscripten):
       return await self.VersionControlSystemLibgit2.libgit2GetWorkingFileContent(path)
     result.getFileChangesImpl = proc(self: VersionControlSystem, path: string, staged: bool = false): Future[Option[seq[LineMapping]]] {.gcsafe, async: (raises: []).} =
       return await self.VersionControlSystemLibgit2.libgit2GetFileChanges(path, staged)
+    result.getStashesImpl = proc(self: VersionControlSystem, maxCount: int = 50, filter: string = ""): Future[seq[VCSStashInfo]] {.gcsafe, async: (raises: []).} =
+      return await self.VersionControlSystemLibgit2.libgit2GetStashes(maxCount)
+    result.getBranchesImpl = proc(self: VersionControlSystem): Future[seq[string]] {.gcsafe, async: (raises: []).} =
+      return await self.VersionControlSystemLibgit2.libgit2GetBranches()
+    result.getRevisionFilesImpl = proc(self: VersionControlSystem, revision: string): Future[seq[string]] {.gcsafe, async: (raises: []).} =
+      return await self.VersionControlSystemLibgit2.libgit2GetRevisionFiles(revision)
+    result.checkIgnoredImpl = proc(self: VersionControlSystem, paths: seq[string], directories: bool): Future[Option[seq[string]]] {.gcsafe, async: (raises: []).} =
+      return await self.VersionControlSystemLibgit2.libgit2CheckIgnored(paths, directories)
+    result.stageAllImpl = proc(self: VersionControlSystem): Future[VCSCommandResult] {.gcsafe, async: (raises: []).} =
+      return commandResult(nevGitStageAll(self.VersionControlSystemLibgit2.repo))
+    result.unstageAllImpl = proc(self: VersionControlSystem): Future[VCSCommandResult] {.gcsafe, async: (raises: []).} =
+      return commandResult(nevGitUnstageAll(self.VersionControlSystemLibgit2.repo))
+    result.commitImpl = proc(self: VersionControlSystem, message: string, amend: bool): Future[VCSCommandResult] {.gcsafe, async: (raises: []).} =
+      return commandResult(nevGitCommit(self.VersionControlSystemLibgit2.repo, message.cstring, amend.cint))
+    result.checkoutRevisionImpl = proc(self: VersionControlSystem, revision: string): Future[VCSCommandResult] {.gcsafe, async: (raises: []).} =
+      return commandResult(nevGitCheckout(self.VersionControlSystemLibgit2.repo, revision.cstring))
+    result.resetSoftImpl = proc(self: VersionControlSystem): Future[VCSCommandResult] {.gcsafe, async: (raises: []).} =
+      return commandResult(nevGitResetSoft(self.VersionControlSystemLibgit2.repo))
+    result.stashImpl = proc(self: VersionControlSystem): Future[VCSCommandResult] {.gcsafe, async: (raises: []).} =
+      return commandResult(nevGitStash(self.VersionControlSystemLibgit2.repo))
+    result.stashPopImpl = proc(self: VersionControlSystem): Future[VCSCommandResult] {.gcsafe, async: (raises: []).} =
+      return commandResult(nevGitStashPop(self.VersionControlSystemLibgit2.repo))
 
     let self = result
     self.libgit2UpdateStatus()

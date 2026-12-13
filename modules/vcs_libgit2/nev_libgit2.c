@@ -1,5 +1,6 @@
 /* Minimal libgit2 wrapper for Nev's local (browser) version control backend. */
 #include <git2.h>
+#include <git2/sys/errors.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -330,6 +331,261 @@ int nev_git_revert(git_repository *repo, const char *path)
     options.paths.strings = paths;
     options.paths.count = 1;
     return git_checkout_index(repo, NULL, &options) < 0 ? -1 : 0;
+}
+
+typedef void (*nev_name_cb)(void *ctx, const char *name);
+typedef void (*nev_stash_cb)(void *ctx, int index, const char *message);
+
+int nev_git_branches(git_repository *repo, nev_name_cb callback, void *ctx)
+{
+    git_branch_iterator *iterator = NULL;
+    git_reference *ref;
+    git_branch_t type;
+    char name[512];
+
+    if (git_branch_iterator_new(&iterator, repo, GIT_BRANCH_ALL) < 0)
+        return -1;
+    while (git_branch_next(&ref, &type, iterator) == 0) {
+        const char *short_name = NULL;
+        if (git_reference_type(ref) == GIT_REFERENCE_DIRECT && !git_branch_is_head(ref) &&
+            git_branch_name(&short_name, ref) == 0) {
+            snprintf(name, sizeof(name), "%s%s", type == GIT_BRANCH_REMOTE ? "remotes/" : "", short_name);
+            callback(ctx, name);
+        }
+        git_reference_free(ref);
+    }
+    git_branch_iterator_free(iterator);
+    return 0;
+}
+
+/* Lists the files changed by a commit compared to its first parent. */
+int nev_git_revision_files(git_repository *repo, const char *revision, nev_name_cb callback, void *ctx)
+{
+    git_object *object = NULL;
+    git_commit *commit = NULL, *parent = NULL;
+    git_tree *tree = NULL, *parent_tree = NULL;
+    git_diff *diff = NULL;
+    size_t i, count;
+    int result = -1;
+
+    if (git_revparse_single(&object, repo, revision) < 0 ||
+        git_object_peel((git_object **)&commit, object, GIT_OBJECT_COMMIT) < 0 ||
+        git_commit_tree(&tree, commit) < 0)
+        goto cleanup;
+    if (git_commit_parentcount(commit) > 0 &&
+        (git_commit_parent(&parent, commit, 0) < 0 || git_commit_tree(&parent_tree, parent) < 0))
+        goto cleanup;
+    if (git_diff_tree_to_tree(&diff, repo, parent_tree, tree, NULL) < 0)
+        goto cleanup;
+    count = git_diff_num_deltas(diff);
+    for (i = 0; i < count; i++)
+        callback(ctx, git_diff_get_delta(diff, i)->new_file.path);
+    result = 0;
+
+cleanup:
+    git_diff_free(diff);
+    git_tree_free(parent_tree);
+    git_tree_free(tree);
+    git_commit_free(parent);
+    git_commit_free(commit);
+    git_object_free(object);
+    return result;
+}
+
+/* Like `git check-ignore`: tracked files are not reported as ignored when use_index is set. */
+int nev_git_is_ignored(git_repository *repo, const char *path, int use_index)
+{
+    int ignored = 0;
+
+    if (use_index) {
+        git_index *index = NULL;
+        if (git_repository_index(&index, repo) == 0) {
+            int tracked = git_index_get_bypath(index, path, 0) != NULL;
+            git_index_free(index);
+            if (tracked)
+                return 0;
+        }
+    }
+    if (git_ignore_path_is_ignored(&ignored, repo, path) < 0)
+        return 0;
+    return ignored;
+}
+
+int nev_git_stage_all(git_repository *repo)
+{
+    git_index *index = NULL;
+    int result;
+
+    if (git_repository_index(&index, repo) < 0)
+        return -1;
+    result = git_index_add_all(index, NULL, GIT_INDEX_ADD_DEFAULT, NULL, NULL);
+    if (result == 0)
+        result = git_index_update_all(index, NULL, NULL, NULL);
+    if (result == 0)
+        result = git_index_write(index);
+    git_index_free(index);
+    return result < 0 ? -1 : 0;
+}
+
+int nev_git_unstage_all(git_repository *repo)
+{
+    git_object *head = NULL;
+    int result;
+
+    if (git_revparse_single(&head, repo, "HEAD") == 0) {
+        result = git_reset(repo, head, GIT_RESET_MIXED, NULL);
+        git_object_free(head);
+    } else {
+        git_index *index = NULL;
+        result = git_repository_index(&index, repo);
+        if (result == 0) {
+            result = git_index_clear(index);
+            if (result == 0)
+                result = git_index_write(index);
+            git_index_free(index);
+        }
+    }
+    return result < 0 ? -1 : 0;
+}
+
+/* Browser repositories have no user configuration, so fall back to a generic identity. */
+static int default_signature(git_signature **signature, git_repository *repo)
+{
+    if (git_signature_default(signature, repo) == 0)
+        return 0;
+    return git_signature_now(signature, "Nev User", "user@nev.invalid");
+}
+
+/* Without amend an unchanged tree is rejected; with amend an empty message keeps the old one. */
+int nev_git_commit(git_repository *repo, const char *message, int amend)
+{
+    git_index *index = NULL;
+    git_oid tree_id, commit_id;
+    git_tree *tree = NULL;
+    git_commit *parent = NULL;
+    git_object *head = NULL;
+    git_signature *signature = NULL;
+    int result = -1;
+
+    if (git_repository_index(&index, repo) < 0 || git_index_write_tree(&tree_id, index) < 0 ||
+        git_tree_lookup(&tree, repo, &tree_id) < 0 || default_signature(&signature, repo) < 0)
+        goto cleanup;
+    if (git_revparse_single(&head, repo, "HEAD") == 0 &&
+        git_object_peel((git_object **)&parent, head, GIT_OBJECT_COMMIT) < 0)
+        goto cleanup;
+
+    if (amend) {
+        if (!parent) {
+            git_error_set_str(GIT_ERROR_REFERENCE, "nothing to amend");
+            goto cleanup;
+        }
+        result = git_commit_amend(&commit_id, parent, "HEAD", NULL, signature, NULL,
+            message[0] ? message : NULL, tree);
+    } else {
+        const git_commit *parents[1];
+        git_tree *parent_tree = NULL;
+        int same = 0;
+
+        parents[0] = parent;
+        if (parent && git_commit_tree(&parent_tree, parent) == 0) {
+            same = git_oid_equal(git_tree_id(parent_tree), &tree_id);
+            git_tree_free(parent_tree);
+        }
+        if (same) {
+            git_error_set_str(GIT_ERROR_REFERENCE, "nothing to commit");
+            goto cleanup;
+        }
+        result = git_commit_create(&commit_id, repo, "HEAD", signature, signature, NULL, message, tree,
+            parent ? 1 : 0, parents);
+    }
+
+cleanup:
+    git_signature_free(signature);
+    git_commit_free(parent);
+    git_object_free(head);
+    git_tree_free(tree);
+    git_index_free(index);
+    return result < 0 ? -1 : 0;
+}
+
+/* Checks out a local branch, or detaches HEAD at any other revision. */
+int nev_git_checkout(git_repository *repo, const char *revision)
+{
+    git_checkout_options options = GIT_CHECKOUT_OPTIONS_INIT;
+    git_reference *branch = NULL;
+    git_object *object = NULL, *commit = NULL;
+    int result = -1;
+
+    options.checkout_strategy = GIT_CHECKOUT_SAFE;
+    if (git_branch_lookup(&branch, repo, revision, GIT_BRANCH_LOCAL) == 0) {
+        if (git_reference_peel(&commit, branch, GIT_OBJECT_COMMIT) < 0)
+            goto cleanup;
+    } else if (git_revparse_single(&object, repo, revision) < 0 ||
+        git_object_peel(&commit, object, GIT_OBJECT_COMMIT) < 0) {
+        goto cleanup;
+    }
+    if (git_checkout_tree(repo, commit, &options) < 0)
+        goto cleanup;
+    result = branch ? git_repository_set_head(repo, git_reference_name(branch))
+                    : git_repository_set_head_detached(repo, git_object_id(commit));
+
+cleanup:
+    git_object_free(commit);
+    git_object_free(object);
+    git_reference_free(branch);
+    return result < 0 ? -1 : 0;
+}
+
+int nev_git_reset_soft(git_repository *repo)
+{
+    git_object *target = NULL;
+    int result;
+
+    if (git_revparse_single(&target, repo, "HEAD~1") < 0)
+        return -1;
+    result = git_reset(repo, target, GIT_RESET_SOFT, NULL);
+    git_object_free(target);
+    return result < 0 ? -1 : 0;
+}
+
+int nev_git_stash(git_repository *repo)
+{
+    git_signature *signature = NULL;
+    git_oid id;
+    int result;
+
+    if (default_signature(&signature, repo) < 0)
+        return -1;
+    result = git_stash_save(&id, repo, signature, NULL, GIT_STASH_DEFAULT);
+    git_signature_free(signature);
+    return result < 0 ? -1 : 0;
+}
+
+int nev_git_stash_pop(git_repository *repo)
+{
+    git_stash_apply_options options = GIT_STASH_APPLY_OPTIONS_INIT;
+    return git_stash_pop(repo, 0, &options) < 0 ? -1 : 0;
+}
+
+struct stash_data {
+    nev_stash_cb callback;
+    void *ctx;
+};
+
+static int stash_entry(size_t index, const char *message, const git_oid *id, void *payload)
+{
+    struct stash_data *data = payload;
+    (void)id;
+    data->callback(data->ctx, (int)index, message);
+    return 0;
+}
+
+int nev_git_stashes(git_repository *repo, nev_stash_cb callback, void *ctx)
+{
+    struct stash_data data;
+    data.callback = callback;
+    data.ctx = ctx;
+    return git_stash_foreach(repo, stash_entry, &data) < 0 ? -1 : 0;
 }
 
 const char *nev_git_last_error(void)
