@@ -791,6 +791,7 @@ when implModule:
 
   proc renderBuildsNui(self: BuildsView, nui: var UiBuilder) =
     {.cast(gcsafe).}:
+      let dirty = self.dirty
       self.resetDirty()
       try:
         self.updateTerminalStates()
@@ -807,7 +808,8 @@ when implModule:
 
         nui.viewPanel("builds", self.active, true,
             getServiceChecked(ConfigService).runtime,
-            ViewPanelOptions().withViewActions(layout, self)):
+            ViewPanelOptions(cacheSubtree: true, cacheDirty: dirty)
+              .withViewActions(layout, self)):
           nui.node:
             discard nui.fit().textStyleIndex(int(UiStyleIndexHeaderText))
               .text(if activeCount > 0: &"Builds ({activeCount} running)" else: "Builds")

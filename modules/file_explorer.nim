@@ -443,6 +443,7 @@ when implModule:
   proc renderFileExplorerNui(
       self: FileExplorerView, nui: var UiBuilder) {.gcsafe, raises: [].} =
     {.cast(gcsafe).}:
+      let dirty = self.dirty
       self.resetDirty()
       let root = self.selectedRootPath()
       if self.cursor == nil or self.rootPath != root or
@@ -451,7 +452,8 @@ when implModule:
 
       nui.viewPanel("file-explorer", self.active, true,
           getServiceChecked(ConfigService).runtime,
-          ViewPanelOptions(padding: 4).withViewActions(getServiceChecked(LayoutService), self)):
+          ViewPanelOptions(padding: 4, cacheSubtree: true, cacheDirty: dirty)
+            .withViewActions(getServiceChecked(LayoutService), self)):
         nui.node:
           discard nui.fit().textStyleIndex(int(UiStyleIndexHeaderText))
             .text("File Explorer")

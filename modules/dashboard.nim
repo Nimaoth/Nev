@@ -157,6 +157,7 @@ when implModule:
 
   proc renderDashboardNui(self: DashboardView, nui: var UiBuilder) =
     {.cast(gcsafe).}:
+      let dirty = self.dirty
       self.resetDirty()
 
       let configStore = getServices().getServiceChecked(ConfigService).runtime
@@ -182,7 +183,7 @@ when implModule:
       else:
         max(8.0'f32, parentWidth * colGapPercent)
       nui.viewPanel("dashboard", self.active, false, configStore,
-          ViewPanelOptions(gap: 0)):
+          ViewPanelOptions(gap: 0, cacheSubtree: true, cacheDirty: dirty)):
         discard
       do:
         if nui.wasClicked(includeChildren = true):

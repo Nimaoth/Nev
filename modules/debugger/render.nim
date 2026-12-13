@@ -31,12 +31,13 @@ proc truncDebuggerText*(s: string, maxRunes: int): string {.gcsafe, raises: [].}
     result = s
 
 template debuggerChrome(nui: var UiBuilder, view: View, rootName,
-    titleText: string, body: untyped) =
+    titleText: string, dirty: bool, body: untyped) =
   ## Shared Panel root + Header bar chrome (mirrors renderView in widget_library).
   block:
     nui.viewPanel(rootName, view.active, true,
         getServiceChecked(ConfigService).runtime,
-        ViewPanelOptions(padding: 4).withViewActions(getServiceChecked(LayoutService), view)):
+        ViewPanelOptions(padding: 4, cacheSubtree: true, cacheDirty: dirty)
+          .withViewActions(getServiceChecked(LayoutService), view)):
       nui.node:
         discard nui.fit().textStyleIndex(
           int(UiStyleIndexHeaderText)).text(titleText)
@@ -120,6 +121,7 @@ proc createStackTraceUINui*(self: StacktraceView, nui: var UiBuilder,
     debugger: Debugger) {.gcsafe, raises: [].} =
   {.cast(gcsafe).}:
     try:
+      let dirty = self.dirty
       self.resetDirty()
       var title = "Stack"
       var frameCount = 0
@@ -130,7 +132,7 @@ proc createStackTraceUINui*(self: StacktraceView, nui: var UiBuilder,
             frameCount = stack[].stackFrames.len
       except:
         discard
-      debuggerChrome(nui, self, "debugger-stacktrace", title):
+      debuggerChrome(nui, self, "debugger-stacktrace", title, dirty):
         nui.node("debugger-st-body"):
           discard nui.fillX().fillY()
           nui.nodeStorageParent()
@@ -201,13 +203,14 @@ proc createThreadsUINui*(self: ThreadsView, nui: var UiBuilder,
     debugger: Debugger) {.gcsafe, raises: [].} =
   {.cast(gcsafe).}:
     try:
+      let dirty = self.dirty
       self.resetDirty()
       var threadCount = 0
       try:
         threadCount = debugger.getThreads().len
       except:
         discard
-      debuggerChrome(nui, self, "debugger-threads", "Threads"):
+      debuggerChrome(nui, self, "debugger-threads", "Threads", dirty):
         nui.node("debugger-th-body"):
           discard nui.fillX().fillY()
           nui.nodeStorageParent()
@@ -654,8 +657,9 @@ proc createVariablesUINui*(self: VariablesView, nui: var UiBuilder,
     debugger: Debugger) {.gcsafe, raises: [].} =
   {.cast(gcsafe).}:
     try:
+      let dirty = self.dirty
       self.resetDirty()
-      debuggerChrome(nui, self, "debugger-variables", "Variables"):
+      debuggerChrome(nui, self, "debugger-variables", "Variables", dirty):
         nui.node("debugger-var-body"):
           discard nui.fillX().fillY()
           var scopeCount = 0
@@ -691,8 +695,10 @@ proc createOutputUINui*(self: OutputView, nui: var UiBuilder,
     debugger: Debugger) {.gcsafe, raises: [].} =
   {.cast(gcsafe).}:
     try:
+      let dirty = self.dirty or
+        (debugger.outputEditor != nil and debugger.outputEditor.dirty)
       self.resetDirty()
-      debuggerChrome(nui, self, "debugger-output", "Output"):
+      debuggerChrome(nui, self, "debugger-output", "Output", dirty):
         nui.node("debugger-output-body"):
           discard nui.fillX().fillY()
           try:
@@ -712,6 +718,7 @@ proc createToolbarUINui*(self: ToolbarView, nui: var UiBuilder,
     debugger: Debugger) {.gcsafe, raises: [].} =
   {.cast(gcsafe).}:
     try:
+      let dirty = self.dirty
       self.resetDirty()
       var status = "Debugger"
       var description = ""
@@ -734,7 +741,7 @@ proc createToolbarUINui*(self: ToolbarView, nui: var UiBuilder,
           status.add " - Breakpoints: off"
       except:
         discard
-      debuggerChrome(nui, self, "debugger-toolbar", "Debugger"):
+      debuggerChrome(nui, self, "debugger-toolbar", "Debugger", dirty):
         nui.node:
           discard nui.fillX().fitY().textStyleIndex(
             int(UiStyleIndexDefaultText)).wrapText().text(status)

@@ -3732,6 +3732,7 @@ when implModule:
     self.buildChatStatus(b)
 
   proc renderChatHistory(self: ChatHistoryView, b: var UiBuilder) =
+    let dirty = self.dirty
     self.resetDirty()
     self.interactionInputNodes.setLen(0)
     if self.onRendered != nil:
@@ -3739,7 +3740,8 @@ when implModule:
     let layout = getServiceChecked(LayoutService)
     b.viewPanel("chat-history", self.active, true,
         getServiceChecked(ConfigService).runtime,
-        ViewPanelOptions().withViewActions(layout, self)):
+        ViewPanelOptions(cacheSubtree: true, cacheDirty: dirty)
+          .withViewActions(layout, self)):
       self.buildChatHeader(b)
     do:
       if self.showSessions:

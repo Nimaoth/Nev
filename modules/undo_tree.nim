@@ -444,6 +444,7 @@ when implModule:
 
   proc renderUndoTreeNui*(self: UndoTreeView, nui: var UiBuilder) {.gcsafe, raises: [].} =
     {.cast(gcsafe).}:
+      let dirty = self.dirty
       self.resetDirty()
       let layout = getServiceChecked(LayoutService)
       var editor = layout.getActiveEditor()
@@ -500,7 +501,8 @@ when implModule:
 
       nui.viewPanel("undo-tree", self.active, true,
           getServiceChecked(ConfigService).runtime,
-          ViewPanelOptions().withViewActions(layout, self)):
+          ViewPanelOptions(cacheSubtree: true, cacheDirty: dirty)
+            .withViewActions(layout, self)):
         nui.node:
           discard nui.fit().textStyleIndex(int(UiStyleIndexHeaderText))
             .text(title)

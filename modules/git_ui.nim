@@ -749,6 +749,7 @@ when implModule:
 
   proc renderGitUiNui*(self: GitUiView, nui: var UiBuilder) {.gcsafe, raises: [].} =
     {.cast(gcsafe).}:
+      let dirty = self.dirty
       self.resetDirty()
       self.expandRequested = false
       self.messageInputNodes.setLen(0)
@@ -776,7 +777,8 @@ when implModule:
 
       nui.viewPanel("git-ui", self.active, true,
           getServiceChecked(ConfigService).runtime,
-          ViewPanelOptions(padding: 4).withViewActions(getServiceChecked(LayoutService), self)):
+          ViewPanelOptions(padding: 4, cacheSubtree: true, cacheDirty: dirty)
+            .withViewActions(getServiceChecked(LayoutService), self)):
         nui.node:
           discard nui.fit().textStyleIndex(int(UiStyleIndexHeaderText))
             .text("Git")
