@@ -99,6 +99,8 @@ when implModule:
       messages: Table[string, string]
       editRepo: RepoState
       focusMessageRepo: RepoState
+      messageInputNodes: seq[UiNodeId]
+      messageInputHandler: EventHandler
       contextRepo: RepoState
       menuRepo: RepoState
       menuX: float32
@@ -397,6 +399,15 @@ when implModule:
     return self.eventHandlers[context]
 
   proc getGitUiViewEventHandlers(self: GitUiView, inject: Table[string, EventHandler]): seq[EventHandler] =
+    # While an inline message box has focus it receives all regular input instead of the keybindings.
+    if self.platform.nui.focusedNode != noneNodeId() and self.platform.nui.focusedNode in self.messageInputNodes:
+      if self.messageInputHandler == nil:
+        let settings = ConfigStore.new("git-ui-message-input", "", settings = %%*{
+          "input.gitui.message-input.consume-all-input": true})
+        let config = EventHandlerConfig(context: "gitui.message-input", settings: settings)
+        assignEventHandler(self.messageInputHandler, config):
+          discard
+      return @[self.messageInputHandler]
     result.add self.getGitUiViewEventHandler("gitui")
     if self.editCommit and self.commitEditor != nil:
       result.add self.commitEditor.getEventHandlers(inject)
@@ -542,6 +553,7 @@ when implModule:
           flags = {TextBoxWrap, TextBoxFillX, TextBoxFitY},
           ctrlEnterBehavior = TextBoxEnterBehavior.Submit) == TextBoxResult.Submitted
         let fieldId = b.nodes[fieldIndex].id
+        view.messageInputNodes.add fieldId
         # The tree row focuses itself when clicked (including children), which would steal focus from the box.
         if view.focusMessageRepo == repo or b.wasPressed(fieldId, includeChildren = true, indexHint = fieldIndex) or
             b.wasClicked(fieldId, includeChildren = true, indexHint = fieldIndex):
@@ -739,6 +751,7 @@ when implModule:
     {.cast(gcsafe).}:
       self.resetDirty()
       self.expandRequested = false
+      self.messageInputNodes.setLen(0)
       self.syncRepos()
       if self.lastUpdate == 0:
         self.lastUpdate = 1
