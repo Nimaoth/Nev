@@ -425,6 +425,16 @@ when implModule:
     var fr: FontRender
     return fr.arrangeText(text, fontSize, fontId, maxWidth, textFlags, layout)
 
+  proc uiSdlArrangeStyledText(text: openArray[char], fontId: FontId, fontSize: float32,
+      maxWidth: float32, textFlags: UiTextFlags, layout: UiTextLayoutOptions,
+      runs: openArray[UiTextStyleRun], sizeScale: float32): UiTextArrangement {.gcsafe, raises: [].} =
+    {.cast(gcsafe).}:
+      if activePlatform() != nil:
+        return activePlatform().fontRender.arrangeStyledText(text, fontSize, fontId, maxWidth,
+          textFlags, layout, runs, sizeScale)
+    var fr: FontRender
+    return fr.arrangeStyledText(text, fontSize, fontId, maxWidth, textFlags, layout, runs, sizeScale)
+
   proc uiSdlBuildTextMesh(arrangement: UiTextArrangement, pos, screenOffset: nuiMath.Vec2,
       color: UiColor, transform: UiAffine2, mode: UiTextRenderMode):
       tuple[data: nil ptr UncheckedArray[UiVertex], count: int, mode: UiTextRenderMode] {.gcsafe, raises: [].} =
@@ -902,6 +912,7 @@ when implModule:
     self.cacheLcdEnabled = FontRenderFlag.LcdSubpixel in self.fontRender.flags
     self.nui.textLcdEnabled = self.cacheLcdEnabled
     self.nui.measureTextLayout = uiSdlArrangeTextLayout
+    self.nui.measureStyledText = uiSdlArrangeStyledText
     self.nui.openUrlFn = openUrl
     self.nui.readClipboardFn = readClipboard
     self.nui.writeClipboardFn = writeClipboard

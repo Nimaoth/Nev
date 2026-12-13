@@ -84,7 +84,7 @@ type
     onUpdated*: Event[tuple[map: DisplayMap, old: DisplayMapSnapshot]]
 
   DisplayChunkIterator* = object
-    displayMap: DisplayMap
+    displayMap {.cursor.}: DisplayMap
     diffChunks*: DiffChunkIterator
     bufferedChunks: seq[DisplayChunk]
     displayChunk*: Option[DisplayChunk]

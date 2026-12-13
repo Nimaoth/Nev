@@ -178,7 +178,7 @@ type
     stringLine: int
     ropeIter: ChunkIterator
 
-    theme: Theme
+    theme {.cursor.}: Theme
 
 proc `=copy`*(a: var OverlayMapOperation, b: OverlayMapOperation) =
   if a.addr == b.addr:

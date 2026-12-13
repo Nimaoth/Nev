@@ -59,9 +59,11 @@ type
     pointRange: Range[Point]
     captures: seq[CachedHighlightCapture]
 
-  HighlightCache = object
+  HighlightCache* = object
     leaves: Table[int, CachedHighlightLeaf]
     regexes: Table[string, Regex]
+    hits*: int
+    misses*: int
 
   SyntaxLayer* = object
     language*: string
@@ -216,6 +218,7 @@ type
     onParsed*: Event[void]
     currentSnapshot: SyntaxMapSnapshot
     highlightCache: HighlightCache
+    cachePool: seq[ref HighlightCache]
     maxInjectionDepth*: int = 3
     loadInjectionLanguage*: proc(languageName: string) {.gcsafe, raises: [].}
 
@@ -248,7 +251,7 @@ type
     localOffset: int
     atEnd: bool
     highlighter*: Option[Highlighter]
-    theme*: Theme
+    theme* {.cursor.}: Theme
     highlights: seq[Highlight]
     scratchHighlights: seq[Highlight]
     overlappingLayersCached: seq[int]
@@ -292,10 +295,28 @@ proc init*(_: typedesc[Highlighter], syntaxMap: SyntaxMap, rainbowParens = false
     rainbowParens: rainbowParens,
   )
 
+proc init*(_: typedesc[Highlighter], snapshot: ptr SyntaxMapSnapshot, cache: ptr HighlightCache,
+    rainbowParens = false): Highlighter =
+  ## Highlighter over a caller-owned snapshot and highlight cache, so multiple highlighters can run
+  ## in parallel without sharing mutable state. Both must outlive the highlighter.
+  Highlighter(snapshot: snapshot, cache: cache, rainbowParens: rainbowParens)
+
 proc clearHighlightCache(self: SyntaxMap, clearRegexes = false) =
   self.highlightCache.leaves.clear()
   if clearRegexes:
     self.highlightCache.regexes.clear()
+  for cache in self.cachePool:
+    cache.leaves.clear()
+    if clearRegexes:
+      cache.regexes.clear()
+
+proc highlightCachePool*(self: SyntaxMap, count: int): seq[ptr HighlightCache] =
+  ## Caches for highlighters running in parallel; use one per concurrent highlighter. They persist
+  ## across frames and are cleared together with the shared cache when the syntax changes.
+  while self.cachePool.len < count:
+    self.cachePool.add (ref HighlightCache)()
+  for i in 0 ..< count:
+    result.add self.cachePool[i][].addr
 
 proc buildLayerIndex*(layers: openArray[SyntaxLayer], text: Rope): SumTree[SyntaxLayerRef] =
   result = SumTree[SyntaxLayerRef].new()
@@ -1437,9 +1458,12 @@ proc next*(self: var StyledChunkIterator): Option[StyledChunk] =
             if cachedLeaf[].byteRange == leafByteRange and cachedLeaf[].pointRange == leafPointRange:
               cachedCaptures = cachedLeaf[].captures.addr
               cacheHit = true
+              inc h.cache[].hits
 
         if not cacheHit:
           prof("computeSyntax")
+          if h.cache != nil:
+            inc h.cache[].misses
           let range = tsRange(
             tsPoint(leafPointRange.a.row.int, leafPointRange.a.column.int),
             tsPoint(leafPointRange.b.row.int, leafPointRange.b.column.int),
