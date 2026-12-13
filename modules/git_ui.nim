@@ -11,7 +11,7 @@ include module_base
 
 # Implementation
 when implModule:
-  import std/[sets, math, sequtils, os, osproc, streams]
+  import std/[sets, math, sequtils, os, osproc, streams, uri]
   import misc/[custom_logger, util, id, myjsonutils, jsonex, rope_utils, async_process, custom_async, delayed_task]
   import text_component, event_service, document_editor, document, view, layout/layout, command_component, platform, view_panel, config_provider
   import nimsumtree/[buffer, clock, rope]
@@ -1130,7 +1130,7 @@ when implModule:
       return
     asyncSpawn view.revertGitFile(node.repo, node.file, confirm = false)
 
-  proc startGitFileDiff(view: GitUiView, editor: DocumentEditor, file: VCSFileInfo) =
+  proc startGitFileDiff(view: GitUiView, editor: DocumentEditor, repo: RepoState, file: VCSFileInfo) =
     let status = if file.stagedStatus != None: file.stagedStatus else: file.unstagedStatus
     if status in {Added, Untracked}:
       return
@@ -1138,7 +1138,8 @@ when implModule:
       view.setError("Diff is not supported for this file's editor")
       return
     let revision = if file.stagedStatus == None: "staged" else: "HEAD"
-    commands.executeCommand(&"""start-diff "git://@/{revision}/{file.path}" true""")
+    let diffPath = &"git://{repo.vcs.root.encodeUrl}/{revision}/{file.path}"
+    commands.executeCommand(&"""start-diff {$(%diffPath)} true""")
 
   proc gitUiDiffSelected(view: GitUiView) {.raises: [], gcsafe.} =
     let layout = getServiceChecked(LayoutService)
@@ -1151,11 +1152,12 @@ when implModule:
     of gkFile:
       let file = selected.file
       let path = if file.stagedStatus in {VCSFileStatus.None, Added, Untracked}: file.path
-        else: "git://@/staged/" & file.path
+        else: &"git://{selected.repo.vcs.root.encodeUrl}/staged/{file.path}"
       if layout.openFile(path).getSome(editor):
-        view.startGitFileDiff(editor, file)
+        view.startGitFileDiff(editor, selected.repo, file)
     of gkCommit:
-      discard commands.executeCommand(&"""explore-files "git://@/{selected.id}" false true true 0.8""")
+      let path = &"git://{selected.repo.vcs.root.encodeUrl}/{selected.id}"
+      discard commands.executeCommand(&"""explore-files {$(%path)} false true true 0.8""")
     else:
       view.setError("Select a file first")
 
