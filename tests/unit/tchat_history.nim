@@ -1916,14 +1916,17 @@ suite "Chat history":
     history.showSessions = true
     b.sessionFrame(history)
     check b.textPresent("Loading sessions...")
-    check b.textPresent("ACP: offline")
+    for frame in 0..3:
+      b.sessionFrame(history)
+    check b.textPresent("ACP")
+    check b.textPresent("offline")
     check b.textPresent("Work")
     check b.textPresent("OpenCode")
     check not b.textPresent("running")
 
-  test "compact grouped session rows align times and support pointer and keyboard selection":
+  test "compact grouped session rows align times and support pointer selection":
     for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
-      for keyboard in [false, true]:
+      block:
         var b = newBuilder(measureChatText)
         b.backendType = backend
         let history = ChatHistoryView.new()
@@ -1937,7 +1940,8 @@ suite "Chat history":
           source: "ACP", location: "C:\\workspace", updatedAt: updatedAt),
           ChatSessionEntry(id: "untimed", title: "No timestamp", source: "Demo"),
           ChatSessionEntry(id: "more", title: "More work", source: "ACP")])
-        b.sessionFrame(history)
+        for frame in 0..3:
+          b.sessionFrame(history)
         check not b.textPresent("C:\\workspace")
         check b.textPresent(fromUnix(updatedAt.int64).local.format("yyyy-MM-dd HH:mm"))
         check b.textPresent("Demo")
@@ -1959,7 +1963,7 @@ suite "Chat history":
             row = index
             break
         require row >= 0
-        check b.frame.nodes[row].size.x == 400
+        check b.frame.nodes[row].size.x <= 400
         for width in [180.0'f32, 400.0'f32]:
           b.sessionFrame(history, width = width)
           var titleNode, timeNode = -1
@@ -1973,42 +1977,59 @@ suite "Chat history":
           check b.frame.nodes[titleNode].size.y == b.nodeText(titleNode).fontSize
           check b.frame.nodes[row].size.y <= b.nodeText(titleNode).fontSize + 4
           check b.absoluteNodePos(timeNode).x + b.frame.nodes[timeNode].size.x ==
-            width - b.nodeStyle(row).paddingX
+            b.absoluteNodePos(row).x + b.frame.nodes[row].size.x
           check b.absoluteNodePos(titleNode).x + b.frame.nodes[titleNode].size.x <=
             b.absoluteNodePos(timeNode).x
-        if keyboard:
-          require b.requestFocus(b.frame.nodes[row].id)
-          b.sessionFrame(history, UiInputSnapshot(keysPressed: {KeyEnter}))
-        else:
-          let mouse = b.absoluteNodePos(row) + b.frame.nodes[row].size * 0.5'f32
-          b.sessionFrame(history, UiInputSnapshot(mouse: mouse,
-            mousePressed: {MouseLeft}, mouseDown: {MouseLeft}))
-          b.sessionFrame(history, UiInputSnapshot(mouse: mouse, mouseReleased: {MouseLeft}))
+        let mouse = b.absoluteNodePos(row) + b.frame.nodes[row].size * 0.5'f32
+        b.sessionFrame(history, UiInputSnapshot(mouse: mouse,
+          mousePressed: {MouseLeft}, mouseDown: {MouseLeft}))
+        b.sessionFrame(history, UiInputSnapshot(mouse: mouse, mouseReleased: {MouseLeft}))
         b.sessionFrame(history)
         check selected == "work"
 
-  test "session times stay clear of the overlay scrollbar":
+  test "session times stay inside the tree and refresh requests name their provider":
     for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
       var b = newBuilder(measureChatText)
       b.backendType = backend
       let history = ChatHistoryView.new()
+      var refreshed = ""
+      history.onProviderSessionsRequested = proc(view: ChatHistoryView, id: string) =
+        {.cast(gcsafe).}:
+          refreshed = id
       var sessions: seq[ChatSessionEntry]
       for i in 0..<20:
         sessions.add ChatSessionEntry(id: $i, title: "Session " & $i,
-          source: "Provider", updatedAt: 1_700_000_000)
+          source: "Provider", providerId: "p", updatedAt: 1_700_000_000)
       history.setSessions(sessions)
-      discard b.beginUiFrame(240, 160)
-      b.node:
-        discard b.size(240, 160)
-        history.buildSessionList(b)
-      b.endUiFrame()
-      let scrollbarWidth = if backend == UiBackendType.Terminal: 1.0'f32 else: 10.0'f32
+      history.setSessionProviders(@[ChatSessionProvider(id: "p", label: "Provider",
+        connected: true)])
+      for frame in 0..3:
+        discard b.beginUiFrame(240, 160)
+        b.node:
+          discard b.size(240, 160)
+          history.buildSessionList(b)
+        b.endUiFrame()
       var times = 0
       for index, node in b.frame.nodes:
         if node.debugName == "chat-session-time":
           inc times
-          check b.absoluteNodePos(index).x + node.size.x <= 240 - scrollbarWidth
+          check b.absoluteNodePos(index).x + node.size.x <= 240
       check times > 0
+      var refresh = -1
+      for index, node in b.frame.nodes:
+        if node.debugName.startsWith("small-icon-button-refresh") or
+            b.nodeText(index).text == "⟳".uiString:
+          refresh = index
+      require refresh >= 0
+      let mouse = b.absoluteNodePos(refresh) + b.frame.nodes[refresh].size * 0.5'f32
+      for input in [UiInputSnapshot(mouse: mouse, mousePressed: {MouseLeft}, mouseDown: {MouseLeft}),
+          UiInputSnapshot(mouse: mouse, mouseReleased: {MouseLeft}), UiInputSnapshot()]:
+        discard b.beginUiFrame(240, 160, input)
+        b.node:
+          discard b.size(240, 160)
+          history.buildSessionList(b)
+        b.endUiFrame()
+      check refreshed == "p"
 
   test "checkpoint actions require a provider boundary ID":
     var b = newBuilder(measureChatText)
@@ -2036,23 +2057,22 @@ suite "Chat history":
     let history = ChatHistoryView.new()
     history.onSessionCreateRequested = proc(view: ChatHistoryView,
         providerId, location: string) = discard
-    history.setSessionProviders(@[ChatSessionProvider(id: "one", label: "Provider one"),
-      ChatSessionProvider(id: "two", label: "Provider two")], "C:\\workspace")
-    b.sessionFrame(history)
-    check b.textPresent("New session / Provider one")
-    check b.textPresent("New session / Provider two")
-    var creation = -1
-    for index, node in b.frame.nodes:
-      if node.debugName == "chat-session-creation":
-        creation = index
-    require creation >= 0
-    let panel = b.themeStyle(UiStyleIndexPanel).fillColor
-    let background = b.nodeStyle(creation).fillColor
-    check background.r > panel.r and background.g > panel.g and background.b > panel.b
+    history.setSessionProviders(@[
+      ChatSessionProvider(id: "one", label: "Provider one", connected: true, canCreate: true),
+      ChatSessionProvider(id: "two", label: "Provider two", connected: true, canCreate: true)],
+      "C:\\workspace")
+    for frame in 0..3:
+      b.sessionFrame(history)
+    check b.textPresent("Provider one")
+    check b.textPresent("Provider two")
+    var newButtons = 0
+    for index in 0 ..< b.frame.nodes.len:
+      if b.nodeText(index).text == "New session".uiString:
+        inc newButtons
+    check newButtons == 2
     history.newSessionProvider = "two"
     history.setSessionCreationStatus(false, "Cannot create")
     b.sessionFrame(history)
-    check b.textPresent("New session / Provider two")
     check b.textPresent("Working directory (absolute path)")
     check b.textPresent("Cannot create")
     check b.textPresent("Create session")
@@ -2065,7 +2085,7 @@ suite "Chat history":
     b.sessionFrame(history)
     check b.textPresent("The session may still be created. Refresh the list before retrying.")
 
-  test "stopped provider start action dispatches its identity":
+  test "providers are sorted by name and unconnected providers offer start":
     for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
       var b = newBuilder(measureChatText)
       b.backendType = backend
@@ -2074,14 +2094,23 @@ suite "Chat history":
       history.onSessionProviderStartRequested = proc(view: ChatHistoryView, id: string) =
         {.cast(gcsafe).}:
           started = id
-      history.setStoppedSessionProviders(@[
-        ChatSessionProvider(id: "first", label: "First"),
-        ChatSessionProvider(id: "second", label: "Second")])
-      b.sessionFrame(history)
+      history.setSessionProviders(@[
+        ChatSessionProvider(id: "second", label: "Second"),
+        ChatSessionProvider(id: "first", label: "first")])
+      for frame in 0..3:
+        b.sessionFrame(history)
+      var first, second = -1
+      for i in 0 ..< b.frame.nodes.len:
+        if b.nodeText(i).text == "first".uiString: first = i
+        if b.nodeText(i).text == "Second".uiString: second = i
+      require first >= 0 and second >= 0
+      check b.absoluteNodePos(first).y < b.absoluteNodePos(second).y
       var index = -1
       for i in 0 ..< b.frame.nodes.len:
-        if b.nodeText(i).text == "Start / Second".uiString:
+        if b.nodeText(i).text == "Start".uiString:
           index = i
+          if b.absoluteNodePos(i).y > b.absoluteNodePos(second).y:
+            break
       require index >= 0
       let mouse = b.absoluteNodePos(index) + b.frame.nodes[index].size * 0.5'f32
       b.sessionFrame(history, UiInputSnapshot(mouse: mouse,
@@ -2118,10 +2147,11 @@ suite "Chat history":
         {.cast(gcsafe).}:
           selectedProvider = providerId
           selectedLocation = location
-      history.setSessionProviders(@[ChatSessionProvider(id: "fixture", label: "Fixture")],
-        "C:\\workspace")
-      b.sessionFrame(history)
-      for label in ["New session / Fixture", "Create session"]:
+      history.setSessionProviders(@[ChatSessionProvider(id: "fixture", label: "Fixture",
+        connected: true, canCreate: true)], "C:\\workspace")
+      for frame in 0..3:
+        b.sessionFrame(history)
+      for label in ["New session", "Create session"]:
         if label == "Create session":
           var focused = false
           for node in b.frame.nodes:

@@ -463,17 +463,16 @@ when implModule:
     let currentWorkspace = getService(Workspace).get(nil)
     let entries = state.entries.filterIt(it.location.matchesWorkspace(currentWorkspace))
     state.view.setSessions(entries, state.pending > 0, errors, hasMore)
-    var providers, stopped: seq[ChatSessionProvider]
+    var providers: seq[ChatSessionProvider]
     for provider in self.providers:
-      let label = provider.source & " (" & provider.instanceId & ")"
-      if provider.available and provider.requiresStart and not provider.started:
-        stopped.add ChatSessionProvider(id: provider.instanceId, label: label)
-      elif provider.available and CreateSession in provider.capabilities and
-          provider.createSessionImpl != nil:
-        providers.add ChatSessionProvider(id: provider.instanceId,
-          label: label)
+      if not provider.available:
+        continue
+      providers.add ChatSessionProvider(id: provider.instanceId,
+        label: provider.source & " (" & provider.instanceId & ")",
+        connected: not provider.requiresStart or provider.started,
+        canCreate: CreateSession in provider.capabilities and
+          provider.createSessionImpl != nil)
     state.view.setSessionProviders(providers, self.defaultLocation)
-    state.view.setStoppedSessionProviders(stopped)
 
   proc sessionRefFor(self: AgentChatService, view: ChatHistoryView,
       entryId: string): Option[AgentChatSessionRef] =
@@ -505,7 +504,7 @@ when implModule:
             break
         if not exists:
           state.entries.add ChatSessionEntry(id: entryId, title: session.title,
-            source: provider.source, status: session.status,
+            source: provider.source, providerId: provider.instanceId, status: session.status,
             location: session.location, updatedAt: session.updatedAt)
       if page.nextCursor.len > 0:
         state.cursors[provider.instanceId] = page.nextCursor
@@ -513,7 +512,8 @@ when implModule:
         state.cursors.del(provider.instanceId)
     else:
       state.errors[provider.instanceId] = ChatSessionSourceError(
-        source: provider.source, message: result.error.message)
+        source: provider.source, providerId: provider.instanceId,
+        message: result.error.message)
       state.cursors.del(provider.instanceId)
     for list in self.sessionLists.values:
       self.updateSessionList(list)
@@ -550,7 +550,8 @@ when implModule:
     for provider in self.providers:
       if not provider.available:
         state.errors[provider.instanceId] = ChatSessionSourceError(
-          source: provider.source, message: "Provider is unavailable")
+          source: provider.source, providerId: provider.instanceId,
+          message: "Provider is unavailable")
         continue
       if provider.requiresStart and not provider.started:
         if loadMore or not provider.autoStart:
@@ -569,6 +570,25 @@ when implModule:
     self.updateSessionList(state)
     for request in requests:
       asyncSpawn self.fetchSessionPage(state, request.provider, request.cursor)
+
+  proc refreshProviderSessions(self: AgentChatService, view: ChatHistoryView,
+      providerId: string) =
+    let provider = self.findProvider(providerId)
+    let state = self.sessionLists.getOrDefault(view.id2)
+    if provider == nil or state == nil or not state.active:
+      self.refreshSessions(view, false)
+      return
+    state.entries.keepItIf(it.providerId != providerId)
+    state.errors.del(providerId)
+    state.cursors.del(providerId)
+    if not provider.available:
+      state.errors[providerId] = ChatSessionSourceError(
+        source: provider.source, providerId: providerId,
+        message: "Provider is unavailable")
+    elif not provider.requiresStart or provider.started:
+      inc state.pending
+      asyncSpawn self.fetchSessionPage(state, provider, "")
+    self.updateSessionList(state)
 
   proc cancelCreation(self: AgentChatService, view: ChatHistoryView) =
     let creation = self.creations.getOrDefault(view.id2)
@@ -933,6 +953,10 @@ when implModule:
         {.gcsafe, raises: [].} =
       {.cast(gcsafe).}:
         self.refreshSessions(v, loadMore)
+    view.onProviderSessionsRequested = proc(v: ChatHistoryView, providerId: string)
+        {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        self.refreshProviderSessions(v, providerId)
     view.onSessionProviderStartRequested = proc(v: ChatHistoryView, providerId: string)
         {.gcsafe, raises: [].} =
       {.cast(gcsafe).}:
