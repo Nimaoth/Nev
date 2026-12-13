@@ -60,6 +60,18 @@ proc render(f: var CommandFixture, mesh = false) =
   f.builder.endUiFrame(buildMeshRenderCommands = mesh)
 
 suite "Text line rendering":
+  test "merged runs break where the inline diff highlight changes":
+    var row = PrecomputedRow(realLine: 0, text: "abcdef")
+    for i, kind in [dhNone, dhNone, dhChanged, dhChanged, dhNone, dhNone]:
+      row.chunks.add PrecomputedChunk(len: 1, textOffset: i, textLen: 1, diffHighlight: kind)
+    row.finalizeRow(true, 10.0'f32)
+    check row.segments.mapIt((it.kind, it.diffHighlight, it.textStart, it.textLen)) == @[
+      (fskRun, dhNone, 0, 2), (fskRun, dhChanged, 2, 2), (fskRun, dhNone, 4, 2)]
+    check row.segments[1].styleRuns.len == 2
+    row.segments.setLen(0)
+    row.finalizeRow(false, 10.0'f32)
+    check row.segments.len == 6
+
   test "multiple chunks retain independent text nodes and bounds":
     for mesh in [false, true]:
       var f = newCommandFixture("abc", split = true)

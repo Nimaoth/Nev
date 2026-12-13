@@ -71,6 +71,7 @@ proc buildTestPane(fixture: var HorizontalTextFixture, editor: TextDocumentEdito
   createNuiIter(editor, storage, b[])
   storage.renderDiff = fixture.editor.diffEditor != nil and fixture.editor.diffChanges.isSome
   storage.isDiffSide = isDiffSide
+  editor.updateLineCache(storage, b[])
   b[].node("horizontal-text-body"):
     discard b[].fillX()
     if fitContentY:
@@ -352,6 +353,18 @@ suite "Text horizontal scrolling":
     fixture.builder.themeTextStyle(UiStyleIndexDefaultMono)[].fontId = UiFontId(2)
     fixture.renderFrame()
     check fixture.storage.listStorage.maxItemWidth == 500
+
+  test "prepared rows are cached across frames and dropped when the content changes":
+    var fixture = newHorizontalTextFixture("abc\ndef\nghi")
+    fixture.renderFrame()
+    let first = fixture.storage.lineCache.getOrDefault(0)
+    check first != nil
+    check fixture.storage.lineCache.len <= maxCachedLines
+    fixture.renderFrame()
+    check fixture.storage.lineCache.getOrDefault(0) == first
+    fixture.storage.rainbowParens = true
+    fixture.renderFrame()
+    check fixture.storage.lineCache.getOrDefault(0) != first
 
   test "diff lists synchronize both axes from wheel input in either pane":
     var fixture = newHorizontalTextFixture(("x".repeat(100) & "\n").repeat(100))

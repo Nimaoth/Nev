@@ -106,6 +106,7 @@ type
     snapshot*: DiffMapSnapshot
     # pendingEdits: seq[tuple[buffer: InputMapSnapshot, patch: Patch[InputPoint]]]
     updatingAsync: bool
+    inlineVersion*: int ## Incremented whenever `snapshot.inlineMappings` is replaced.
     onUpdated*: Event[tuple[map: DiffMap, old: DiffMapSnapshot]]
     onInlineDiffsUpdated*: Event[tuple[map: DiffMap]]
 
@@ -286,6 +287,7 @@ proc updateLineDiffsAsync(self: DiffMap) {.async.} =
 
     if self.snapshot.mappings.isNone:
       self.snapshot.inlineMappings.setLen(0)
+      inc self.inlineVersion
       return
 
     var snapshot = self.snapshot.clone()
@@ -299,6 +301,7 @@ proc updateLineDiffsAsync(self: DiffMap) {.async.} =
       continue
 
     self.snapshot.inlineMappings = ^flowVar
+    inc self.inlineVersion
     self.onInlineDiffsUpdated.invoke (self,)
     return
 

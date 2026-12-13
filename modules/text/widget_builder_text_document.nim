@@ -1,4 +1,4 @@
-import std/[strformat, tables, strutils, math, options, json, algorithm, os]
+import std/[strformat, tables, strutils, math, options, json, algorithm, os, hashes]
 import vmath, bumpy, chroma
 import misc/[util, custom_logger, custom_unicode, myjsonutils, rope_utils, timer, generational_seq, render_command, arena, array_view, diff]
 import text/text_editor
@@ -26,8 +26,9 @@ from nuigi/core/arena import allocRaw
 from nuigi/core/array_view as nuiArrayView import `[]`, `[]=`
 
 import nimsumtree/[buffer, rope]
-import malebolgia
+import std/threadpool
 import std/cpuinfo
+import text/text_chunk_jobs
 
 # Mark this entire file as used, otherwise we get warnings when importing it but only calling a method
 {.used.}
@@ -110,6 +111,16 @@ proc entryText(entry: TextChunkIndexEntry, nodeText: string): string =
     nodeText
 
 type
+  TextCustomOverlayEntry = object
+    renderId: int64
+    localOffset: int
+    location: overlay_map.OverlayRenderLocation
+
+  DiffHighlightKind = enum
+    ## Inline diff highlight of a chunk. Inserted and deleted are relative to the pane's side,
+    ## the color is picked on the main thread.
+    dhNone, dhChanged, dhInserted, dhDeleted
+
   PrecomputedChunk = object
     ## Plain-data copy of a display chunk, produced by a worker thread. The text lives in
     ## PrecomputedRow.text because chunks can point into iterator-owned memory.
@@ -129,11 +140,32 @@ type
     overlayRenderId: int64
     overlayLocalOffset: int
     overlayLocation: overlay_map.OverlayRenderLocation
+    diffHighlight: DiffHighlightKind
+
+  FinalSegmentKind = enum
+    ## How the main thread emits a segment: one node with style runs, one node for a single
+    ## chunk, or a zero width inline custom overlay.
+    fskRun, fskSingle, fskInlineOverlay
+
+  FinalSegment = object
+    kind: FinalSegmentKind
+    diffHighlight: DiffHighlightKind ## Background of the whole segment, all its chunks share it.
+    firstChunk: int
+    chunkCount: int
+    textStart: int
+    textLen: int
+    styleRuns: seq[UiTextStyleRun] ## fskRun only, relative to the segment text.
 
   PrecomputedRow = object
+    ## A fully prepared display row. Everything the main thread needs to create the nodes is
+    ## computed on a worker: the chunk metadata, the final text, the merged segments and
+    ## their style runs.
     realLine: int
+    hasChunks: bool
     text: string
     chunks: seq[PrecomputedChunk]
+    segments: seq[FinalSegment]
+    customOverlays: seq[TextCustomOverlayEntry]
 
 proc toPrecomputedChunk(chunk: DisplayChunk): PrecomputedChunk =
   let styled = chunk.styledChunk
@@ -157,14 +189,97 @@ proc toPrecomputedChunk(chunk: DisplayChunk): PrecomputedChunk =
   if chunk.replacementText != nil:
     result.replacementGlyphLen = runeLenAt(chunk.toOpenArray, 0)
 
+type PrecomputeShared = object
+  displayMap: pointer
+  theme: pointer
+  colors: ptr ThemeChunkColors
+  diagnosticEndPoints: ptr seq[DiagnosticEndPoint]
+  rainbowParens: bool
+  mergeRuns: bool
+  inlineDiff: bool
+  diffReverse: bool
+  baseFontSize: float32
+  indentGuideColumn: int
+  rows: ptr UncheckedArray[int]
+  output: ptr UncheckedArray[ptr PrecomputedRow]
+
+type LineCacheKey = tuple
+  ## Everything the content of a prepared row depends on. The cache is dropped when it changes.
+  map: DisplayMapVersion
+  inlineDiffs: int
+  inlineDiff: bool
+  diffReverse: bool
+  mapOwner: pointer
+  document: pointer
+  syntax: int
+  theme: pointer
+  colors: Hash
+  diagnostics: Hash
+  whitespaceChar: string
+  whitespaceColor: Color
+  indentGuideColumn: int
+  rainbowParens: bool
+  useHighlight: bool
+  mergeRuns: bool
+  baseFontSize: float32
+
+type ChunkBatch = ref object
+  ## Rows generated in the background. Owns everything the tasks read or write; its fields are
+  ## never resized after the tasks are spawned, so pointers into it stay valid until joined.
+  job: TextChunkJob
+  key: LineCacheKey
+  rows: seq[int]
+  output: seq[ref PrecomputedRow]
+  outputPtrs: seq[ptr PrecomputedRow]
+  shared: PrecomputeShared
+  colors: ThemeChunkColors
+  diagnosticEndPoints: seq[DiagnosticEndPoint]
+  snapshots: seq[SyntaxMapSnapshot]
+  caches: seq[ptr HighlightCache]
+  flows: seq[FlowVar[bool]]
+  poolKey: pointer
+  joined: bool
+  harvested: bool
+
+proc isReady(batch: ChunkBatch): bool =
+  if batch.joined:
+    return true
+  for flow in batch.flows:
+    if not threadpool.isReady(flow):
+      return false
+  return true
+
+proc join(batch: ChunkBatch) {.gcsafe, raises: [].} =
+  if batch.joined:
+    return
+  batch.joined = true
+  for flow in batch.flows.mitems:
+    {.cast(raises: []).}:
+      discard ^flow
+  if batch.poolKey != nil:
+    releaseTextChunkPool(batch.poolKey)
+    batch.poolKey = nil
+
+const maxCachedLines = 200
+
+var gWaitForPendingTextLines* = true
+  ## If true, rendering a row whose background job is still running waits for it. Otherwise
+  ## such rows are drawn empty and the editor is redrawn next frame.
+
 type TextDocumentEditorNuiStorage* = ref object of UiNodeStorageData
   editor*: TextDocumentEditor
   theme*: Theme
   arena*: Arena
-  precomputedRows: seq[PrecomputedRow]
-  runText: string
-  runChunks: seq[PrecomputedChunk]
-  precomputedIndex: Table[int, int]
+  chunkBatches: seq[ChunkBatch]
+  lineCache: Table[int, ref PrecomputedRow] ## Prepared rows, kept across frames.
+  lineCacheKey: LineCacheKey
+  lineCacheValid: bool
+  lineCacheCenter: int
+  lineCacheWanted: int
+  mergeRuns: bool
+  inlineDiff: bool ## Chunks get inline diff highlights.
+  baseFontSize: float32
+  pendingRows: Table[int, tuple[batch, offset: int]] ## Rows whose batch has not been harvested yet.
   lastRequestedRow: int
   useHighlight*: bool
   rainbowParens*: bool
@@ -497,19 +612,156 @@ proc createNuiIter(self: TextDocumentEditor, storage: TextDocumentEditorNuiStora
 
 var gParallelTextChunks* = true
 
-type PrecomputeShared = object
-  displayMap: pointer
-  theme: pointer
-  colors: ptr ThemeChunkColors
-  diagnosticEndPoints: ptr seq[DiagnosticEndPoint]
-  rainbowParens: bool
-  indentGuideColumn: int
-  rows: ptr UncheckedArray[int]
-  output: ptr UncheckedArray[PrecomputedRow]
+proc finalizeRow(row: var PrecomputedRow, mergeRuns: bool, baseFontSize: float32) =
+  ## Groups the chunks of a row into segments the main thread can turn into nodes directly, and
+  ## builds the style runs of merged segments. Inline overlays and (if mergeRuns is false) every
+  ## chunk need their own node because they need their exact x position.
+  var runStart = -1
+  template flushRun(endIndex: int) =
+    if runStart >= 0:
+      var count = 0
+      var last = runStart
+      for i in runStart ..< endIndex:
+        if row.chunks[i].len != 0:
+          inc count
+          last = i
+      if count == 1:
+        row.segments.add FinalSegment(kind: fskSingle, firstChunk: last, chunkCount: 1,
+          diffHighlight: row.chunks[last].diffHighlight,
+          textStart: row.chunks[last].textOffset, textLen: row.chunks[last].textLen)
+      elif count > 1:
+        var segment = FinalSegment(kind: fskRun, firstChunk: runStart,
+          diffHighlight: row.chunks[runStart].diffHighlight,
+          chunkCount: endIndex - runStart, textStart: row.chunks[runStart].textOffset)
+        segment.textLen = row.chunks[last].textOffset + row.chunks[last].textLen - segment.textStart
+        for i in runStart ..< endIndex:
+          let pc = row.chunks[i]
+          if pc.len == 0:
+            continue
+          let color = rgba(pc.color.r.float32, pc.color.g.float32, pc.color.b.float32, pc.color.a.float32)
+          segment.styleRuns.add UiTextStyleRun(
+            start: (pc.textOffset - segment.textStart).int32,
+            length: pc.textLen.int32,
+            fields: {UiTextStyleField.FontSize, UiTextStyleField.Color,
+              UiTextStyleField.UnderlineColor, UiTextStyleField.UnderlineThickness},
+            addFlags: nuiChunkTextFlags(pc.fontStyle, pc.hasUnderline),
+            fontSize: baseFontSize * pc.fontScale.float32,
+            color: color,
+            underlineColor: if pc.hasUnderline:
+                rgba(pc.underlineColor.r.float32, pc.underlineColor.g.float32,
+                  pc.underlineColor.b.float32, pc.underlineColor.a.float32)
+              else:
+                color,
+            underlineThickness: 2.0'f32)
+        row.segments.add segment
+      runStart = -1
+
+  for i in 0 ..< row.chunks.len:
+    let rc = row.chunks[i]
+    let hasOverlay = rc.overlayRenderId != 0
+    let inlineOverlay = hasOverlay and rc.overlayLocation == overlay_map.OverlayRenderLocation.Inline
+    if hasOverlay and not inlineOverlay:
+      row.customOverlays.add TextCustomOverlayEntry(
+        renderId: rc.overlayRenderId, localOffset: rc.overlayLocalOffset, location: rc.overlayLocation)
+    if rc.len == 0:
+      if inlineOverlay:
+        flushRun(i)
+        row.segments.add FinalSegment(kind: fskInlineOverlay, firstChunk: i, chunkCount: 1)
+      continue
+    row.hasChunks = true
+    if mergeRuns and not inlineOverlay:
+      # A run is one node, so all of its chunks must share the diff highlight background.
+      if runStart >= 0 and row.chunks[runStart].diffHighlight != rc.diffHighlight:
+        flushRun(i)
+      if runStart < 0:
+        runStart = i
+      continue
+    flushRun(i)
+    row.segments.add FinalSegment(kind: fskSingle, firstChunk: i, chunkCount: 1,
+      diffHighlight: rc.diffHighlight, textStart: rc.textOffset, textLen: rc.textLen)
+  flushRun(row.chunks.len)
+
+proc diffHighlightKind(displayMap: DisplayMap, reverse: bool,
+    chunkPoint, chunkEnd: Point): DiffHighlightKind {.gcsafe, raises: [].} =
+  ## Inline diff highlight of one chunk, mirroring legacy drawPreciseDiffHighlights. Changed
+  ## wins over the inserted/deleted tails. Only reads the diff map snapshot, so it can run on a
+  ## worker. The old side of a diff uses reverse = true.
+  try:
+    let chunkRange = chunkPoint...chunkEnd
+    var foundInserted = false
+    var foundDeleted = false
+    let mappings {.cursor.} = displayMap.diffMap.snapshot.inlineMappings
+    for mappingIndex in 0 ..< mappings.len:
+      let ropeDiff {.cursor.} = mappings[mappingIndex]
+      if ropeDiff.diff.edits.len == 0:
+        continue
+      let mappingStart = ropeDiff.srcBase
+      let mappingEnd = mappingStart + ropeDiff.diff.edits[^1].old.b
+      if mappingStart.row > chunkEnd.row:
+        break
+      if mappingEnd.row < chunkPoint.row:
+        continue
+      for edit in ropeDiff.diff.edits:
+        let startPt = mappingStart + edit.old.a
+        var deletedRangeRel: Point = edit.new.b - edit.new.a
+        var insertedRangeRel: Point = edit.old.b - edit.old.a
+        let changedRangeRel = min(deletedRangeRel, insertedRangeRel)
+        let changedRange = startPt...(startPt + changedRangeRel)
+        var insertedRange = changedRange.b...(startPt + insertedRangeRel)
+        var deletedRange = changedRange.b...changedRange.b
+        if reverse:
+          swap deletedRange, insertedRange
+          swap deletedRangeRel, insertedRangeRel
+        if not (changedRange.b <= chunkRange.a or changedRange.a >= chunkRange.b):
+          if changedRange.a != changedRange.b:
+            return dhChanged
+        if insertedRangeRel > deletedRangeRel:
+          if not (insertedRange.b <= chunkRange.a or insertedRange.a >= chunkRange.b):
+            if insertedRange.a != insertedRange.b:
+              foundInserted = true
+        elif insertedRangeRel < deletedRangeRel:
+          if not (deletedRange.b <= chunkRange.a or deletedRange.a >= chunkRange.b):
+            if deletedRange.a != deletedRange.b:
+              foundDeleted = true
+    if foundInserted:
+      return dhInserted
+    if foundDeleted:
+      return dhDeleted
+  except CatchableError:
+    discard
+  return dhNone
+
+type RowOptions = object
+  mergeRuns: bool
+  inlineDiff: bool
+  diffReverse: bool
+  baseFontSize: float32
+
+proc collectRow(iter: var DisplayChunkIterator, displayMap: DisplayMap, rowIndex: int,
+    options: RowOptions): PrecomputedRow =
+  ## Consumes the chunks of display row `rowIndex` from an iterator positioned at its start.
+  result = PrecomputedRow(realLine: -1)
+  while iter.displayChunk.isSome:
+    let chunk = iter.displayChunk.get
+    if chunk.displayPoint.row.int != rowIndex:
+      break
+    var precomputed = chunk.toPrecomputedChunk()
+    if result.realLine < 0:
+      result.realLine = precomputed.point.row.int
+    if options.inlineDiff:
+      precomputed.diffHighlight = displayMap.diffHighlightKind(
+        options.diffReverse, precomputed.point, precomputed.endPoint)
+    precomputed.textOffset = result.text.len
+    for c in chunk.toOpenArray:
+      result.text.add c
+    precomputed.textLen = result.text.len - precomputed.textOffset
+    result.chunks.add precomputed
+    discard iter.next()
+  result.finalizeRow(options.mergeRuns, options.baseFontSize)
 
 proc precomputeRowsTask(shared: ptr PrecomputeShared, snapshot: ptr SyntaxMapSnapshot,
-    sharedCache: ptr HighlightCache, first, last: int) {.gcsafe, raises: [].} =
-  ## Generates the display chunks for rows[first ..< last] with an iterator, arena and syntax
+    sharedCache: ptr HighlightCache, first, last: int): bool {.gcsafe, raises: [].} =
+  ## Generates the prepared rows for rows[first ..< last] with an iterator, arena and syntax
   ## snapshot that are private to this task. The highlight cache is owned by this task for the
   ## duration of the call; everything else shared is only read.
   prof("precomputeRowsTask")
@@ -536,118 +788,252 @@ proc precomputeRowsTask(shared: ptr PrecomputeShared, snapshot: ptr SyntaxMapSna
       if nextRow != rowIndex:
         iter.seekLine(rowIndex)
         discard iter.next()
-      var row = PrecomputedRow(realLine: -1)
-      while iter.displayChunk.isSome:
-        let chunk = iter.displayChunk.get
-        if chunk.displayPoint.row.int != rowIndex:
-          break
-        var precomputed = chunk.toPrecomputedChunk()
-        if row.realLine < 0:
-          row.realLine = precomputed.point.row.int
-        precomputed.textOffset = row.text.len
-        for c in chunk.toOpenArray:
-          row.text.add c
-        precomputed.textLen = row.text.len - precomputed.textOffset
-        row.chunks.add precomputed
-        discard iter.next()
+      var row = collectRow(iter, displayMap, rowIndex, RowOptions(mergeRuns: shared.mergeRuns,
+        inlineDiff: shared.inlineDiff, diffReverse: shared.diffReverse,
+        baseFontSize: shared.baseFontSize))
       nextRow = rowIndex + 1
-      shared.output[i] = row.move
+      shared.output[i][] = row.move
       arena.restoreCheckpoint(arenaCheckpoint)
+    result = true
   except CatchableError:
     discard
 
-proc precomputeTextRowsNui(self: TextDocumentEditor, storage: TextDocumentEditorNuiStorage,
-    b: UiBuilder, itemIndex, count: int, backward: bool) =
-  ## Generates the chunks of up to `count` rows starting at (or, if backward, ending at) itemIndex in
-  ## parallel. Rows are assumed to have the default height, custom overlays that change row heights
-  ## only affect which rows end up being visible, not which chunks are generated.
-  prof("precomputeTextRowsNui")
+proc startChunkBatch(self: TextDocumentEditor, storage: TextDocumentEditorNuiStorage,
+    b: UiBuilder, rows: seq[int], maxTasks: int) =
+  ## Starts generating the chunks of `rows` in the background and registers them in the storage.
+  ## Returns immediately; consumers wait for the batch in `precomputedTextRowNui`.
+  prof("startChunkBatch")
   var editor = self
-  var rows: seq[int]
-  if backward:
-    var row = itemIndex
-    while row >= 0 and rows.len < count:
-      if not storage.precomputedIndex.hasKey(row):
-        rows.add row
-      dec row
-    rows.reverse()
-  else:
-    var row = itemIndex
-    while row < storage.displayLineCount and rows.len < count:
-      if not storage.precomputedIndex.hasKey(row):
-        rows.add row
-      inc row
   if rows.len == 0:
     return
 
   const minRowsPerTask = 8
-  let numTasks = clamp(rows.len div minRowsPerTask, 1, max(countProcessors(), 1))
+  let numTasks = clamp(rows.len div minRowsPerTask, 1, max(maxTasks, 1))
   let rowsPerTask = (rows.len + numTasks - 1) div numTasks
   let taskCount = (rows.len + rowsPerTask - 1) div rowsPerTask
 
-  var snapshots: seq[SyntaxMapSnapshot]
-  var caches: seq[ptr HighlightCache]
+  let batch = ChunkBatch(rows: rows, key: storage.lineCacheKey)
   var rainbowParens = false
   if storage.useHighlight and storage.theme != nil:
     let sm = editor.document.treesitterComponent.syntaxMap
     if sm.snapshot.layers.len > 0:
       rainbowParens = storage.rainbowParens
       # Each task gets its own copy (including cloned trees) so none of them share parser state.
-      snapshots = newSeq[SyntaxMapSnapshot](taskCount)
-      for snapshot in snapshots.mitems:
+      batch.snapshots = newSeq[SyntaxMapSnapshot](taskCount)
+      for snapshot in batch.snapshots.mitems:
         snapshot = sm.snapshot
-      caches = sm.highlightCachePool(taskCount)
+      # The persistent caches can only serve one running batch; others use per-task local caches.
+      if claimTextChunkPool(cast[pointer](sm)):
+        batch.poolKey = cast[pointer](sm)
+        batch.caches = sm.highlightCachePool(taskCount)
 
-  editor.displayMap.setWhitespaceRendering(storage.whitespaceChar, storage.whitespaceColor)
-  var colors = b.readThemeChunkColors()
-  var diagnosticEndPoints = editor.document.diagnosticEndPoints
-  var shared = PrecomputeShared(
+  batch.colors = b.readThemeChunkColors()
+  batch.diagnosticEndPoints = editor.document.diagnosticEndPoints
+  for row in rows:
+    var output = new PrecomputedRow
+    output[].realLine = -1
+    batch.outputPtrs.add output[].addr
+    batch.output.add output
+  batch.shared = PrecomputeShared(
     displayMap: cast[pointer](editor.displayMap),
     theme: cast[pointer](storage.theme),
-    colors: colors.addr,
-    diagnosticEndPoints: diagnosticEndPoints.addr,
+    colors: batch.colors.addr,
+    diagnosticEndPoints: batch.diagnosticEndPoints.addr,
     rainbowParens: rainbowParens,
+    mergeRuns: storage.mergeRuns,
+    inlineDiff: storage.inlineDiff,
+    diffReverse: storage.isDiffSide,
+    baseFontSize: storage.baseFontSize,
     indentGuideColumn: -1,
-    rows: cast[ptr UncheckedArray[int]](rows[0].addr),
+    rows: cast[ptr UncheckedArray[int]](batch.rows[0].addr),
+    output: cast[ptr UncheckedArray[ptr PrecomputedRow]](batch.outputPtrs[0].addr),
   )
   if storage.indentGuide:
-    shared.indentGuideColumn = editor.document.rope.indentRunes(storage.cursorLine).int
+    batch.shared.indentGuideColumn = editor.document.rope.indentRunes(storage.cursorLine).int
 
-  let base = storage.precomputedRows.len
-  storage.precomputedRows.setLen(base + rows.len)
+  let batchIndex = storage.chunkBatches.len
   for i, row in rows:
-    storage.precomputedRows[base + i].realLine = -1
-    storage.precomputedIndex[row] = base + i
-  shared.output = cast[ptr UncheckedArray[PrecomputedRow]](storage.precomputedRows[base].addr)
+    storage.pendingRows[row] = (batchIndex, i)
+  storage.chunkBatches.add batch
+  batch.job = registerTextChunkJob(cast[pointer](editor), proc() {.gcsafe, raises: [].} =
+    batch.join())
 
   try:
-    var master = createMaster()
-    master.awaitAll:
-      for task in 0..<taskCount:
-        let first = task * rowsPerTask
-        let last = min(first + rowsPerTask, rows.len)
-        let snapshot = if snapshots.len > 0: snapshots[task].addr else: nil
-        let cache = if caches.len > 0: caches[task] else: nil
-        master.spawn precomputeRowsTask(shared.addr, snapshot, cache, first, last)
+    for task in 0..<taskCount:
+      let first = task * rowsPerTask
+      let last = min(first + rowsPerTask, rows.len)
+      let snapshot = if batch.snapshots.len > 0: batch.snapshots[task].addr else: nil
+      let cache = if batch.caches.len > 0: batch.caches[task] else: nil
+      batch.flows.add threadpool.spawn precomputeRowsTask(batch.shared.addr, snapshot, cache, first, last)
   except CatchableError as e:
     log lvlError, "Failed to generate text chunks in parallel: ", e.msg
 
-proc precomputedTextRowNui(self: TextDocumentEditor, storage: TextDocumentEditorNuiStorage,
-    b: UiBuilder, viewportIndex, itemIndex: int): ptr PrecomputedRow =
-  prof("precomputedTextRowNui")
-  var index = storage.precomputedIndex.getOrDefault(itemIndex, -1)
-  if index < 0:
-    let viewportHeight = b.frame.nodes[viewportIndex].size.y
-    var count = 64
-    if viewportHeight > 0 and storage.itemHeightHint > 0:
+proc harvestBatch(storage: TextDocumentEditorNuiStorage, batch: ChunkBatch) =
+  ## Moves the finished rows of a joined batch into the line cache.
+  if batch.harvested:
+    return
+  batch.join()
+  batch.harvested = true
+  let valid = batch.key == storage.lineCacheKey
+  for i, row in batch.rows:
+    storage.pendingRows.del(row)
+    if valid:
+      storage.lineCache[row] = batch.output[i]
+
+proc evictCachedLines(storage: TextDocumentEditorNuiStorage) =
+  ## Keeps the rows closest to the viewport.
+  let limit = max(maxCachedLines, storage.lineCacheWanted)
+  if storage.lineCache.len <= limit:
+    return
+  var rows: seq[int]
+  for row in storage.lineCache.keys:
+    rows.add row
+  let center = storage.lineCacheCenter
+  rows.sort(proc(a, b: int): int = cmp(abs(a - center), abs(b - center)))
+  for i in limit ..< rows.len:
+    storage.lineCache.del(rows[i])
+
+proc releaseChunkBatches(storage: TextDocumentEditorNuiStorage) =
+  ## Joins all batches of a pane and keeps their results. Must run before anything they read
+  ## is mutated.
+  for batch in storage.chunkBatches:
+    storage.harvestBatch(batch)
+    if batch.job != nil:
+      unregisterTextChunkJob(batch.job)
+      batch.job = nil
+  storage.chunkBatches.setLen(0)
+  storage.pendingRows.clear()
+  storage.evictCachedLines()
+
+proc collectRowsToPrecompute(storage: TextDocumentEditorNuiStorage, first, count: int): seq[int] =
+  ## The rows in first ..< first + count which are neither cached nor being computed.
+  for row in max(first, 0) ..< min(first + count, storage.displayLineCount):
+    if not storage.lineCache.hasKey(row) and not storage.pendingRows.hasKey(row):
+      result.add row
+
+proc prefetchTextRowsNui(self: TextDocumentEditor, storage: TextDocumentEditorNuiStorage,
+    b: UiBuilder, list: UiAnchoredVirtualListStorage, viewportHeight: float32,
+    lineCount: int, fitContentY: bool, maxTasks: int) =
+  ## Starts preparing the rows that are likely visible this frame, before any row node is
+  ## built. Rows which are already cached (the common case when not scrolling) are skipped.
+  ## The range is predicted from the list viewport (scroll requests are already applied).
+  ## Mispredicted rows are prepared on demand by `preparedTextRowNui`.
+  prof("prefetchTextRowsNui")
+  if not gParallelTextChunks or lineCount <= 0:
+    return
+  var first = 0
+  var count = 64
+  if fitContentY:
+    count = min(lineCount, 512)
+  else:
+    if storage.itemHeightHint > 0 and viewportHeight > 0:
       count = int(viewportHeight / storage.itemHeightHint) + 2
-    self.precomputeTextRowsNui(storage, b, itemIndex, clamp(count, 8, 512),
-      itemIndex < storage.lastRequestedRow)
-    index = storage.precomputedIndex.getOrDefault(itemIndex, -1)
+    if list != nil:
+      try:
+        first = list.getViewportPosition().itemIndex
+      except CatchableError:
+        discard
+    let margin = count div 4 + 2
+    first -= margin
+    count += margin * 2
+  first = clamp(first, 0, lineCount - 1)
+  count = clamp(count, 8, 512)
+  storage.lineCacheCenter = first + count div 2
+  storage.lineCacheWanted = count * 3 div 2
+  let rows = storage.collectRowsToPrecompute(first, count)
+  self.startChunkBatch(storage, b, rows, maxTasks)
+
+proc preparedTextRowNui(self: TextDocumentEditor, storage: TextDocumentEditorNuiStorage,
+    b: UiBuilder, itemIndex: int): ptr PrecomputedRow =
+  ## The prepared row for the node builder, or nil if it is still being computed in the
+  ## background and `gWaitForPendingTextLines` is off. Rows without a job are computed here.
+  prof("preparedTextRowNui")
   storage.lastRequestedRow = itemIndex
-  if index < 0:
-    return nil
-  return storage.precomputedRows[index].addr
+  var cached = storage.lineCache.getOrDefault(itemIndex)
+  if cached == nil:
+    let pending = storage.pendingRows.getOrDefault(itemIndex, (-1, -1))
+    if pending.batch >= 0:
+      let batch = storage.chunkBatches[pending.batch]
+      if not gWaitForPendingTextLines and not batch.isReady:
+        return nil
+      storage.harvestBatch(batch)
+      if gWaitForPendingTextLines:
+        # Everything was started at the same time. Finish all jobs so none keeps reading the
+        # editor after this frame.
+        for other in storage.chunkBatches:
+          storage.harvestBatch(other)
+      cached = storage.lineCache.getOrDefault(itemIndex)
+  if cached == nil:
+    # No job was started for this row, do the work here and keep the result.
+    if storage.iterNextRow > itemIndex:
+      createNuiIter(self, storage, b)
+    if storage.iterNextRow != itemIndex:
+      storage.textIter.seekLine(itemIndex)
+      discard storage.textIter.next()
+    cached = new PrecomputedRow
+    cached[] = collectRow(storage.textIter, self.displayMap, itemIndex, RowOptions(
+      mergeRuns: storage.mergeRuns, inlineDiff: storage.inlineDiff,
+      diffReverse: storage.isDiffSide, baseFontSize: storage.baseFontSize))
+    storage.iterNextRow = itemIndex + 1
+    storage.lineCache[itemIndex] = cached
+  return cached[].addr
+
+proc hashColor(h: Hash, c: Color): Hash =
+  h !& hash(c.r) !& hash(c.g) !& hash(c.b) !& hash(c.a)
+
+proc updateLineCache(self: TextDocumentEditor, storage: TextDocumentEditorNuiStorage,
+    b: var UiBuilder) =
+  ## Frame setup of the prepared row cache: collects the results of the previous frame's jobs
+  ## and drops the cache if anything the rows depend on changed. All jobs are joined by now,
+  ## so nothing is running while the settings below are applied.
+  prof("updateLineCache")
+  storage.mergeRuns = b.measureStyledText != nil
+  storage.inlineDiff = storage.renderDiff and storage.highlightInlineChanges and
+    self.diffMain.diffChanges.isSome
+  storage.baseFontSize = b.nuiTextFontStyle(storage).fontSize
+
+  var key: LineCacheKey
+  key.inlineDiff = storage.inlineDiff
+  key.diffReverse = storage.isDiffSide
+  if self.displayMap != nil and self.document != nil:
+    key.map = self.displayMap.version
+    if storage.inlineDiff:
+      key.inlineDiffs = self.displayMap.diffMap.inlineVersion
+    key.mapOwner = cast[pointer](self.displayMap)
+    key.document = cast[pointer](self.document)
+    if storage.useHighlight and storage.theme != nil:
+      let sm = self.document.treesitterComponent.syntaxMap
+      discard sm.snapshot
+      key.syntax = sm.version
+    key.theme = cast[pointer](storage.theme)
+    let colors = b.readThemeChunkColors()
+    var h: Hash = 0
+    for c in [colors.foreground, colors.error, colors.warning, colors.info, colors.hint]:
+      h = h.hashColor(c)
+    for c in colors.rainbow:
+      h = h.hashColor(c)
+    key.colors = !$h
+    h = 0
+    for p in self.document.diagnosticEndPoints:
+      h = h !& hash(p.severity.int) !& hash(p.start) !& hash(p.point.row.int) !& hash(p.point.column.int)
+    key.diagnostics = !$h
+    key.indentGuideColumn = -1
+    if storage.indentGuide:
+      key.indentGuideColumn = self.document.rope.indentRunes(storage.cursorLine).int
+  key.whitespaceChar = storage.whitespaceChar
+  key.whitespaceColor = storage.whitespaceColor
+  key.rainbowParens = storage.rainbowParens
+  key.useHighlight = storage.useHighlight
+  key.mergeRuns = storage.mergeRuns
+  key.baseFontSize = storage.baseFontSize
+
+  let changed = not storage.lineCacheValid or key != storage.lineCacheKey
+  if changed:
+    # Results of jobs started with the old key are discarded by `harvestBatch`.
+    storage.lineCacheKey = key
+    storage.lineCacheValid = true
+    storage.lineCache.clear()
+  storage.releaseChunkBatches()
 
 proc nuiDiffLineBackground(editor: TextDocumentEditor, storage: TextDocumentEditorNuiStorage,
     itemIndex: int): tuple[bg: Color, hasBg: bool] {.nimcall, gcsafe, raises: [].} =
@@ -697,75 +1083,16 @@ proc nuiDiffLineBackground(editor: TextDocumentEditor, storage: TextDocumentEdit
     except:
       return (storage.baseBackground, false)
 
-proc nuiDiffChunkHighlight(editor: TextDocumentEditor, storage: TextDocumentEditorNuiStorage,
-    chunkPoint: Point, chunkEnd: Point): tuple[bg: Color, hasBg: bool] {.nimcall, gcsafe, raises: [].} =
-  ## Precise inline diff highlight for one chunk, mirroring legacy
-  ## drawPreciseDiffHighlights (widget_builder_text_document.nim:1011). Returns
-  ## a single per-chunk background (changed wins over inserted/deleted tails);
-  ## the legacy version draws sub-chunk rects, this is blockier by design (v1).
-  ## Main (right) side uses reverse=false, diff (left) side uses reverse=true.
-  {.cast(gcsafe).}:
-    try:
-      let self = editor.diffMain
-      let isDiffSide = storage.isDiffSide
-      if not storage.highlightInlineChanges or self.diffChanges.isNone:
-        return (storage.baseBackground, false)
-      let displayMap =
-        if isDiffSide: self.diffDisplayMap
-        else: self.displayMap
-      if displayMap.isNil:
-        return (storage.baseBackground, false)
-      let reverse = isDiffSide
-      let chunkRange = chunkPoint...chunkEnd
-      var foundInserted = false
-      var foundDeleted = false
-      for ropeDiff in displayMap.diffMap.snapshot.inlineMappings:
-        if ropeDiff.diff.edits.len == 0:
-          continue
-        let mappingStart = ropeDiff.srcBase
-        let mappingEnd =
-          try: mappingStart + ropeDiff.diff.edits[^1].old.b
-          except: mappingStart
-        if mappingStart.row > chunkEnd.row:
-          break
-        if mappingEnd.row < chunkPoint.row:
-          continue
-        for edit in ropeDiff.diff.edits:
-          let startPt = mappingStart + edit.old.a
-          var deletedRangeRel: Point = edit.new.b - edit.new.a
-          var insertedRangeRel: Point = edit.old.b - edit.old.a
-          var changedRangeRel = min(deletedRangeRel, insertedRangeRel)
-          var changedRange =
-            try: startPt...(startPt + changedRangeRel)
-            except: continue
-          var insertedRange =
-            try: changedRange.b...(startPt + insertedRangeRel)
-            except: continue
-          var deletedRange = changedRange.b...changedRange.b
-          if reverse:
-            swap deletedRange, insertedRange
-            swap deletedRangeRel, insertedRangeRel
-          # Changed range overlap
-          if not (changedRange.b <= chunkRange.a or changedRange.a >= chunkRange.b):
-            if changedRange.a != changedRange.b:
-              return (storage.changedTextBg, true)
-          if insertedRangeRel > deletedRangeRel:
-            if not (insertedRange.b <= chunkRange.a or insertedRange.a >= chunkRange.b):
-              if insertedRange.a != insertedRange.b:
-                foundInserted = true
-          elif insertedRangeRel < deletedRangeRel:
-            if not (deletedRange.b <= chunkRange.a or deletedRange.a >= chunkRange.b):
-              if deletedRange.a != deletedRange.b:
-                foundDeleted = true
-      if foundInserted:
-        let c = if reverse: storage.deletedTextBg else: storage.insertedTextBg
-        return (c, true)
-      if foundDeleted:
-        let c = if reverse: storage.insertedTextBg else: storage.deletedTextBg
-        return (c, true)
-      return (storage.baseBackground, false)
-    except:
-      return (storage.baseBackground, false)
+proc nuiDiffHighlightColor(storage: TextDocumentEditorNuiStorage,
+    kind: DiffHighlightKind): Color {.inline.} =
+  ## Background of an inline diff highlight. The old side shows inserted text as deleted and
+  ## the other way around.
+  let reverse = storage.isDiffSide
+  case kind
+  of dhChanged: storage.changedTextBg
+  of dhInserted: (if reverse: storage.deletedTextBg else: storage.insertedTextBg)
+  of dhDeleted: (if reverse: storage.insertedTextBg else: storage.deletedTextBg)
+  of dhNone: storage.baseBackground
 
 proc nuiDiffDeletedSpanRows(editor: TextDocumentEditor, sFirst, sLast: int): int {.nimcall, gcsafe, raises: [].} =
   ## Display-row span of a deleted source range for scrollbar markers. Deleted
@@ -1020,11 +1347,6 @@ proc nuiDiagnosticColor(b: UiBuilder,
     of language_server.DiagnosticSeverity.Hint: UiStyleIndexHintText
   b.themeTextStyle(index)[].textColor
 
-type TextCustomOverlayEntry = object
-  renderId: int64
-  localOffset: int
-  location: overlay_map.OverlayRenderLocation
-
 proc getCustomOverlayRenderer(self: TextDocumentEditor, renderId: int64): Option[CustomOverlayRenderer] =
   if self.decorations.isNil or renderId == 0:
     return none(CustomOverlayRenderer)
@@ -1047,10 +1369,9 @@ proc buildTextCustomOverlayInlineNui(b: var UiBuilder, self: TextDocumentEditor,
 proc buildInteractiveTextLineHorizontalNui(b: var UiBuilder, itemIndex: int,
     storage: TextDocumentEditorNuiStorage, self: TextDocumentEditor,
     lineH: var float32, customOverlays: var seq[TextCustomOverlayEntry],
-    highlightInlineDiff = false, pre: ptr PrecomputedRow = nil) {.nimcall, gcsafe, raises: [].} =
+    pre: ptr PrecomputedRow) {.nimcall, gcsafe, raises: [].} =
   ## Shared main-document row used by normal rendering and the interactive
-  ## right side of diff rendering. The caller positions the stored iterator,
-  ## or passes the row's chunks precomputed by `pre`.
+  ## right side of diff rendering. `pre` is the prepared row, see `preparedTextRowNui`.
   let lineNumbers = storage.lineNumbers
   let cursorLine = storage.cursorLine
   let numberGutterPx = if lineNumbers == LineNumbers.None: 0.0'f32 else: storage.gutterWidthPx
@@ -1062,12 +1383,8 @@ proc buildInteractiveTextLineHorizontalNui(b: var UiBuilder, itemIndex: int,
       storage.signColumnWidthPx
   var realLine = -1
   var firstDisplayRow = -1
-  if pre != nil:
-    realLine = pre[].realLine
-    if realLine >= 0:
-      firstDisplayRow = self.displayMap.toDisplayPoint(point(realLine, 0)).row.int
-  elif storage.textIter.displayChunk.isSome:
-    realLine = storage.textIter.displayChunk.get.point.row.int
+  realLine = pre[].realLine
+  if realLine >= 0:
     firstDisplayRow = self.displayMap.toDisplayPoint(point(realLine, 0)).row.int
   let firstRowOfRealLine = realLine >= 0 and firstDisplayRow == itemIndex
   let lineSigns =
@@ -1159,14 +1476,6 @@ proc buildInteractiveTextLineHorizontalNui(b: var UiBuilder, itemIndex: int,
         discard b.width(wrapIndentPx).fitY()
 
     var hasChunks = false
-    var preIndex = 0
-    # Sequential chunks are drawn as one node with style runs when the backend supports it.
-    # Inline overlays need the exact x of their chunk and per-chunk diff backgrounds need
-    # their own node, so those chunks end a run and are drawn separately.
-    let mergeRuns = b.measureStyledText != nil and not highlightInlineDiff
-    storage.runText.setLen(0)
-    storage.runChunks.setLen(0)
-    var runFirstText: ptr UncheckedArray[char]
 
     template emitChunk(rc: PrecomputedChunk, chunkText: ptr UncheckedArray[char]) =
       block:
@@ -1183,10 +1492,9 @@ proc buildInteractiveTextLineHorizontalNui(b: var UiBuilder, itemIndex: int,
         b.node:
           chunkNodeIdx = b.currentNodeIndex
           discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).fontId(monoStyle.fontId)
-          if highlightInlineDiff:
-            let (hlBg, hasHl) = self.nuiDiffChunkHighlight(storage, rc.point, rc.endPoint)
-            if hasHl:
-              discard b.fillBackground().backgroundColor(rgba(hlBg.r.float32, hlBg.g.float32, hlBg.b.float32, hlBg.a.float32))
+          if rc.diffHighlight != dhNone:
+            let hlBg = storage.nuiDiffHighlightColor(rc.diffHighlight)
+            discard b.fillBackground().backgroundColor(rgba(hlBg.r.float32, hlBg.g.float32, hlBg.b.float32, hlBg.a.float32))
           discard b.textColor(uiColor).textFlags(chunkTextFlags).underlineColor(underlineUiColor).underlineThickness(2)
             .fontSize(baseFontSize * rc.fontScale.float32).text(toOpenArray(chunkText, 0, rc.textLen - 1))
           xCursor += b.currentNode.size.x
@@ -1210,115 +1518,61 @@ proc buildInteractiveTextLineHorizontalNui(b: var UiBuilder, itemIndex: int,
             if actualBounds.get.x > chunkWidth:
               xCursor += actualBounds.get.x - chunkWidth
 
-    template flushRun() =
-      if storage.runChunks.len == 1:
-        let single = storage.runChunks[0]
-        emitChunk(single, runFirstText)
-      elif storage.runChunks.len > 1:
-        block:
-          let entryX = xCursor
-          var runNodeIdx = -1
-          b.node:
-            runNodeIdx = b.currentNodeIndex
-            discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).fontId(monoStyle.fontId)
-              .fontSize(baseFontSize).text(storage.runText)
-            var runs = b.allocTextRuns(storage.runChunks.len)
-            for i, pc in storage.runChunks:
-              let color = rgba(pc.color.r.float32, pc.color.g.float32, pc.color.b.float32, pc.color.a.float32)
-              runs[i] = UiTextStyleRun(
-                start: pc.textOffset.int32,
-                length: pc.textLen.int32,
-                fields: {UiTextStyleField.FontSize, UiTextStyleField.Color,
-                  UiTextStyleField.UnderlineColor, UiTextStyleField.UnderlineThickness},
-                addFlags: nuiChunkTextFlags(pc.fontStyle, pc.hasUnderline),
-                fontSize: baseFontSize * pc.fontScale.float32,
-                color: color,
-                underlineColor: if pc.hasUnderline:
-                    rgba(pc.underlineColor.r.float32, pc.underlineColor.g.float32,
-                      pc.underlineColor.b.float32, pc.underlineColor.a.float32)
-                  else:
-                    color,
-                underlineThickness: 2.0'f32)
-            discard b.textRuns(runs)
-            xCursor += b.currentNode.size.x
-          lineH = max(lineH, b.frame.nodes[runNodeIdx].size.y)
-          for pc in storage.runChunks:
-            storage.chunkIndex.add TextChunkIndexEntry(
-              nodeIndex: runNodeIdx,
-              displayPoint: pc.displayPoint,
-              displayEndPoint: pc.displayEndPoint,
-              point: pc.point,
-              endPoint: pc.endPoint,
-              replacementGlyphLen: pc.replacementGlyphLen,
-              merged: true,
-              textStart: pc.textOffset,
-              textLen: pc.textLen,
-              posX: entryX,
-              posY: yLine)
-      storage.runText.setLen(0)
-      storage.runChunks.setLen(0)
+    template emitRun(segment: FinalSegment) =
+      block:
+        let entryX = xCursor
+        var runNodeIdx = -1
+        b.node:
+          runNodeIdx = b.currentNodeIndex
+          discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).fontId(monoStyle.fontId)
+            .fontSize(baseFontSize).text(toOpenArray(pre[].text, segment.textStart,
+              segment.textStart + segment.textLen - 1))
+          if segment.diffHighlight != dhNone:
+            let hlBg = storage.nuiDiffHighlightColor(segment.diffHighlight)
+            discard b.fillBackground().backgroundColor(rgba(hlBg.r.float32, hlBg.g.float32, hlBg.b.float32, hlBg.a.float32))
+          discard b.textRuns(segment.styleRuns)
+          xCursor += b.currentNode.size.x
+        lineH = max(lineH, b.frame.nodes[runNodeIdx].size.y)
+        for i in segment.firstChunk ..< segment.firstChunk + segment.chunkCount:
+          let pc {.cursor.} = pre[].chunks[i]
+          if pc.len == 0:
+            continue
+          storage.chunkIndex.add TextChunkIndexEntry(
+            nodeIndex: runNodeIdx,
+            displayPoint: pc.displayPoint,
+            displayEndPoint: pc.displayEndPoint,
+            point: pc.point,
+            endPoint: pc.endPoint,
+            replacementGlyphLen: pc.replacementGlyphLen,
+            merged: true,
+            textStart: pc.textOffset - segment.textStart,
+            textLen: pc.textLen,
+            posX: entryX,
+            posY: yLine)
 
-    while true:
+    for segment in pre[].segments:
       prof("chunk")
-      var rc: PrecomputedChunk
-      var chunkText: ptr UncheckedArray[char]
-      if pre != nil:
-        if preIndex >= pre[].chunks.len:
-          break
-        rc = pre[].chunks[preIndex]
-        inc preIndex
+      let rc = pre[].chunks[segment.firstChunk]
+      case segment.kind
+      of fskRun:
+        emitRun(segment)
+      of fskSingle:
+        var chunkText: ptr UncheckedArray[char]
         if rc.textLen > 0:
           chunkText = cast[ptr UncheckedArray[char]](pre[].text[rc.textOffset].addr)
-      else:
-        if storage.textIter.displayChunk.isNone:
-          break
-        let chunk = storage.textIter.displayChunk.get
-        if chunk.displayPoint.row.int != itemIndex:
-          break
-        rc = chunk.toPrecomputedChunk()
-        if chunk.replacementText != nil:
-          chunkText = chunk.replacementText
-          rc.textLen = chunk.replacementTextLen
-        else:
-          let ropeChunk = chunk.styledChunk.chunk
-          chunkText = ropeChunk.data
-          rc.textLen = ropeChunk.len
-        discard storage.textIter.next()
-      let customOverlay = OverlayChunk(
-        renderId: rc.overlayRenderId, localOffset: rc.overlayLocalOffset, location: rc.overlayLocation)
-      let inlineOverlay = customOverlay.renderId != 0 and
-        customOverlay.location == overlay_map.OverlayRenderLocation.Inline
-      if customOverlay.renderId != 0 and not inlineOverlay:
-        customOverlays.add TextCustomOverlayEntry(
-          renderId: customOverlay.renderId,
-          localOffset: customOverlay.localOffset,
-          location: customOverlay.location)
-      if rc.len == 0:
-        if inlineOverlay:
-          flushRun()
-          let actualBounds = b.buildTextCustomOverlayInlineNui(
-            self, customOverlay, xCursor, 0.0'f32, textLineHeight)
-          if actualBounds.isSome:
-            lineH = max(lineH, actualBounds.get.y)
-            xCursor += actualBounds.get.x
-        continue
-      hasChunks = true
-      if mergeRuns and not inlineOverlay:
-        var pending = rc
-        pending.textOffset = storage.runText.len
-        if storage.runChunks.len == 0:
-          # Node text is borrowed for the frame, so a lone chunk must not point into runText.
-          runFirstText = chunkText
-        for i in 0 ..< rc.textLen:
-          storage.runText.add chunkText[i]
-        storage.runChunks.add pending
-        continue
-      flushRun()
-      emitChunk(rc, chunkText)
-    flushRun()
+        emitChunk(rc, chunkText)
+      of fskInlineOverlay:
+        let customOverlay = OverlayChunk(
+          renderId: rc.overlayRenderId, localOffset: rc.overlayLocalOffset, location: rc.overlayLocation)
+        let actualBounds = b.buildTextCustomOverlayInlineNui(
+          self, customOverlay, xCursor, 0.0'f32, textLineHeight)
+        if actualBounds.isSome:
+          lineH = max(lineH, actualBounds.get.y)
+          xCursor += actualBounds.get.x
+    for overlay in pre[].customOverlays:
+      customOverlays.add overlay
+    hasChunks = pre[].hasChunks
 
-    if pre == nil:
-      storage.iterNextRow = itemIndex + 1
     if not hasChunks:
       var fallbackNodeIdx = -1
       b.node:
@@ -1408,16 +1662,21 @@ proc buildTextCustomOverlayRowNui(b: var UiBuilder, self: TextDocumentEditor,
 
 proc buildInteractiveTextLineNui(b: var UiBuilder, itemIndex: int,
     storage: TextDocumentEditorNuiStorage, self: TextDocumentEditor,
-    lineH: var float32, highlightInlineDiff = false,
-    pre: ptr PrecomputedRow = nil) {.nimcall, gcsafe, raises: [].} =
+    lineH: var float32,
+    prepared: ptr PrecomputedRow = nil) {.nimcall, gcsafe, raises: [].} =
+  ## Without `prepared` the row is read from the positioned `storage.textIter`.
+  var local: PrecomputedRow
+  var pre = prepared
+  if pre == nil:
+    local = collectRow(storage.textIter, self.displayMap, itemIndex, RowOptions(
+      mergeRuns: b.measureStyledText != nil, inlineDiff: storage.inlineDiff,
+      diffReverse: storage.isDiffSide, baseFontSize: b.nuiTextFontStyle(storage).fontSize))
+    storage.iterNextRow = itemIndex + 1
+    pre = local.addr
   var realLine = -1
   var firstDisplayRow = -1
-  if pre != nil:
-    realLine = pre[].realLine
-    if realLine >= 0:
-      firstDisplayRow = self.displayMap.toDisplayPoint(point(realLine, 0)).row.int
-  elif storage.textIter.displayChunk.isSome:
-    realLine = storage.textIter.displayChunk.get.point.row.int
+  realLine = pre[].realLine
+  if realLine >= 0:
     firstDisplayRow = self.displayMap.toDisplayPoint(point(realLine, 0)).row.int
   let firstRowOfRealLine = realLine >= 0 and firstDisplayRow == itemIndex
   let renderBelow = storage.diagnosticsLocation == core_settings.DiagnosticsLocation.Below or
@@ -1436,7 +1695,7 @@ proc buildInteractiveTextLineNui(b: var UiBuilder, itemIndex: int,
       discard b.fillBackground().backgroundColor(rgba(highlight.r.float32,
         highlight.g.float32, highlight.b.float32, highlight.a.float32))
     b.buildInteractiveTextLineHorizontalNui(itemIndex, storage, self, lineH,
-      customOverlays, highlightInlineDiff, pre)
+      customOverlays, pre)
     let textLineIndex = b.lastNodeIndex
     var hasAboveOverlays = false
     for overlay in customOverlays:
@@ -1642,18 +1901,13 @@ proc buildTextLineNui(b: var UiBuilder, itemIndex: int, userData: int) {.nimcall
           b.node:
             discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).text("")
         return
-      var pre: ptr PrecomputedRow = nil
-      if gParallelTextChunks and not storage.renderDiff:
-        try:
-          pre = self.precomputedTextRowNui(storage, b, viewportIndex, itemIndex)
-        except CatchableError:
-          pre = nil
+      let pre = self.preparedTextRowNui(storage, b, itemIndex)
       if pre == nil:
-        if storage.iterNextRow > itemIndex:
-          createNuiIter(self, storage, b)
-        if storage.iterNextRow != itemIndex:
-          storage.textIter.seekLine(itemIndex)
-          discard storage.textIter.next()
+        # Still being prepared in the background: draw an empty line and try again next frame.
+        b.node:
+          discard b.fillX().height(storage.lineHeight)
+        self.markDirty()
+        return
       let arenaCheckpoint = storage.arena.checkpoint()
       var lineH = storage.lineHeight
       if storage.renderDiff:
@@ -1661,7 +1915,7 @@ proc buildTextLineNui(b: var UiBuilder, itemIndex: int, userData: int) {.nimcall
         if hasBg:
           discard b.fillBackground().backgroundColor(
             rgba(bg.r.float32, bg.g.float32, bg.b.float32, bg.a.float32))
-      b.buildInteractiveTextLineNui(itemIndex, storage, self, lineH, storage.renderDiff, pre)
+      b.buildInteractiveTextLineNui(itemIndex, storage, self, lineH, pre)
       b.requestTextCursorVisibleXNui(itemIndex, storage)
       storage.arena.restoreCheckpoint(arenaCheckpoint)
     except:
@@ -2650,8 +2904,6 @@ proc buildTextEditorPaneNui(nui: var UiBuilder, self: TextDocumentEditor,
       # Fresh chunk index every frame; the deferred line builder appends while
       # rendering (mirrors legacy per-frame chunkBounds).
       storage.chunkIndex.setLen(0)
-      storage.precomputedRows.setLen(0)
-      storage.precomputedIndex.clear()
       storage.lastRequestedRow = -1
       # Character metrics measured from the mono font like terminal/render.nim:479,
       # so the line-number gutter gets an explicit pixel width instead of spaces.
@@ -2733,6 +2985,7 @@ proc buildTextEditorPaneNui(nui: var UiBuilder, self: TextDocumentEditor,
       # Fresh forward iterator for this frame, reused across lines (one
       # construction per frame instead of per line).
       if self.document != nil and self.displayMap != nil:
+        self.updateLineCache(storage, nui)
         createNuiIter(self, storage, nui)
     # Body – lines via dynamic virtual list; each line is a horizontal node with one child node per chunk.
     # In fit mode the body uses fitY so the list sizes to its rows (immediate
@@ -2871,6 +3124,15 @@ proc buildTextEditorPaneNui(nui: var UiBuilder, self: TextDocumentEditor,
                 if scrollList.scrollToItem(row, vpH, marginPx, t.center, t.centerOffscreen,
                     rangeHeight = editorStorage.lineHeight):
                   tec.nuiPendingScrollTo = none(tuple[point: Point, center: bool, centerOffscreen: bool, snap: bool])
+        # Start generating the chunks of the rows that will most likely be visible, so the work
+        # overlaps with building the remaining nodes (and with the other side of a diff).
+        block:
+          let list = if leader != nil: leader else: storage.listStorage
+          var vpH = if list != nil: list.viewportHeight else: 0.0'f32
+          if vpH <= 0.0'f32:
+            vpH = nui.currentNode.size.y
+          let maxTasks = max(countProcessors() div (if renderDiff: 2 else: 1), 1)
+          self.prefetchTextRowsNui(storage, nui, list, vpH, lineCount, fitContentY, maxTasks)
         nui.node("text-mouse-selection"):
           discard nui.noHover()
           discard nui.deferBuild(buildTextMouseSelectionNui, rootIndex)
@@ -2929,6 +3191,9 @@ proc createUINui*(self: TextDocumentEditor, nui: var UiBuilder) {.gcsafe, raises
   except:
     discard
   self.wrapCharWidth = 0.0'f32
+  joinTextChunkJobs(cast[pointer](self))
+  if self.diffEditor != nil:
+    joinTextChunkJobs(cast[pointer](self.diffEditor))
   if proportional:
     # Wrapping is column based, so estimate the column width from sample text.
     try:

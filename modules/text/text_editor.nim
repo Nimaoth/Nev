@@ -16,7 +16,7 @@ import move_database, event_service
 import workspace
 import previewer, finder
 import vcs, treesitter/treesitter
-import text/[overlay_map, tab_map, wrap_map, diff_map, display_map, snippet, indent]
+import text/[overlay_map, tab_map, wrap_map, diff_map, display_map, snippet, indent, text_chunk_jobs]
 import completion_provider_document, completion_provider_lsp, completion_provider_snippet, completion
 import lisp
 import view
@@ -592,6 +592,7 @@ proc textEditorSetDocument(self: DocumentEditor, document: Document) {.gcsafe, r
 
 proc textEditorDeinit*(self: DocumentEditor) =
   let self = self.TextDocumentEditor
+  joinTextChunkJobs(cast[pointer](self))
   self.editors.unregisterEditor(self)
   self.eventBus.emit(&"editor/{self.id}/destroy", $self.id)
 
@@ -2073,6 +2074,8 @@ proc closeDiff*(self: TextDocumentEditor) =
   if self.diffEditor.isNil:
     return
   self.showDiff = false
+  joinTextChunkJobs(cast[pointer](self))
+  joinTextChunkJobs(cast[pointer](self.diffEditor))
   self.displayMap.diffMap.clear()
 
   self.cursorHistories.setLen(0)

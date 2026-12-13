@@ -219,6 +219,7 @@ type
     currentSnapshot: SyntaxMapSnapshot
     highlightCache: HighlightCache
     cachePool: seq[ref HighlightCache]
+    version*: int ## Incremented whenever the snapshot (and with it the highlighting) may have changed.
     maxInjectionDepth*: int = 3
     loadInjectionLanguage*: proc(languageName: string) {.gcsafe, raises: [].}
 
@@ -302,6 +303,7 @@ proc init*(_: typedesc[Highlighter], snapshot: ptr SyntaxMapSnapshot, cache: ptr
   Highlighter(snapshot: snapshot, cache: cache, rainbowParens: rainbowParens)
 
 proc clearHighlightCache(self: SyntaxMap, clearRegexes = false) =
+  inc self.version
   self.highlightCache.leaves.clear()
   if clearRegexes:
     self.highlightCache.regexes.clear()
