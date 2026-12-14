@@ -258,7 +258,7 @@ proc convertPalette(source: JsonNode, light: bool): JsonNode =
     sourceColor(colors, "editorHoverWidget.border", border))
   proc highlight(name, background: string, outline = TRANSPARENT) =
     widget(name, translucentOver(background, view), outline)
-  highlight("cursor", sourceColor(colors, "editor.lineHighlightBackground", shifted(view, light, 0.03)),
+  widget("cursor", sourceColor(colors, "editorCursor.background", view),
     sourceColor(colors, "editor.lineHighlightBorder", TRANSPARENT))
   highlight("selection", sourceColor(colors, "editor.selectionBackground selection.background", selected))
   highlight("search-match", sourceColor(colors, "editor.findMatchBackground", selected),
@@ -275,6 +275,7 @@ proc convertPalette(source: JsonNode, light: bool): JsonNode =
       let key = "diffEditor." & kind & area.capitalizeAscii & "Background"
       highlight("diff-" & kind & "-" & area, sourceColor(colors, key, tint[0 .. 6] & "33"))
   text("small muted signature-inactive signature-inactive-param", muted)
+  text("cursor", sourceColor(colors, "editorCursor.foreground", fg))
   text("button button-hover", fg)
   text("menu-item", sourceColor(colors, "menu.foreground editorSuggestWidget.foreground", fg))
   text("menu-item-hover", fg)

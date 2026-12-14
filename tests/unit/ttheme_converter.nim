@@ -86,7 +86,7 @@ suite "VS Code theme conversion":
     }})
     require converted.error == ""
     let palette = converted.theme["colors"]
-    for name in ["selection", "search-match", "matching-text", "cursor",
+    for name in ["selection", "search-match", "matching-text",
         "diff-inserted-line", "diff-removed-text"]:
       check colorChannels(palette[name & ".background"].getStr)[3] < 255
     let selection = colorChannels(palette["selection.background"].getStr)
@@ -96,6 +96,27 @@ suite "VS Code theme conversion":
     for i in 0 .. 2:
       let composited = (selection[i] * selection[3] + bg[i] * (255 - selection[3])) div 255
       check abs(composited - expected[i]) <= 1
+
+  test "cursor colors use VS Code cursor colors with editor fallbacks":
+    let explicit = convertVsCodeTheme(%*{"colors": {
+      "editor.background": "#101820",
+      "editor.foreground": "#E0E0E0",
+      "editorCursor.foreground": "#ABCDEF",
+      "editorCursor.background": "#123456",
+      "editor.lineHighlightBackground": "#ABCDEF"
+    }})
+    require explicit.error == ""
+    let palette = explicit.theme["colors"]
+    check palette["cursor-text.foreground"].getStr == "#ABCDEFFF"
+    check palette["text-cursor.background"].getStr == "#ABCDEFFF"
+    check palette["cursor.background"].getStr == "#123456FF"
+    let fallback = convertVsCodeTheme(%*{"colors": {
+      "editor.background": "#102030",
+      "editor.foreground": "#CCDDEE"
+    }})
+    require fallback.error == ""
+    check fallback.theme["colors"]["cursor-text.foreground"].getStr == "#CCDDEEFF"
+    check fallback.theme["colors"]["cursor.background"].getStr == "#102030FF"
 
   test "popup selections remain distinct on dark and light surfaces":
     for bg in ["#1e1d24", "#12202b", "#EEEEEE"]:
