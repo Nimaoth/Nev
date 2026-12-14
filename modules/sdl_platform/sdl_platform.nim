@@ -14,7 +14,7 @@ when implModule:
   import chroma
   from pixie import decodeImage, Image
   import nuigi/core/vecmath as nuiMath
-  import misc/[custom_logger, util, event, timer, custom_async, custom_unicode]
+  import misc/[custom_logger, util, event, timer, custom_async, custom_unicode, process_memory]
   from misc/render_command import FontInfo, UINodeFlag, UINodeFlags, contains, `==`
   import app_options, vfs, vfs_service, service, command_service
   import nimsumtree/arc
@@ -158,6 +158,10 @@ when implModule:
       plotHistory: array[3, array[PlotHistoryLen, float32]]
       plotWrite: int
       plotCount: int
+      memoryHistory: array[PlotHistoryLen, float32]
+      memoryWrite, memoryCount: int
+      memoryTimer: Timer
+      memoryTimerStarted, memoryUnavailable: bool
       fpsVal: float
       frameVal: float
       processingVal: float
@@ -436,7 +440,7 @@ when implModule:
     return fr.arrangeStyledText(text, fontSize, fontId, maxWidth, textFlags, layout, runs, sizeScale)
 
   proc uiSdlBuildTextMesh(arrangement: UiTextArrangement, pos, screenOffset: nuiMath.Vec2,
-      color: UiColor, transform: UiAffine2, mode: UiTextRenderMode):
+      color: UiColor, transform: UiAffine2, mode: UiTextRenderMode, snap: UiTextSnap):
       tuple[data: nil ptr UncheckedArray[UiVertex], count: int, mode: UiTextRenderMode] {.gcsafe, raises: [].} =
     # The requested mode is passed through and the effective mode returned,
     # per the UiBuildTextMeshFn contract. buildTextMesh falls back to Gray for
@@ -444,7 +448,7 @@ when implModule:
     # the GPU renderer composites LCD meshes with its LCD blend pipelines.
     {.cast(gcsafe).}:
       if activePlatform() != nil:
-        let mesh = activePlatform().fontRender.buildTextMesh(arrangement, pos, screenOffset, color, transform, mode)
+        let mesh = activePlatform().fontRender.buildTextMesh(arrangement, pos, screenOffset, color, transform, mode, snap)
         return (cast[nil ptr UncheckedArray[UiVertex]](mesh.data), mesh.count, mesh.mode)
     return (nil, 0, UiTextRenderMode.Gray)
 
@@ -470,10 +474,13 @@ when implModule:
       if activePlatform() == nil:
         return 0
       let self = activePlatform()
-      let count = self.plotCount
+      let count = if userData == 3: self.memoryCount else: self.plotCount
       let i = clamp(x, 0, count.float32 - 1).int32
       if i < 0 or i >= count:
         return 0.0'f32
+      if userData == 3:
+        let actualIdx = (self.memoryWrite + (PlotHistoryLen - count) + i) mod PlotHistoryLen
+        return self.memoryHistory[actualIdx]
       let actualIdx = (self.plotWrite + (PlotHistoryLen - count) + i) mod PlotHistoryLen
       return self.plotHistory[userData][actualIdx]
 
@@ -666,8 +673,28 @@ when implModule:
     return true
 
   # ----- plot helpers on platform -----
+  proc sampleMemory(self: SdlPlatform) =
+    if self.memoryTimerStarted and self.memoryTimer.elapsed.ms < 1000:
+      return
+    self.memoryTimer = startTimer()
+    self.memoryTimerStarted = true
+    let bytes = processMemoryBytes()
+    if bytes < 0:
+      if not self.memoryUnavailable:
+        log lvlWarn, "Memory usage measurement is unavailable"
+      self.memoryUnavailable = true
+      return
+    self.memoryUnavailable = false
+    self.memoryHistory[self.memoryWrite] = bytes.float32 / (1024.0'f32 * 1024.0'f32)
+    self.memoryWrite = (self.memoryWrite + 1) mod PlotHistoryLen
+    self.memoryCount = min(self.memoryCount + 1, PlotHistoryLen)
+
   proc plotMetricMax(self: SdlPlatform, metric: int): float32 =
     result = 1.0'f32
+    if metric == 3:
+      for i in 0 ..< self.memoryCount:
+        result = max(result, self.memoryHistory[i])
+      return
     for i in 0 ..< self.plotCount:
       let idx = (self.plotWrite + (PlotHistoryLen - self.plotCount) + i) mod PlotHistoryLen
       result = max(result, self.plotHistory[metric][idx])
@@ -1000,7 +1027,9 @@ when implModule:
       self.inputAccum.mouse = nuiMath.vec2(ev.motion.x, ev.motion.y)
       self.inputAccum.mouseDelta.x += ev.motion.xrel
       self.inputAccum.mouseDelta.y += ev.motion.yrel
-      self.hadInput = true
+      if self.hadInput or not self.settings.renderOnDemand or self.inputAccum.mouseDown != {} or
+          self.nui.mouseMoveNeedsRender(self.inputAccum.mouse):
+        self.hadInput = true
     of EVENT_MOUSE_BUTTON_DOWN:
       let mb = toUiMouseButton(ev.button.button)
       self.inputAccum.mouseDown.incl mb
@@ -1109,10 +1138,17 @@ when implModule:
   proc buildSettingsMetricRow(self: SdlPlatform, b: var UiBuilder, prefix: string, metric: int, maxY: float32, precision: int) {.raises: [Exception].} =
     try:
       b.layoutHorizontal:
-        discard b.fit().gap(8).padding(2)
-        let display = prefix & ": " & formatFloat(self.plotMetricAvg(metric, 50).float64, ffDecimal, precision)
+        discard b.fit().gap(8)
+        let count = if metric == 3: self.memoryCount else: self.plotCount
+        let display =
+          if metric == 3:
+            if self.memoryUnavailable or count == 0: prefix & ": unavailable"
+            else: prefix & ": " & formatFloat(self.memoryHistory[(self.memoryWrite - 1 + PlotHistoryLen) mod PlotHistoryLen].float64, ffDecimal, precision)
+          else:
+            prefix & ": " & formatFloat(self.plotMetricAvg(metric, 50).float64, ffDecimal, precision)
         b.node:
-          let plotSize = nuiMath.vec2(100.0'f32, 50.0'f32)
+          b.debugName("settings-metric-plot")
+          let plotSize = nuiMath.vec2(100.0'f32, 40.0'f32)
           discard b.size(plotSize).backgroundColor(b.themeStyle(UiStyleIndexStage)[].fillColor)
           let nodeIdx = b.currentNodeIndex()
           let nodeAbs = b.absoluteNodePos(nodeIdx)
@@ -1121,7 +1157,6 @@ when implModule:
           let contentSize = plotSize - nuiMath.vec2(style.paddingX * 2.0'f32, style.paddingY * 2.0'f32)
           if contentSize.x > 0 and contentSize.y > 0:
             try:
-              let count = max(1, self.plotCount)
               var series = array[1, PlotSeries].default
               series[0] = PlotSeries(
                 fn: plotHistoryFn,
@@ -1135,10 +1170,10 @@ when implModule:
                 b,
                 contentPos,
                 contentSize,
-                nuiMath.vec2(0.0'f32, count.float32 - 1.0'f32),
+                nuiMath.vec2(0.0'f32, max(1, count).float32 - 1.0'f32),
                 nuiMath.vec2(0.0'f32, max(maxY, self.plotMetricMax(metric) * 1.1'f32)),
                 series.toOpenArray(0, 0),
-                resolution = min(self.plotCount, 100),
+                resolution = min(count, 100),
                 lineThickness = 1.5'f32,
                 mousePos = b.frameCtx.input.mouse,
               )
@@ -1146,7 +1181,7 @@ when implModule:
             except:
               discard
         b.node:
-          discard b.fit().padding(10).text(display).alignCenter()
+          discard b.fit().text(display).alignCenter()
     except:
       discard
 
@@ -1163,9 +1198,15 @@ when implModule:
             discard b.copyTextStyleIndex(UiStyleIndexHeadingText)
             discard b.text("Performance")
 
-          self.buildSettingsMetricRow(b, "FPS", metric = 0, maxY = 120, precision = 0)
-          self.buildSettingsMetricRow(b, "Total frame", metric = 1, maxY = 20, precision = 1)
-          self.buildSettingsMetricRow(b, "Processing", metric = 2, maxY = 8, precision = 1)
+          b.layoutVertical:
+            discard b.fit().gap(1)
+            self.buildSettingsMetricRow(b, "FPS", metric = 0, maxY = 120, precision = 0)
+            self.buildSettingsMetricRow(b, "Total frame", metric = 1, maxY = 20, precision = 1)
+            self.buildSettingsMetricRow(b, "Processing", metric = 2, maxY = 8, precision = 1)
+            when defined(emscripten):
+              self.buildSettingsMetricRow(b, "WASM linear memory capacity (MiB)", metric = 3, maxY = 1, precision = 1)
+            else:
+              self.buildSettingsMetricRow(b, "Resident memory (MiB)", metric = 3, maxY = 1, precision = 1)
 
           b.node():
             discard b.fillX().fitY().padding(2)
@@ -2082,6 +2123,7 @@ when implModule:
 
   proc processEventsSdlPlatform(self: SdlPlatform): int {.gcsafe, raises: [].} =
     self.eventCounter = 0
+    self.sampleMemory()
     try:
       self.runInjectedCommands()
       if self.recording and self.recordingLimitReached():
@@ -2404,6 +2446,10 @@ when implModule:
   proc focusWindowSdlPlatform(self: SdlPlatform) {.gcsafe, raises: [].} =
     discard
 
+  proc requestAttentionSdlPlatform(self: SdlPlatform) {.gcsafe, raises: [].} =
+    if self.window != nil and not self.focused:
+      discard sdl3.flashWindow(self.window, sdl3.FlashOperation.FLASH_UNTIL_FOCUSED)
+
   proc setClipboardTextSdlPlatform(self: SdlPlatform, str: string) {.gcsafe, raises: [].} =
     try:
       var s = str
@@ -2642,6 +2688,7 @@ when implModule:
     res.setFontHintingImpl = proc(self: Platform, hinting: string) = self.SdlPlatform.setFontHintingSdlPlatform(hinting)
     res.moveToMonitorImpl = proc(self: Platform, index: int) = self.SdlPlatform.moveToMonitorSdlPlatform(index)
     res.focusWindowImpl = proc(self: Platform) = self.SdlPlatform.focusWindowSdlPlatform()
+    res.requestAttentionImpl = proc(self: Platform) = self.SdlPlatform.requestAttentionSdlPlatform()
     res.setClipboardTextImpl = proc(self: Platform, str: string) = self.SdlPlatform.setClipboardTextSdlPlatform(str)
     res.getClipboardImageImpl = proc(self: Platform): tuple[mimeType, data: string] = self.SdlPlatform.getClipboardImageSdlPlatform()
     res.getClipboardTextImpl = proc(self: Platform): Future[Option[string]] {.async: (raises: [])} = self.SdlPlatform.getClipboardTextSdlPlatform().await
@@ -2688,14 +2735,16 @@ when implModule:
         if self.window == nil or data.kind != JObject:
           return
         try:
-          let w = data{"w"}.getInt().cint
-          let h = data{"h"}.getInt().cint
-          if w > 0 and h > 0:
-            discard sdl3.setWindowSize(self.window, w, h)
-            if data.hasKey("x") and data.hasKey("y"):
-              discard sdl3.setWindowPosition(self.window, data["x"].getInt().cint, data["y"].getInt().cint)
-          if data{"maximized"}.getBool():
-            discard sdl3.maximizeWindow(self.window)
+          when not defined(emscripten):
+            let w = data{"w"}.getInt().cint
+            let h = data{"h"}.getInt().cint
+            if w > 0 and h > 0:
+
+              discard sdl3.setWindowSize(self.window, w, h)
+              if data.hasKey("x") and data.hasKey("y"):
+                discard sdl3.setWindowPosition(self.window, data["x"].getInt().cint, data["y"].getInt().cint)
+            if data{"maximized"}.getBool():
+              discard sdl3.maximizeWindow(self.window)
         except CatchableError:
           discard
 
