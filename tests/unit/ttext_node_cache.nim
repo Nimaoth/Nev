@@ -204,6 +204,33 @@ suite "Text cursor rendering":
     check f.builder.nodeStyle(reset)[].fillColor == fg
     f.builder.clearWidgetCaches()
 
+  test "converted theme gives block cursor and glyph distinct colors":
+    var f = newTextCacheFixture()
+    f.editor.platform.supportsThinCursor = false
+    f.render()
+    let converted = loadFromString("""{"colors": {
+      "editor.background": "#102030",
+      "editor.foreground": "#CCDDEE",
+      "editorCursor.foreground": "#ABCDEF",
+      "editorCursor.background": "#123456",
+      "editor.lineHighlightBackground": "#ABCDEF"
+    }}""")
+    require converted.isSome
+    f.storage.theme.colors = converted.get.colors
+    f.builder.syncThemeStyles(f.storage.theme)
+    f.editor.markDirty()
+    f.render()
+    let children = f.builder.children(f.cursorLayerIndex).toSeq
+    require children.len == 2
+    let cursor = f.builder.nodeStyle(children[0])[].fillColor
+    let glyphNode = f.builder.frame.nodes[children[1]]
+    require glyphNode.textIndex > 0
+    let glyph = f.builder.frame.texts[glyphNode.textIndex.int - 1].textColor
+    check cursor == f.builder.themeTextStyle(UiStyleIndexCursorText)[].textColor
+    check glyph == f.builder.themeStyle(UiStyleIndexCursor)[].fillColor
+    check glyph != cursor
+    f.builder.clearWidgetCaches()
+
   test "hidden and offscreen cursors do not render":
     for hidden in [false, true]:
       var f = newTextCacheFixture()

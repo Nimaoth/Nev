@@ -14,13 +14,26 @@ include ../../modules/text/widget_builder_text_document
 import std/[unittest, sequtils]
 import nuigi/core/vecmath as nuiMath
 import nuigi/core/array_view
-import text_component
+import text_component, text_editor_component
 import misc/[event, jsonex]
 
 proc measureCommandText(text: openArray[char], fontId: UiFontId,
     fontSize, maxWidth: float32, textFlags: UiTextFlags): UiTextArrangement {.raises: [].} =
   result.size = nuiMath.vec2(text.runeLen.int.float32 * fontSize, fontSize * 2)
   result.ascent = fontSize
+
+proc measureStyledCommandText(text: openArray[char], fontId: UiFontId,
+    fontSize, maxWidth: float32, textFlags: UiTextFlags, layout: UiTextLayoutOptions,
+    runs: openArray[UiTextStyleRun], sizeScale: float32): UiTextArrangement {.raises: [].} =
+  for i in 0 ..< text.len:
+    var size = fontSize
+    for run in runs:
+      if i >= run.start.int and i < (run.start + run.length).int and
+          UiTextStyleField.FontSize in run.fields:
+        size = run.fontSize * sizeScale
+        break
+    result.size.x += size
+  result.size.y = fontSize * 2
 
 type CommandFixture = object
   builder: UiBuilder
@@ -60,6 +73,55 @@ proc render(f: var CommandFixture, mesh = false) =
   f.builder.endUiFrame(buildMeshRenderCommands = mesh)
 
 suite "Text line rendering":
+  test "block cursor follows styled glyph widths, including at the end of a line":
+    for merged in [false, true]:
+      for column in 0..2:
+        var f = newCommandFixture("ab")
+        f.editor.platform = Platform(supportsThinCursor: false)
+        f.editor.textEditorComponent = newTextEditorComponent(f.editor.document)
+        f.editor.textEditorComponent.displayMap = f.editor.displayMap
+        f.editor.textEditorComponent.setSelections(@[point(0, column)...point(0, column)])
+        if merged:
+          f.builder.measureStyledText = measureStyledCommandText
+        f.builder.themeTextStyle(UiStyleIndexDefaultMono)[].fontSize = 10
+        var row = PrecomputedRow(realLine: 0, text: "ab")
+        for i in 0..1:
+          row.chunks.add PrecomputedChunk(
+            point: point(0, i), endPoint: point(0, i + 1),
+            displayPoint: displayPoint(0, i), displayEndPoint: displayPoint(0, i + 1),
+            len: 1, textOffset: i, textLen: 1, fontScale: if i == 0: 1.0 else: 2.0)
+        row.finalizeRow(merged, 10)
+        discard f.builder.beginUiFrame(300, 200)
+        var cursorLayer = -1
+        f.builder.node:
+          discard f.builder.size(300, 200)
+          f.builder.nodeStorageParent()
+          let rootIndex = f.builder.currentNodeIndex
+          let storage = f.builder.getOrCreateTextEditorNuiStorage(f.builder.currentNode)
+          storage.editor = f.editor
+          storage.theme = Theme()
+          storage.charWidth = 10
+          storage.lineHeight = 20
+          storage.lineNumbers = LineNumbers.None
+          storage.cursorDisplayLine = -1
+          var height = 20.0'f32
+          f.builder.buildInteractiveTextLineNui(0, storage, f.editor, height, row.addr)
+          let anchor = f.builder.nuiPopupAnchor(storage, point(0, column), measureBlockWidth = true)
+          check anchor.found
+          check anchor.blockWidth == (if column == 0: 10 else: 20)
+          f.builder.node:
+            cursorLayer = f.builder.currentNodeIndex
+            discard f.builder.deferBuild(buildTextCursorNui, rootIndex)
+        f.builder.endUiFrame()
+        let children = f.builder.children(cursorLayer).toSeq
+        require children.len == 2
+        check f.builder.frame.nodes[children[0]].size.x == (if column == 0: 10 else: 20)
+        if column < 2:
+          let glyph = f.builder.frame.nodes[children[1]]
+          require glyph.textIndex > 0
+          check f.builder.frame.texts[glyph.textIndex.int - 1].fontSize ==
+            (if column == 0: 10 else: 20)
+
   test "merged runs break where the inline diff highlight changes":
     var row = PrecomputedRow(realLine: 0, text: "abcdef")
     for i, kind in [dhNone, dhNone, dhChanged, dhChanged, dhNone, dhNone]:

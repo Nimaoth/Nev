@@ -978,3 +978,123 @@ suite "Markdown inline layout":
       check abs(b.absoluteNodePos(textNode).x - expected) < 0.01
       if backend == UiBackendType.Graphical:
         check abs(b.frame.nodes[textNode].size.x - 300) < 0.01
+
+suite "Markdown culling":
+  test "blocks entering the viewport do not overlap their neighbours":
+    var text = ""
+    for i in 0 ..< 12:
+      text.add "Paragraph " & $i & " with `code` and enough words to wrap over several lines in a narrow view\n\n"
+    text.add "| Mission | Nodes | Target |\n| --- | --- | --- |\n"
+    text.add "| `MFA_TUT_TRN` (Mission.Tutorial, the main train tutorial) | 3 nodes behind a `FlowNode` with several words that wrap | `Mission.Test.2` |\n"
+    text.add "| second | Timer (10 s) then SetObjectivePhase Open | `Mission.Tutorial.Glider.CollectIso` (the tutorial's tag) |\n\n"
+    text.add "Root cause of the ticket: `MFA_TUT_TRN`. The main tutorial starts with every new game and keeps on going for a few lines.\n\n"
+    for i in 0 ..< 12:
+      text.add "Tail " & $i & " paragraph with some words\n\n"
+    let e = tableFixture(text)
+    var b = newBuilder(measureInlineBase)
+    b.measureTextLayout = measureInlineText
+    let previous = gRenderer
+    defer: gRenderer = previous
+    gRenderer = MarkdownRenderer()
+    gRenderer.entries[e.text] = e
+    var culledFrames = 0
+    for frame in 0 ..< 12:
+      let scroll = if frame < 5: 0.0'f32 else: 500.0'f32
+      discard b.beginUiFrame(300, 200, UiInputSnapshot())
+      b.node:
+        discard b.size(300, 200).maskChildren()
+        b.node:
+          discard b.position(0, -scroll).width(300).fitY()
+          b.renderMarkdown(e.text)
+      b.endUiFrame()
+      var parent = -1
+      for i, node in b.frame.nodes:
+        if node.debugName == "markdown-culled":
+          inc culledFrames
+        if node.debugName == "markdown-table":
+          parent = int(b.frame.nodes[int(node.parent)].parent)
+      if parent < 0:
+        continue
+      var prevBottom = -1000.0'f32
+      for child in b.children(parent, b.frame.addr):
+        let n = b.frame.nodes[child]
+        check n.pos.y >= prevBottom - 0.01
+        prevBottom = n.pos.y + n.size.y
+    check culledFrames > 0
+
+  test "every block type keeps its height when it enters the viewport":
+    var text = ""
+    for i in 0 ..< 3:
+      text.add "Intro " & $i & " with `code` and enough words to wrap over several lines in a narrow view\n\n"
+    for i in 0 ..< 3:
+      text.add "# Heading " & $i & " that is long enough to wrap\n\n"
+      text.add "- item one with enough words to wrap over several lines in a narrow view\n- item two\n\n"
+      text.add "12. ordered with enough words to wrap over several lines in a narrow view\n\n"
+      text.add "- [x] checked item with enough words to wrap over several lines in a narrow view\n\n"
+      text.add "> quote with enough words to wrap over several lines in a narrow view\n> second line\n\n"
+      text.add "```\ncode line one\ncode line two that is rather long and should not wrap at all\n```\n\n"
+      text.add "---\n\n"
+      text.add "| A | B |\n| --- | ---: |\n| one two three four five six seven eight nine ten | end |\n| `x` | y |\n\n"
+      text.add "> | A | B |\n> | - | - |\n> | quoted table cell that wraps around | y |\n\n"
+      text.add "Paragraph " & $i & " with **bold** and [a link that wraps](https://example.com) words and words\n\n"
+    let e = tableFixture(text)
+    for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
+      let previous = gRenderer
+      defer: gRenderer = previous
+      proc frame(b: var UiBuilder, viewport, scroll: float32): int =
+        discard b.beginUiFrame(300, viewport, UiInputSnapshot())
+        b.node:
+          discard b.size(300, viewport).maskChildren()
+          b.node:
+            discard b.position(0, -scroll).width(300).fitY()
+            b.renderMarkdown(e.text)
+        b.endUiFrame()
+        for i, node in b.frame.nodes:
+          if node.debugName == "markdown-culled" or (node.debugName == "markdown" and node.parent >= 0 and b.frame.nodes[int(node.parent)].debugName != "markdown"):
+            return i
+        return -1
+
+      gRenderer = MarkdownRenderer()
+      gRenderer.entries[e.text] = e
+      var reference = newBuilder(measureInlineBase)
+      reference.backendType = backend
+      reference.measureTextLayout = measureInlineText
+      var parent = -1
+      for i in 0 ..< 5:
+        parent = reference.frame(100000, 0)
+      require parent >= 0
+      var tops, heights: seq[float32]
+      for child in reference.children(parent, reference.frame.addr):
+        tops.add reference.frame.nodes[child].pos.y
+        heights.add reference.frame.nodes[child].size.y
+      require tops.len >= 20
+
+      gRenderer = MarkdownRenderer()
+      gRenderer.entries[e.text] = e
+      var b = newBuilder(measureInlineBase)
+      b.backendType = backend
+      b.measureTextLayout = measureInlineText
+      let total = tops[^1] + heights[^1]
+      var scrolls: seq[float32]
+      for i in 0 ..< 4:
+        scrolls.add 0
+      var scroll = 0.0'f32
+      while scroll < total:
+        scrolls.add scroll
+        scroll += 170
+      var culled = false
+      for s in scrolls:
+        let p = b.frame(200, s)
+        require p >= 0
+        for i, node in b.frame.nodes:
+          if node.debugName == "markdown-culled":
+            culled = true
+        for child in b.children(p, b.frame.addr):
+          let n = b.frame.nodes[child]
+          var matched = false
+          for i in 0 ..< tops.len:
+            if abs(tops[i] - n.pos.y) < 0.01:
+              matched = true
+              check abs(heights[i] - n.size.y) < 0.01
+          check matched
+      check culled

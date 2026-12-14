@@ -29,6 +29,33 @@ proc measureChatText(text: openArray[char], fontId: UiFontId,
   result.size = nuiMath.vec2(min(widest, columns).float32 * charWidth,
     lines.float32 * max(1.0'f32, fontSize))
 
+# Breaks when a line would exactly reach maxWidth, like float rounding can in a real shaper.
+proc measureWordWrapText(text: openArray[char], fontId: UiFontId,
+    fontSize, maxWidth: float32, textFlags: UiTextFlags): UiTextArrangement
+    {.gcsafe, raises: [].} =
+  let charWidth = fontSize * 0.55'f32
+  var lines = 1
+  var lineWidth = 0.0'f32
+  var widest = 0.0'f32
+  var word = ""
+  proc flush(word: var string) =
+    if word.len == 0: return
+    let w = word.len.float32 * charWidth
+    if maxWidth > 0 and lineWidth > 0 and lineWidth + charWidth + w >= maxWidth:
+      inc lines
+      lineWidth = 0
+    if lineWidth > 0:
+      lineWidth += charWidth
+    lineWidth += w
+    widest = max(widest, lineWidth)
+    word = ""
+  for ch in text:
+    if ch == ' ':
+      flush(word)
+    else:
+      word.add ch
+  flush(word)
+  result.size = nuiMath.vec2(widest, lines.float32 * max(1.0'f32, fontSize))
 proc historyFrame(b: var UiBuilder, history: ChatHistoryView, width = 400.0'f32,
     input = UiInputSnapshot(), height = 300.0'f32) =
   discard b.beginUiFrame(width, height, input)
@@ -1713,6 +1740,39 @@ suite "Chat history":
         check b.textPresent("Details")
         check shortWidth > 0 and shortWidth < longWidth
 
+  test "wrapped user text stays inside its bubble across frames":
+    var b = newBuilder(measureWordWrapText)
+    let history = ChatHistoryView.new()
+    var messages: seq[ChatMessage]
+    for i in 0 ..< 80:
+      messages.add ChatMessage(id: "u" & $i, role: User, blocks: @[ChatBlock(id: "t",
+        text: "fix cursor text color. this seems to currently generate a wrong color for " &
+          "thick cursor text, so the character is the same color as the cursor. " & $i)])
+      messages.add ChatMessage(id: "a" & $i, role: Assistant, blocks: @[
+        ChatBlock(id: "r", text: "Answer " & $i)])
+    history.setMessages(messages)
+    for frame in 0 ..< 40:
+      b.historyFrame(history, [300.0'f32, 500, 220, 220, 640, 260][frame mod 6], height = 400,
+        input = UiInputSnapshot(mouse: nuiMath.vec2(50, 100),
+          wheel: nuiMath.vec2(0, if frame < 25: 3 else: -3)))
+      var bubbles = 0
+      for child in 0 ..< b.frame.nodes.len:
+        if not ($b.nodeText(child).text).startsWith("fix cursor"):
+          continue
+        let textTop = b.absoluteNodePos(child).y
+        let renderedHeight = b.getTextArrangement(b.nodeText(child),
+          b.frame.nodes[child].size.x).size.y
+        let textBottom = textTop + max(b.frame.nodes[child].size.y, renderedHeight)
+        for index, node in b.frame.nodes:
+          if node.debugName == "chat-user-message":
+            let top = b.absoluteNodePos(index).y
+            if top <= textTop and textTop < top + node.size.y:
+              inc bubbles
+              check textBottom <= top + node.size.y + 0.5
+              check b.absoluteNodePos(child).x + b.frame.nodes[child].size.x <=
+                b.absoluteNodePos(index).x + node.size.x + 0.5
+      check bubbles > 0
+
   test "steps open while running, close when done and keep an explicit choice":
     for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
       var b = newBuilder(measureChatText)
@@ -2502,17 +2562,17 @@ suite "Chat history":
         check b.frame.nodes[details].size.y > 0
         var detailBefore = 0.0'f32
         for label in ["Permission: execute", "Allow once", "Always allow", "Reject"]:
-          var found = false
-          for index, node in b.frame.nodes:
-            if DrawText in node.flags and b.nodeText(index).text == label.uiString:
-              found = true
-              let pos = b.absoluteNodePos(index)
-              positions.add pos
-              check pos.y >= top
-              check pos.y + node.size.y <= bottom
-              check pos.x >= 0
-              check pos.x + node.size.x <= width
-          check found
+            var found = false
+            for index, node in b.frame.nodes:
+              if DrawText in node.flags and b.nodeText(index).text == label.uiString:
+                found = true
+                let pos = b.absoluteNodePos(index)
+                positions.add pos
+                check pos.y >= top
+                check pos.y + node.size.y <= bottom
+                check pos.x >= 0
+                check pos.x + node.size.x <= width
+            check found
         for index, node in b.frame.nodes:
           if DrawText in node.flags and
               b.nodeText(index).text == history.messages[0].blocks[0].text.uiString:

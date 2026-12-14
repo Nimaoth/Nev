@@ -32,6 +32,28 @@ test "SDL keys map to platform input codes":
   check sdlKeyToInput(SDLK_SLASH) == ord('/')
   check sdlKeyToInput(0.Keycode) == 0
 
+test "memory samples independently of rendering":
+  let platform = SdlPlatform()
+  platform.sampleMemory()
+  require platform.memoryCount == 1
+  check platform.memoryHistory[0] > 0
+  check not platform.requestedRender
+  platform.sampleMemory()
+  check platform.memoryCount == 1
+  sleep(1100)
+  platform.sampleMemory()
+  check platform.memoryCount == 2
+  check not platform.requestedRender
+  for i in 0 ..< PlotHistoryLen:
+    platform.memoryTimerStarted = false
+    platform.sampleMemory()
+  check platform.memoryCount == PlotHistoryLen
+  setActivePlatform(platform)
+  check plotHistoryFn(0, 3) == platform.memoryHistory[platform.memoryWrite]
+  check plotHistoryFn((PlotHistoryLen - 1).float32, 3) ==
+    platform.memoryHistory[(platform.memoryWrite - 1 + PlotHistoryLen) mod PlotHistoryLen]
+  setActivePlatform(nil)
+
 proc recordSdlInput(platform: SdlPlatform, presses, runes: ref seq[int64]) =
   discard platform.onKeyPress.subscribe proc(event: auto) {.gcsafe, raises: [].} =
     presses[].add(event.input)
@@ -142,6 +164,42 @@ suite "SDL font families":
     check platform.nui.themeTextStyle(UiStyleIndexButtonText)[].fontId == 0
 
 suite "SDL subtree texture caching":
+  test "performance plots have compact, consistent spacing":
+    let platform = newSdlPlatform().SdlPlatform
+    platform.nui = newBuilder(measureSdlCacheText)
+    let settings = newPlatformSettingsView(platform, LayoutService())
+    platform.renderSettings(settings)
+    var plotPositions: seq[float32]
+    for index in 0 ..< platform.nui.frame.nodes.len:
+      let node = platform.nui.frame.nodes[index]
+      if node.nodeDebugName() == "settings-metric-plot":
+        check node.size.y == 40
+        plotPositions.add(platform.nui.absoluteNodePos(index).y)
+    require plotPositions.len == 4
+    for i in 1 ..< plotPositions.len:
+      check plotPositions[i] - plotPositions[i - 1] == 41
+
+  test "settings display the latest memory sample on the next frame":
+    let platform = newSdlPlatform().SdlPlatform
+    platform.nui = newBuilder(measureSdlCacheText)
+    let settings = newPlatformSettingsView(platform, LayoutService())
+    platform.memoryHistory[0] = 12.3
+    platform.memoryCount = 1
+    platform.memoryWrite = 1
+    platform.renderSettings(settings)
+    var found = false
+    for index in 0 ..< platform.nui.frame.nodes.len:
+      if platform.nui.nodeText(index).text == "Resident memory (MiB): 12.3".uiString:
+        found = true
+    check found
+    platform.memoryHistory[0] = 42.5
+    platform.renderSettings(settings)
+    found = false
+    for index in 0 ..< platform.nui.frame.nodes.len:
+      if platform.nui.nodeText(index).text == "Resident memory (MiB): 42.5".uiString:
+        found = true
+    check found
+
   test "settings checkbox toggles the builder caching flag":
     let platform = newSdlPlatform().SdlPlatform
     platform.nui = newBuilder(measureSdlCacheText)
