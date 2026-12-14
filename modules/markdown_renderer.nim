@@ -1038,6 +1038,10 @@ when implModule:
         for column in columns.mitems:
           column = gridFr(1)
       discard b.gridTemplateColumns(columns)
+      # Cell content widths derived from the columns, so the layout doesn't depend on the previous
+      # frame (blocks that just entered the viewport have none).
+      let cellPadding = b.pixelPadding(4.0'f32 / 18.0'f32)
+      let fixedColumns = not terminal and tableWidth > 0 and columns.len > 0
       for rowIndex, row in blk.rows:
         for columnIndex, words in row:
           b.node:
@@ -1050,8 +1054,16 @@ when implModule:
               .borderColor(borderColor).snapRect()
             discard b.minHeight(round(b.themeTextStyle(UiStyleIndexDefaultText).fontSize))
             b.node:
-              discard b.fillX()
-              let width = b.currentWidth()
+              var width = -1.0'f32
+              if fixedColumns and columnIndex < columns.len:
+                let inner = floor(tableWidth) - 1.0'f32
+                let base = max(1.0'f32, floor(inner / columns.len.float32))
+                let columnWidth = if columnIndex == columns.high: max(1.0'f32, inner - base * (columns.len - 1).float32) else: base
+                width = max(1.0'f32, columnWidth - 2 * cellPadding - 1.0'f32)
+                discard b.width(width)
+              else:
+                discard b.fillX()
+                width = b.currentWidth()
               var runs: seq[InlineRun]
               var height = -1.0'f32
               if blk.alignments[columnIndex] == FlexJustifyStart and b.canLayoutInline(width) and
@@ -1343,16 +1355,21 @@ when implModule:
           inc childCount
         if childCount == blocks.len:
           let root = b.previousFrame.nodes[previous].addr
+          # Layout can take a couple of frames to settle (it may depend on the previous frame), so
+          # the geometry is only trusted once two consecutive full frames agree.
+          var tops, heights: seq[float32]
+          for child in b.children(previous, b.previousFrame.addr):
+            let n = b.previousFrame.nodes[child].addr
+            tops.add n.pos.y
+            heights.add n.size.y
+          let stable = geometry.signature == signature and geometry.height == root.size.y and
+            geometry.tops == tops and geometry.heights == heights
           geometry.signature = signature
           geometry.width = root.size.x
           geometry.height = root.size.y
-          geometry.tops.setLen(0)
-          geometry.heights.setLen(0)
-          for child in b.children(previous, b.previousFrame.addr):
-            let n = b.previousFrame.nodes[child].addr
-            geometry.tops.add n.pos.y
-            geometry.heights.add n.size.y
-          geometry.valid = true
+          geometry.tops = tops
+          geometry.heights = heights
+          geometry.valid = stable
 
       var visible = none(tuple[first, last: float32])
       let culled = geometry.valid and geometry.signature == signature and previous >= 0 and

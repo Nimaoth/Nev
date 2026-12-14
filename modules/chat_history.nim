@@ -295,6 +295,7 @@ type
     formDrafts: Table[tuple[message, content: string], ChatFormDraft]
     selectedOverlay: tuple[message, content: string]
     selectedOverlayIndex: int
+    notifiedOverlays: HashSet[tuple[message, content: string]]
     showSessions: bool
     notice: string
     nextContentId: uint64
@@ -1648,6 +1649,20 @@ when implModule:
         if content.kind == Interaction and content.overlay:
           result.add (message.id, content.id)
 
+  proc notifyNewInteractions(self: ChatHistoryView) =
+    ## Asks the platform to draw attention to the window when an interaction newly appears.
+    var current = initHashSet[tuple[message, content: string]]()
+    var isNew = false
+    for key in self.overlayInteractions():
+      current.incl key
+      if key notin self.notifiedOverlays:
+        isNew = true
+    self.notifiedOverlays = current
+    if isNew:
+      let platform = getService(PlatformService)
+      if platform.isSome and platform.get.platform != nil:
+        platform.get.platform.requestAttention()
+
   proc selectedOverlayPosition(self: ChatHistoryView,
       interactions: seq[tuple[message, content: string]]): int =
     if interactions.len == 0:
@@ -1863,7 +1878,7 @@ when implModule:
           if thinking:
             discard b.textColor(titleColor)
           if b.backendType == UiBackendType.Terminal or
-              not b.svg(stepIconSvg(icon), 14, 14, titleColor):
+              not b.svg(stepIconSvg(icon), 14, 14, titleColor, pixelSnap = true):
             discard b.fit().text(stepIconFallback(icon))
       b.node:
         discard b.fitY().flex(1, 1, 0).textStyleIndex(int(titleStyle)).wrapText()
@@ -2290,16 +2305,33 @@ when implModule:
             discard b.fillX().fitY().flexLayout().flexDirection(FlexDirectionRow)
               .justifyContent(FlexJustifyEnd)
             let available = max(1.0'f32, b.currentNode.size.x * 0.9'f32)
+            let textStyle = b.themeTextStyle(int(UiStyleIndexDefaultText))
+            let naturalWidth =
+              if content.kind == Text:
+                b.measuredTextSize(content.text.toOpenArray(0, content.text.high),
+                  textStyle.fontId, textStyle.fontSize)
+              else:
+                nuiMath.vec2(0, 0)
             b.layoutVertical("chat-user-message"):
-              discard b.width(available).maxWidth(available).fitY().fillBackground()
+              discard b.maxWidth(available).fitY().fillBackground()
                 .styleIndex(b.themeStyleIndices.getOrDefault(
                   "chat-user-message", UiStyleIndexSelection.uint16))
                 .backendPadding(8, 1).cornerRadius(4)
+              # Wrapped text fills the bubble so it is laid out at the same width it was measured at.
+              let wraps = content.kind == Text and
+                naturalWidth.x + b.nodeStyle(b.currentNode).paddingX * 2 > available
+              if wraps:
+                discard b.width(available)
+              else:
+                discard b.fitX()
               if b.backendType == UiBackendType.Terminal:
                 discard b.paddingY(0)
               if content.kind == Text:
-                discard b.textStyleIndex(int(UiStyleIndexDefaultText))
-                  .wrapText().text(content.text).fitX()
+                discard b.textStyleIndex(int(UiStyleIndexDefaultText)).text(content.text)
+                if wraps:
+                  discard b.wrapText().fillX().fitY()
+                else:
+                  discard b.fit()
               else:
                 self.renderChatBlock(b, message, content)
         else:
@@ -2705,11 +2737,11 @@ when implModule:
       b.debugName("chat-" & label.toLowerAscii())
       discard b.semanticLabel(label).noChildHover().flex(0, 0)
       if b.backendType == UiBackendType.Terminal:
-        discard b.paddingX(1)
+        discard b.padding(0)
       b.node:
         discard b.textStyleIndex(int(UiStyleIndexButtonText))
         if b.backendType == UiBackendType.Terminal or
-            not b.svg(source, 16, 16, b.themeTextStyle(UiStyleIndexButtonText).textColor):
+            not b.svg(source, 16, 16, b.themeTextStyle(UiStyleIndexButtonText).textColor, pixelSnap = true):
           discard b.fit().text(fallback)
 
   proc buildInteractionOverlay(b: var UiBuilder, nodeIndex, userData: int) =
@@ -3142,6 +3174,7 @@ when implModule:
       self.hoveredGuide = self.hoveredGuideNext
       self.markDirty()
     self.hoveredGuideNext = ""
+    self.notifyNewInteractions()
     if self.overlayInteractions().len > 0:
       self.configMenuOpen = ""
     let followLatest = self.revealLatest or self.atLatest()
@@ -3695,6 +3728,7 @@ when implModule:
   proc buildSessionList(self: ChatHistoryView, b: var UiBuilder) =
     self.interactionInputNodes.setLen(0)
     self.interactionInputSessionList = true
+    self.notifyNewInteractions()
     if not self.sessionListRequested and self.onSessionsRequested != nil:
       self.sessionListRequested = true
       let callback = self.onSessionsRequested
@@ -3732,9 +3766,15 @@ when implModule:
     self.buildChatStatus(b)
 
   proc renderChatHistory(self: ChatHistoryView, b: var UiBuilder) =
-    let dirty = self.dirty
+    let input = b.frameCtx.input
+    let textInputFocused = b.focusedNode != noneNodeId() and
+      ((not self.showSessions and b.focusedNode == self.promptNodeId) or
+        (self.showSessions == self.interactionInputSessionList and
+          b.focusedNode in self.interactionInputNodes))
+    let dirty = self.dirty or (textInputFocused and
+      (input.textInput.len > 0 or input.keysPressed != {} or
+        input.keysRepeated != {} or input.keysReleased != {}))
     self.resetDirty()
-    self.interactionInputNodes.setLen(0)
     if self.onRendered != nil:
       self.onRendered(self)
     let layout = getServiceChecked(LayoutService)
@@ -3744,6 +3784,7 @@ when implModule:
           .withViewActions(layout, self)):
       self.buildChatHeader(b)
     do:
+      self.interactionInputNodes.setLen(0)
       if self.showSessions:
         self.buildSessionList(b)
       else:

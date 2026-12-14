@@ -373,15 +373,8 @@ when implModule:
   proc statusText(state: BuildState): string =
     case state.status
     of Idle: ""
-    of Running: "Running " & formatDuration(state.timer.elapsed.float64)
-    of Stopping: "Stopping " & formatDuration(state.timer.elapsed.float64)
-    of Succeeded: "Succeeded in " & formatDuration(state.duration)
-    of Failed:
-      if state.exitCode.getSome(code):
-        &"Failed (exit code {code}) after {formatDuration(state.duration)}"
-      else:
-        "Failed after " & formatDuration(state.duration)
-    of Cancelled: "Cancelled after " & formatDuration(state.duration)
+    of Running, Stopping: formatDuration(state.timer.elapsed.float64)
+    of Succeeded, Failed, Cancelled: formatDuration(state.duration)
 
   proc statusTextStyle(status: BuildStatus): int =
     case status
@@ -548,10 +541,10 @@ when implModule:
         icon: icons.categoryIcon("Pinned", inherit = false))
       root.add pinnedNode
       for config in pinnedConfigs:
-        # Pinned builds show the icon of their category.
         pinnedNode.addBuildNode(config, icons.categoryIcon(config.categoryPath, inherit = true))
     for config in configs:
-      root.findOrAddCategory(config.categoryPath, icons).addBuildNode(config)
+      root.findOrAddCategory(config.categoryPath, icons).addBuildNode(config,
+        icons.categoryIcon(config.categoryPath, inherit = true))
     self.treeRoot = root
 
   proc updateBuildTree(self: BuildsView, store: ConfigStore) =
@@ -596,7 +589,7 @@ when implModule:
   proc iconButton(b: var UiBuilder, name, source, fallback: string): bool =
     ## Small svg button with a text fallback for the terminal backend and failed svg rendering.
     if b.backendType == UiBackendType.Terminal:
-      return b.button(fallback)
+      return b.smallIconButton(name, source, fallback)
     b.node("icon-button-" & name):
       discard b.size(22, 18).flex(0, 0).noChildHover().cornerRadius(3).semanticLabel(name)
       let hovered = b.wasHovered()
@@ -629,16 +622,27 @@ when implModule:
 
     b.node("build-row"):
       discard b.fitY().flexLayout().alignItems(FlexAlignCenter).backendGap(2)
-      if bnode.icon.len > 0:
-        b.renderIcon(bnode.icon, b.themeTextStyle(UiStyleIndexDefaultText)[].textColor)
       b.layoutVertical:
         discard b.fitY().flex(1.0'f32, 1.0'f32, 0.0'f32).maskChildren()
         b.node:
           discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).text(bnode.label)
-        if status != Idle:
-          b.node:
-            discard b.fit().textStyleIndex(status.statusTextStyle()).text(state.statusText())
+      if status != Idle:
+        b.node:
+          discard b.fit().flex(0, 0).textStyleIndex(status.statusTextStyle()).text(state.statusText())
 
+      # The run/rerun buttons show the icon of the build's category.
+      var runSvg = if status == Idle: RunSvg else: RerunSvg
+      var runGlyph = if status == Idle: "▶" else: "↻"
+      if bnode.icon.len > 0:
+        let (source, glyph) = iconSources(bnode.icon)
+        if source.len > 0:
+          runSvg = source
+        runGlyph = glyph
+
+      if state != nil and state.terminal != nil:
+        if b.iconButton("show-terminal", TerminalSvg, "❐"):
+          buttonClicked = true
+          b.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} = self.showTerminal(state))
       if status in {Running, Stopping}:
         # Stop sends Ctrl+C, pressing it again while stopping kills the build.
         if status == Stopping:
@@ -649,16 +653,12 @@ when implModule:
           buttonClicked = true
           b.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} = self.stopBuild(state))
       elif status == Idle:
-        if b.iconButton("run", RunSvg, "▶"):
+        if b.iconButton("run", runSvg, runGlyph):
           buttonClicked = true
           b.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} = self.runBuild(config))
-      elif b.iconButton("rerun", RerunSvg, "↻"):
+      elif b.iconButton("rerun", runSvg, runGlyph):
         buttonClicked = true
         b.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} = self.runBuild(config))
-      if state != nil and state.terminal != nil:
-        if b.iconButton("show-terminal", TerminalSvg, "❐"):
-          buttonClicked = true
-          b.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} = self.showTerminal(state))
       if b.iconButton(if pinned: "unpin" else: "pin", if pinned: PinFilledSvg else: PinSvg,
           if pinned: "★" else: "☆"):
         buttonClicked = true

@@ -58,7 +58,9 @@ proc previousLayoutSize(nui: var UiBuilder): nuiVecMath.Vec2 =
   nui.frameCtx.viewportSize
 
 proc buildSplitHandle(nui: var UiBuilder, key: string, boundary: float,
-    verticalDivider: bool, layoutExtent, ratioExtent: float32): float =
+    verticalDivider: bool, layoutExtent, ratioExtent: float32,
+    crossStart = 0.0'f32, crossEnd = 1.0'f32): float =
+  ## `crossStart`/`crossEnd` limit the handle along the divider (relative to the layout).
   if layoutExtent <= 0:
     return 0
   var delta = 0.0
@@ -66,13 +68,13 @@ proc buildSplitHandle(nui: var UiBuilder, key: string, boundary: float,
   let handleStart = max(0.0'f32, boundary.float32 * layoutExtent - handleWidth * 0.5'f32)
   let handleEnd = min(layoutExtent, boundary.float32 * layoutExtent + handleWidth * 0.5'f32)
   let topLeft = if verticalDivider:
-    nuiVecMath.vec2(handleStart / layoutExtent, 0.0'f32)
+    nuiVecMath.vec2(handleStart / layoutExtent, crossStart)
   else:
-    nuiVecMath.vec2(0.0'f32, handleStart / layoutExtent)
+    nuiVecMath.vec2(crossStart, handleStart / layoutExtent)
   let bottomRight = if verticalDivider:
-    nuiVecMath.vec2(handleEnd / layoutExtent, 1.0'f32)
+    nuiVecMath.vec2(handleEnd / layoutExtent, crossEnd)
   else:
-    nuiVecMath.vec2(1.0'f32, handleEnd / layoutExtent)
+    nuiVecMath.vec2(crossEnd, handleEnd / layoutExtent)
   nui.node(key):
     var hovered = false
     var held = false
@@ -346,12 +348,14 @@ proc renderCenterLayoutNui(self: View, nui: var UiBuilder) {.gcsafe, raises: [].
       if self.top != nil:
         let boundary = splitterCenter(rects[2].y + rects[2].h, topGap, layoutSize.y)
         let delta = nui.buildSplitHandle("center-top-splitter", boundary,
-          false, layoutSize.y, topRatioExtent)
+          false, layoutSize.y, topRatioExtent,
+          rects[4].x.float32, (rects[4].x + rects[4].w).float32)
         if delta != 0:
           self.splitRatios[2] = (self.splitRatios[2] + delta).clamp(0, 1)
       if self.bottom != nil:
         let boundary = splitterCenter(rects[3].y, -bottomGap, layoutSize.y)
         let delta = nui.buildSplitHandle("center-bottom-splitter", boundary,
-          false, layoutSize.y, bottomRatioExtent)
+          false, layoutSize.y, bottomRatioExtent,
+          rects[4].x.float32, (rects[4].x + rects[4].w).float32)
         if delta != 0:
           self.splitRatios[3] = (self.splitRatios[3] + delta).clamp(0, 1)

@@ -101,7 +101,7 @@ when implModule:
                 let iconTextStyle = if hovered: UiStyleIndexMenuItemHoverText else: UiStyleIndexMenuItemText
                 discard nui.textStyleIndex(int(iconTextStyle))
                 if entry.svg.len == 0 or not nui.svg(entry.svg, svgIconSize, svgIconSize,
-                    nui.themeTextStyle(iconTextStyle).textColor):
+                    nui.themeTextStyle(iconTextStyle).textColor, pixelSnap = true):
                   discard nui.fit().alignCenter().fontSize(nui.scaledIconFontSize(entry.icon)).text(entry.icon)
                 else:
                   # Keep atlas texels aligned with screen pixels instead of resampling at half pixels.

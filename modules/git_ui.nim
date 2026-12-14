@@ -448,7 +448,7 @@ when implModule:
     await view.refreshChangelistsAsync(repo)
 
   proc gitRowMetrics(b: var UiBuilder): tuple[height: float32, layout: UiTextLayoutOptions] =
-    result.height = 14.0'f32
+    result.height = if b.backendType == UiBackendType.Terminal: 1.0'f32 else: 14.0'f32
     if b.backendType != UiBackendType.Terminal:
       # Integer line height and baseline so icons and text snap to the same pixels.
       let textStyle = b.themeTextStyle(UiStyleIndexDefaultText)[]
@@ -562,11 +562,15 @@ when implModule:
         if submitted:
           view.withRepo(repo):
             view.gitUiCommit()
+        var stagedCount = 0
+        for changelist in repo.changelists:
+          if changelist.id == "staged":
+            stagedCount = changelist.files.len
         b.node("git-ui-commit-button"):
           let hovered = b.wasHovered()
           discard b.fillX().fitY().alignCenter().backendPadding(3).cornerRadius(3).fillBackground()
             .backgroundColor(b.themeStyle(if hovered: UiStyleIndexButtonHover else: UiStyleIndexButton)[].fillColor)
-            .textStyleIndex(int(UiStyleIndexButtonText)).text("Commit")
+            .textStyleIndex(int(UiStyleIndexButtonText)).text("Commit (" & $stagedCount & ")")
           if b.wasClicked():
             view.withRepo(repo):
               view.gitUiCommit()
@@ -636,7 +640,7 @@ when implModule:
             asyncSpawn view.stageGitFile(gnode.repo, file)
         let status = if file.stagedStatus != None: file.stagedStatus else: file.unstagedStatus
         b.node:
-          discard b.size(GitActionButtonWidth, metrics.height).alignCenter()
+          discard b.size(b.backendSpacing(GitActionButtonWidth, 2.0'f32), metrics.height).alignCenter()
             .textStyleIndex(int(UiStyleIndexSmallText)).text($status)
           discard b.textColor(b.statusColor(status))
     if rowClicked and not actionClicked:
@@ -749,10 +753,14 @@ when implModule:
 
   proc renderGitUiNui*(self: GitUiView, nui: var UiBuilder) {.gcsafe, raises: [].} =
     {.cast(gcsafe).}:
-      let dirty = self.dirty
+      let input = nui.frameCtx.input
+      let messageInputFocused = nui.focusedNode != noneNodeId() and
+        nui.focusedNode in self.messageInputNodes
+      let dirty = self.dirty or (messageInputFocused and
+        (input.textInput.len > 0 or input.keysPressed != {} or
+          input.keysRepeated != {} or input.keysReleased != {}))
       self.resetDirty()
       self.expandRequested = false
-      self.messageInputNodes.setLen(0)
       self.syncRepos()
       if self.lastUpdate == 0:
         self.lastUpdate = 1
@@ -783,6 +791,7 @@ when implModule:
           discard nui.fit().textStyleIndex(int(UiStyleIndexHeaderText))
             .text("Git")
       do:
+        self.messageInputNodes.setLen(0)
         if nui.wasClicked(includeChildren = true):
           getServiceChecked(LayoutService).tryActivateView(self)
 

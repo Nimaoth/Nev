@@ -132,6 +132,7 @@ proc handleTerminalInputNui(b: var UiBuilder, nodeIdx: int, userData: int) {.nim
   if storage.cellWidth <= 0 or storage.cellHeight <= 0:
     return
   let hovered = b.wasHovered(nodeIdx, includeChildren = true) and not overScrollbar
+  b.wantsHover(nodeIdx) # hyperlink hover and mouse-move reporting depend on the position
   let pos = input.mouse - b.absoluteNodePosPrev(node.id, nodeIdx)
   let col = (pos.x / storage.cellWidth).floor.int
   let row = (pos.y / storage.cellHeight).floor.int
