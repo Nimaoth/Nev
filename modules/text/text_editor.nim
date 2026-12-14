@@ -2104,6 +2104,12 @@ proc ensureDiffEditor(self: TextDocumentEditor): TextDocumentEditor =
   diffEditor.diffParent = self
   self.diffEditor = diffEditor
 
+  # The old side follows the current side's scroll position, so a scroll request made while
+  # setting it up (e.g. to its initial cursor) would scroll the whole diff view to the top.
+  if diffEditor.textEditorComponent != nil:
+    diffEditor.textEditorComponent.nuiPendingScrollTo = none(tuple[point: Point, center: bool, centerOffscreen: bool, snap: bool])
+    diffEditor.textEditorComponent.nuiPendingScrollToY = none(tuple[point: Point, yOffset: float])
+    diffEditor.textEditorComponent.nuiPendingScrollToX = Point.none
   # The diff editor isn't part of a view, so forward render requests to the main editor.
   self.onDiffEditorDirtyHandle = diffEditor.onMarkedDirty.subscribe () => self.onMarkedDirty.invoke()
   discard diffEditor.displayMap.wrapMap.onUpdated.subscribe (args: (WrapMap, WrapMapSnapshot)) => self.handleWrapMapUpdated(args[0], args[1])
@@ -2180,7 +2186,8 @@ proc updateDiffAsync*(self: TextDocumentEditor, gotoFirstDiff: bool = false, for
       self.diffDocument.languageId = self.document.languageId
       self.diffDocument.readOnly = true
       self.diffDocument.filename = self.diffTarget
-      self.diffDocument.content = diffContent
+      self.diffEditor.withoutScrollRequest:
+        self.diffDocument.content = diffContent
     elif self.document.staged:
       let committedFileContent = vcs.getCommittedFileContent(relPath).await
       if self.document.isNil or self.diffRevision > revision or not self.showDiff:
@@ -2195,14 +2202,16 @@ proc updateDiffAsync*(self: TextDocumentEditor, gotoFirstDiff: bool = false, for
         return
 
       # Note: this currently clears the diff document
-      self.document.content = stagedFileContent
+      self.withoutScrollRequest:
+        self.document.content = stagedFileContent
 
       discard self.ensureDiffEditor()
 
       self.diffChanges = changes
       self.diffDocument.languageId = self.document.languageId
       self.diffDocument.readOnly = true
-      self.diffDocument.content = committedFileContent
+      self.diffEditor.withoutScrollRequest:
+        self.diffDocument.content = committedFileContent
 
     else:
       let stagedFileContent = vcs.getStagedFileContent(relPath).await
@@ -2218,10 +2227,12 @@ proc updateDiffAsync*(self: TextDocumentEditor, gotoFirstDiff: bool = false, for
       self.diffChanges = changes
       self.diffDocument.languageId = self.document.languageId
       self.diffDocument.readOnly = true
-      self.diffDocument.content = stagedFileContent
+      self.diffEditor.withoutScrollRequest:
+        self.diffDocument.content = stagedFileContent
 
     assert self.diffDocument.isNotNil
-    self.diffEditor.displayMap.setBuffer(self.diffDocument.buffer.snapshot.clone())
+    self.diffEditor.withoutScrollRequest:
+      self.diffEditor.displayMap.setBuffer(self.diffDocument.buffer.snapshot.clone())
     self.displayMap.diffMap.update(self.diffChanges, self.diffDisplayMap.wrapMap.snapshot, reverse = true)
     self.diffDisplayMap.diffMap.update(self.diffChanges, self.displayMap.wrapMap.snapshot, reverse = false)
 

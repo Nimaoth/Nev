@@ -6,7 +6,7 @@ import scripting_api except DocumentEditor, TextDocumentEditor, AstDocumentEdito
 import platform, view_panel
 import document_editor, theme, config_provider, layout/layout, service
 import core_settings
-import language_server
+import language_server, vcs
 import text/[syntax_map, overlay_map, wrap_map, diff_map, display_map]
 import view, treesitter/treesitter
 import treesitter_component, decoration_component, hover_component, contextline_component
@@ -16,6 +16,7 @@ import markdown_renderer
 from vfs import parentDirectory
 
 import nuigi
+import custom_widgets
 import nuigi/debug/profiler
 import nuigi/widgets
 import nuigi/widgets/dynamic_virtuallist
@@ -91,8 +92,11 @@ type TextChunkIndexEntry* = object
     ## other chunks (drawn with style runs); posX is the x of the node's start then.
   textStart*: int
   textLen*: int
+  fontSize*: float32
   posX*: float32
   posY*: float32
+  diffHighlighted*: bool
+  extraH*: float32 ## Line gap added to the node height so the diff highlight covers it.
 
 proc renderedByteOffset(entry: TextChunkIndexEntry, renderedText: string, originalByteOffset: int): int =
   # Replacement chunks contain ASCII spaces, one rendered rune per source byte.
@@ -1085,13 +1089,11 @@ proc nuiDiffLineBackground(editor: TextDocumentEditor, storage: TextDocumentEdit
 
 proc nuiDiffHighlightColor(storage: TextDocumentEditorNuiStorage,
     kind: DiffHighlightKind): Color {.inline.} =
-  ## Background of an inline diff highlight. The old side shows inserted text as deleted and
-  ## the other way around.
-  let reverse = storage.isDiffSide
+  ## Background of an inline diff highlight. `diffHighlightKind` already accounts for the side.
   case kind
   of dhChanged: storage.changedTextBg
-  of dhInserted: (if reverse: storage.deletedTextBg else: storage.insertedTextBg)
-  of dhDeleted: (if reverse: storage.insertedTextBg else: storage.deletedTextBg)
+  of dhInserted: storage.insertedTextBg
+  of dhDeleted: storage.deletedTextBg
   of dhNone: storage.baseBackground
 
 proc nuiDiffDeletedSpanRows(editor: TextDocumentEditor, sFirst, sLast: int): int {.nimcall, gcsafe, raises: [].} =
@@ -1129,6 +1131,23 @@ proc nuiMeasuredPrefixWidth(b: var UiBuilder, text: string, byteCount: int,
       return b.measuredTextSize(prefixStyle.addr).x
     except:
       return 0.0'f32
+
+proc nuiBlockCursorWidth(b: var UiBuilder, entry: TextChunkIndexEntry, p: Point,
+    textStyle: UiNodeText, fallbackWidth: float32): float32 =
+  let nodeText = textStyle.text.value
+  let chunkText = entry.entryText(nodeText)
+  let offset = entry.renderedByteOffset(chunkText, p.column.int - entry.point.column.int)
+  if p < entry.endPoint and offset < chunkText.len:
+    let start = entry.entryTextStart + offset
+    let finish = entry.entryTextStart + chunkText.nextGraphemeBoundary(offset)
+    let width = b.nuiMeasuredPrefixWidth(nodeText, finish, textStyle) -
+      b.nuiMeasuredPrefixWidth(nodeText, start, textStyle)
+    if width > 0:
+      return width
+  var sample = UiNodeText(text: "M".uiString, fontId: textStyle.fontId,
+    fontSize: if entry.fontSize > 0: entry.fontSize else: textStyle.fontSize)
+  let width = b.measuredTextSize(sample.addr).x
+  if width > 0: width else: fallbackWidth
 
 proc nuiByteOffsetAtX(b: var UiBuilder, chunk: TextChunkIndexEntry, nodeText: string, pointerX: float32,
     textStyle: UiNodeText, thickCursor: bool): int {.nimcall, gcsafe, raises: [].} =
@@ -1506,8 +1525,10 @@ proc buildInteractiveTextLineHorizontalNui(b: var UiBuilder, itemIndex: int,
           point: rc.point,
           endPoint: rc.endPoint,
           replacementGlyphLen: rc.replacementGlyphLen,
+          fontSize: baseFontSize * rc.fontScale.float32,
           posX: entryX,
-          posY: yLine)
+          posY: yLine,
+          diffHighlighted: rc.diffHighlight != dhNone)
         if customOverlay.renderId != 0 and
             customOverlay.location == overlay_map.OverlayRenderLocation.Inline:
           let chunkWidth = b.frame.nodes[chunkNodeIdx].size.x
@@ -1547,8 +1568,10 @@ proc buildInteractiveTextLineHorizontalNui(b: var UiBuilder, itemIndex: int,
             merged: true,
             textStart: pc.textOffset - segment.textStart,
             textLen: pc.textLen,
+            fontSize: baseFontSize * pc.fontScale.float32,
             posX: entryX,
-            posY: yLine)
+            posY: yLine,
+            diffHighlighted: segment.diffHighlight != dhNone)
 
     for segment in pre[].segments:
       prof("chunk")
@@ -1587,6 +1610,7 @@ proc buildInteractiveTextLineHorizontalNui(b: var UiBuilder, itemIndex: int,
             displayEndPoint: displayPoint(itemIndex, 0),
             point: emptyPoint,
             endPoint: emptyPoint,
+            fontSize: baseFontSize,
             posX: xCursor,
             posY: yLine)
       except:
@@ -1663,8 +1687,9 @@ proc buildTextCustomOverlayRowNui(b: var UiBuilder, self: TextDocumentEditor,
 proc buildInteractiveTextLineNui(b: var UiBuilder, itemIndex: int,
     storage: TextDocumentEditorNuiStorage, self: TextDocumentEditor,
     lineH: var float32,
-    prepared: ptr PrecomputedRow = nil) {.nimcall, gcsafe, raises: [].} =
+    prepared: ptr PrecomputedRow = nil, lineBg: Option[Color] = Color.none) {.nimcall, gcsafe, raises: [].} =
   ## Without `prepared` the row is read from the positioned `storage.textIter`.
+  ## `lineBg` fills the whole row including the line gap.
   var local: PrecomputedRow
   var pre = prepared
   if pre == nil:
@@ -1690,12 +1715,30 @@ proc buildInteractiveTextLineNui(b: var UiBuilder, itemIndex: int,
     storage.signColumnWidthPx
   b.layoutVertical:
     discard b.fillX().fitY()
-    if storage.highlightCurrentLine and itemIndex == storage.cursorDisplayLine:
+    let isCurrentLine = storage.highlightCurrentLine and itemIndex == storage.cursorDisplayLine
+    if lineBg.isSome:
+      # Blend the current line highlight into the diff background instead of replacing it.
+      let bg = if isCurrentLine: lineBg.get.lighten(0.05) else: lineBg.get
+      discard b.fillBackground().backgroundColor(
+        rgba(bg.r.float32, bg.g.float32, bg.b.float32, bg.a.float32))
+    elif isCurrentLine:
       let highlight = storage.baseBackground.lighten(0.05)
       discard b.fillBackground().backgroundColor(rgba(highlight.r.float32,
         highlight.g.float32, highlight.b.float32, highlight.a.float32))
+    let rowFirstEntry = storage.chunkIndex.len
     b.buildInteractiveTextLineHorizontalNui(itemIndex, storage, self, lineH,
       customOverlays, pre)
+    if storage.lineGap != 0.0'f32:
+      var extendedNode = -1
+      for i in rowFirstEntry ..< storage.chunkIndex.len:
+        let entry = storage.chunkIndex[i].addr
+        if not entry.diffHighlighted or entry.nodeIndex < 0 or
+            entry.nodeIndex >= b.frame.nodes.len:
+          continue
+        if entry.nodeIndex != extendedNode:
+          extendedNode = entry.nodeIndex
+          b.frame.nodes[extendedNode].size.y += storage.lineGap
+        entry.extraH = storage.lineGap
     let textLineIndex = b.lastNodeIndex
     var hasAboveOverlays = false
     for overlay in customOverlays:
@@ -1855,7 +1898,8 @@ proc nuiTextScrollbarSpan(storage: TextDocumentEditorNuiStorage,
   (firstY / denominator, (endY - firstY) / denominator)
 
 proc nuiPopupAnchor(b: var UiBuilder, storage: TextDocumentEditorNuiStorage,
-    p: Point, xOffset: float32 = 0.0'f32): tuple[cx: float32, cy: float32, found: bool] {.nimcall, gcsafe, raises: [].}
+    p: Point, xOffset: float32 = 0.0'f32, measureBlockWidth = false
+    ): tuple[cx: float32, cy: float32, found: bool, blockWidth: float32] {.nimcall, gcsafe, raises: [].}
 
 proc requestTextCursorVisibleXNui(b: var UiBuilder, itemIndex: int,
     storage: TextDocumentEditorNuiStorage) =
@@ -1869,13 +1913,15 @@ proc requestTextCursorVisibleXNui(b: var UiBuilder, itemIndex: int,
   let point = tec.nuiPendingScrollToX.get
   if editor.displayMap.toDisplayPoint(point).row.int != itemIndex:
     return
-  let anchor = b.nuiPopupAnchor(storage, point)
+  let thick = editor.isThickCursor()
+  let anchor = b.nuiPopupAnchor(storage, point,
+    measureBlockWidth = thick and b.backendType != UiBackendType.Terminal)
   if not anchor.found:
     return
   let cursorX = anchor.cx + storage.listStorage.scrollOffsetX
   let cursorWidth =
     if b.backendType == UiBackendType.Terminal: 1.0'f32
-    elif editor.isThickCursor(): storage.charWidth
+    elif thick: anchor.blockWidth
     else: storage.charWidth * 0.2'f32
   storage.listStorage.requestHorizontalRangeVisible(cursorX, cursorX + cursorWidth)
   tec.nuiPendingScrollToX = Point.none
@@ -1910,12 +1956,12 @@ proc buildTextLineNui(b: var UiBuilder, itemIndex: int, userData: int) {.nimcall
         return
       let arenaCheckpoint = storage.arena.checkpoint()
       var lineH = storage.lineHeight
+      var lineBg = Color.none
       if storage.renderDiff:
         let (bg, hasBg) = self.nuiDiffLineBackground(storage, itemIndex)
         if hasBg:
-          discard b.fillBackground().backgroundColor(
-            rgba(bg.r.float32, bg.g.float32, bg.b.float32, bg.a.float32))
-      b.buildInteractiveTextLineNui(itemIndex, storage, self, lineH, pre)
+          lineBg = bg.some
+      b.buildInteractiveTextLineNui(itemIndex, storage, self, lineH, pre, lineBg)
       b.requestTextCursorVisibleXNui(itemIndex, storage)
       storage.arena.restoreCheckpoint(arenaCheckpoint)
     except:
@@ -2168,7 +2214,7 @@ proc appendTextHighlightNui(b: var UiBuilder, storage: TextDocumentEditorNuiStor
     var x = entry.posX + xOffset + firstX
     var y = entry.posY
     var w = max(lastX - firstX, ceil(storage.charWidth * 0.25'f32))
-    var h = max(storage.lineHeight, chunkNode.size.y) + storage.lineGap
+    var h = max(storage.lineHeight, chunkNode.size.y - entry.extraH) + storage.lineGap
     if b.backendType == UiBackendType.Terminal:
       x = floor(x)
       y = floor(y)
@@ -2275,7 +2321,7 @@ proc buildTextCursorNui(b: var UiBuilder, nodeIdx: int, userData: int) {.nimcall
           storage.listStorage.viewportWidth, storage.listStorage.viewportHeight).maskChildren()
       if self.isNil or self.displayMap.isNil or self.document.isNil or storage.theme.isNil:
         return
-      if not self.document.isInitialized or storage.chunkIndex.len == 0 or not self.cursorVisible:
+      if not self.document.isInitialized or storage.chunkIndex.len == 0:
         return
       # TODO(nui-text): cursor trail animation (cursorHistories + markDirty loop),
       # lastCursorLocationBounds / hover + signature-help anchors (§14).
@@ -2285,11 +2331,21 @@ proc buildTextCursorNui(b: var UiBuilder, nodeIdx: int, userData: int) {.nimcall
       let bgUi = rgba(cursorBg.r.float32, cursorBg.g.float32, cursorBg.b.float32, cursorBg.a.float32)
       let charW = storage.charWidth
       let thick = self.isThickCursor()
+      template emptyCursor() =
+        # Hidden cursors (blink off, off-screen) keep the node structure of visible ones.
+        b.node:
+          discard b.position(0, 0).size(0, 0)
+        if thick:
+          b.node:
+            discard b.position(0, 0).size(0, 0)
       # Chunk coordinates and this clipped layer are current-pane-relative.
       var scrollXOffset = 0.0'f32
       if storage.listStorage != nil:
         scrollXOffset -= storage.listStorage.scrollOffsetX
       for s in self.selections:
+        if not self.cursorVisible:
+          emptyCursor()
+          continue
         let p = s.last.toPoint
         # Last entry starting at/before the cursor on its row (entries are built in
         # display order, like legacy Bias.Left search; off-screen cursor → skip).
@@ -2302,13 +2358,16 @@ proc buildTextCursorNui(b: var UiBuilder, nodeIdx: int, userData: int) {.nimcall
           else:
             break
         if best < 0:
+          emptyCursor()
           continue
         let e = storage.chunkIndex[best]
         if e.nodeIndex < 0 or e.nodeIndex >= b.frame.nodes.len:
+          emptyCursor()
           continue
         let entryNode = b.frame.nodes[e.nodeIndex].addr
         let textSlot = int(entryNode.textIndex)
         if textSlot <= 0 or textSlot > b.frame.texts.len:
+          emptyCursor()
           continue
         let nt = b.frame.texts[textSlot - 1].addr
         let nodeText = nt.text.value
@@ -2326,8 +2385,8 @@ proc buildTextCursorNui(b: var UiBuilder, nodeIdx: int, userData: int) {.nimcall
             prefixW = arr.size.x
         var cx = e.posX + scrollXOffset + prefixW
         var cy = e.posY
-        var ch = max(storage.lineHeight, entryNode.size.y) + storage.lineGap
-        var cw = if thick: charW else: charW * 0.2'f32
+        var ch = max(storage.lineHeight, entryNode.size.y - e.extraH) + storage.lineGap
+        var cw = if thick: b.nuiBlockCursorWidth(e, p, nt[], charW) else: charW * 0.2'f32
         if b.backendType == UiBackendType.Terminal:
           cx = floor(cx)
           cy = floor(cy)
@@ -2342,12 +2401,16 @@ proc buildTextCursorNui(b: var UiBuilder, nodeIdx: int, userData: int) {.nimcall
               self.document.runeAt(s.last)
           if r != 0.Rune and r.int >= ' '.int:
             b.node:
-              discard b.position(cx, cy).fit().textStyleIndex(int(UiStyleIndexDefaultText)).fontId(nt.fontId).textColor(bgUi).fontSize(nt.fontSize).text($r)
+              discard b.position(cx, cy).fit().textStyleIndex(int(UiStyleIndexDefaultText)).fontId(nt.fontId).textColor(bgUi).fontSize(if e.fontSize > 0: e.fontSize else: nt.fontSize).text($r)
+          else:
+            b.node:
+              discard b.position(0, 0).size(0, 0)
     except:
       discard
 
 proc nuiPopupAnchor(b: var UiBuilder, storage: TextDocumentEditorNuiStorage,
-    p: Point, xOffset: float32): tuple[cx: float32, cy: float32, found: bool] {.nimcall, gcsafe, raises: [].} =
+    p: Point, xOffset: float32, measureBlockWidth: bool
+    ): tuple[cx: float32, cy: float32, found: bool, blockWidth: float32] {.nimcall, gcsafe, raises: [].} =
   ## Viewport-relative anchor for a buffer point, mirroring the cursor lookup in
   ## buildTextCursorNui (last chunk entry starting at/before the point on its
   ## row, exact x via substring measurement with the chunk's own font).
@@ -2362,15 +2425,15 @@ proc nuiPopupAnchor(b: var UiBuilder, storage: TextDocumentEditorNuiStorage,
         else:
           break
       if best < 0:
-        return (0.0'f32, 0.0'f32, false)
+        return (0.0'f32, 0.0'f32, false, 0.0'f32)
       let e = storage.chunkIndex[best]
       let scrollX = if storage.listStorage != nil: storage.listStorage.scrollOffsetX else: 0.0'f32
       if e.nodeIndex < 0 or e.nodeIndex >= b.frame.nodes.len:
-        return (0.0'f32, 0.0'f32, false)
+        return (0.0'f32, 0.0'f32, false, 0.0'f32)
       let entryNode = b.frame.nodes[e.nodeIndex].addr
       let textSlot = int(entryNode.textIndex)
       if textSlot <= 0 or textSlot > b.frame.texts.len:
-        return (e.posX + xOffset - scrollX, e.posY, true)
+        return (e.posX + xOffset - scrollX, e.posY, true, storage.charWidth)
       let nt = b.frame.texts[textSlot - 1].addr
       let nodeText = nt.text.value
       let textStart = e.entryTextStart
@@ -2382,9 +2445,11 @@ proc nuiPopupAnchor(b: var UiBuilder, storage: TextDocumentEditorNuiStorage,
         let arr = b.getTextArrangement(tmp.addr, -1)
         if arr != nil:
           prefixW = arr.size.x
-      return (e.posX + xOffset + prefixW - scrollX, e.posY, true)
+      return (e.posX + xOffset + prefixW - scrollX, e.posY, true,
+        if measureBlockWidth: b.nuiBlockCursorWidth(e, p, nt[], storage.charWidth)
+        else: storage.charWidth)
     except:
-      return (0.0'f32, 0.0'f32, false)
+      return (0.0'f32, 0.0'f32, false, 0.0'f32)
 
 proc nuiOverlayExtent(b: var UiBuilder, nodeIdx: int): tuple[w, h: float32] {.nimcall, gcsafe, raises: [].} =
   result = (1.0'f32, 1.0'f32)
@@ -2781,6 +2846,15 @@ proc buildTextSignatureHelpNui(b: var UiBuilder, nodeIdx: int, userData: int) {.
     except:
       discard
 
+const
+  PrevChangeSvg = smallIconSvg("M6 15 L12 9 L18 15")
+  NextChangeSvg = smallIconSvg("M6 9 L12 15 L18 9")
+  ToggleDiffSvg = smallIconSvg("M4 6 H10 M7 3 V9 M14 18 H20 M5 19 L19 5")
+  RefreshDiffSvg = smallIconSvg("M3 12 A9 9 0 0 1 12 3 A9.75 9.75 0 0 1 18.74 5.74 L21 8 M21 3 V8 H16 M21 12 A9 9 0 0 1 12 21 A9.75 9.75 0 0 1 5.26 18.26 L3 16 M8 16 H3 V21")
+  WrapLinesSvg = smallIconSvg("M3 6 H21 M3 12 H15 A3 3 0 1 1 12 15 M12 12 L15 9 M12 12 L15 15 M3 18 H9")
+  MarkdownPreviewSvg = smallIconSvg("M2 12 C5 6 9 4 12 4 C15 4 19 6 22 12 C19 18 15 20 12 20 C9 20 5 18 2 12 Z M12 9 A3 3 0 1 0 12 15 A3 3 0 1 0 12 9")
+  MarkdownEditSvg = smallIconSvg("M4 20 L5 16 L16.5 4.5 A2.12 2.12 0 0 1 19.5 7.5 L8 19 Z M14 7 L17 10")
+
 proc buildTextDiffNavNui(b: var UiBuilder, nodeIdx: int, userData: int) {.nimcall, gcsafe, raises: [].} =
   ## Diff change navigation buttons, deferred overlay after the virtual list
   ## (mirrors legacy widget_builder_text_document.nim:1698). The legacy buttons
@@ -2813,37 +2887,21 @@ proc buildTextDiffNavNui(b: var UiBuilder, nodeIdx: int, userData: int) {.nimcal
         if mapping.target.first > cursorLine:
           hasNext = true
           break
-      if not hasPrev and not hasNext:
-        return
       let btnBg = storage.baseBackground.darken(0.1)
       let btnBgUi = rgba(btnBg.r.float32, btnBg.g.float32, btnBg.b.float32, btnBg.a.float32)
       b.layoutVertical:
         # Sits on the seam between both sides, at the left edge of the current side.
-        discard b.anchors(0, 0.5, 0, 0.5).fit().finishAnchors()
-        if hasPrev:
-          var prevIdx = -1
-          b.node:
-            prevIdx = b.currentNodeIndex
-            discard b.fit().backendPadding(4).fillBackground().backgroundColor(btnBgUi).textStyleIndex(int(UiStyleIndexDefaultText)).text("▲")
-          block:
-            let n = b.frame.nodes[prevIdx].addr
-            if b.wasPressed(n.id, false, prevIdx):
-              b.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} =
-                self.selection = self.getPrevChange(self.selection.last)
-                self.centerCursor(Last)
-                self.markDirty())
-        if hasNext:
-          var nextIdx = -1
-          b.node:
-            nextIdx = b.currentNodeIndex
-            discard b.fit().backendPadding(4).fillBackground().backgroundColor(btnBgUi).textStyleIndex(int(UiStyleIndexDefaultText)).text("▼")
-          block:
-            let n = b.frame.nodes[nextIdx].addr
-            if b.wasPressed(n.id, false, nextIdx):
-              b.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} =
-                self.selection = self.getNextChange(self.selection.last)
-                self.centerCursor(Last)
-                self.markDirty())
+        discard b.anchors(0, 0.5, 0, 0.5).fit().finishAnchors().fillBackground().backgroundColor(btnBgUi)
+        if b.smallIconButton("Previous change", PrevChangeSvg, "▲", disabled = not hasPrev):
+          b.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} =
+            self.selection = self.getPrevChange(self.selection.last).first.toSelection
+            self.centerCursor(Last)
+            self.markDirty())
+        if b.smallIconButton("Next change", NextChangeSvg, "▼", disabled = not hasNext):
+          b.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} =
+            self.selection = self.getNextChange(self.selection.last).first.toSelection
+            self.centerCursor(Last)
+            self.markDirty())
     except:
       discard
 
@@ -3269,8 +3327,31 @@ proc createUINui*(self: TextDocumentEditor, nui: var UiBuilder) {.gcsafe, raises
           discard nui.fit().textStyleIndex(int(UiStyleIndexDefaultText)).text(rightText)
 
     template panelButtons() =
+      let wrapLines = self.config.getTextWrapLines()
+      if nui.smallIconButton(
+          if wrapLines: "Disable line wrapping" else: "Enable line wrapping",
+          WrapLinesSvg, "↩", active = wrapLines):
+        nui.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} =
+          self.config.setTextWrapLines(not wrapLines)
+          self.markDirty())
+      if self.document != nil and self.services != nil and
+          self.services.getServiceChecked(VCSService).getVcsForFile(self.document.filename).isSome:
+        if renderDiff:
+          if nui.smallIconButton("Refresh diff", RefreshDiffSvg, "↻", 14.0'f32):
+            nui.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} =
+              self.updateDiff())
+        if nui.smallIconButton(if renderDiff: "Hide diff" else: "Show diff", ToggleDiffSvg, "±", 14.0'f32):
+          nui.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} =
+            if renderDiff:
+              self.closeDiff()
+            else:
+              self.updateDiff()
+            self.markDirty())
       if isMarkdown:
-        if nui.button(if self.markdownPreview: "Edit" else: "Preview"):
+        if nui.smallIconButton(
+            if self.markdownPreview: "Edit markdown" else: "Preview markdown",
+            if self.markdownPreview: MarkdownEditSvg else: MarkdownPreviewSvg,
+            if self.markdownPreview: "✎" else: "◉"):
           nui.enqueueNextFrame(proc() {.closure, gcsafe, raises: [].} =
             self.markdownPreview = not self.markdownPreview
             self.markDirty())
