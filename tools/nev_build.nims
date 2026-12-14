@@ -320,6 +320,64 @@ proc updateNuigiPin() =
   except CatchableError as e:
     dependencyError("Failed to update nuigi pin: " & e.msg)
 
+const installHookPrelude = """
+import std/tables
+var
+  packageName*, version*, author*, description*, license*, srcDir*, binDir*, backend*: string
+  hasBin*: bool
+  skipDirs*, skipFiles*, skipExt*, installDirs*, installFiles*, installExt*, bin*: seq[string] = @[]
+  namedBin*: Table[string, string]
+  requiresData*, foreignDeps*: seq[string] = @[]
+proc requires*(deps: varargs[string]) =
+  for dep in deps: requiresData.add dep
+template feature*(names: varargs[string]; body: untyped) = discard
+template before(name, body: untyped) =
+  when astToStr(name) == "install": body
+template after(name, body: untyped) =
+  when astToStr(name) == "install": body
+proc getPkgDir*(): string = getCurrentDir()
+proc thisDir*(): string = getCurrentDir()
+"""
+
+proc runDependencyInstallHooks(dependency: LockedDependency) =
+  var nimbleFiles: seq[string]
+  for file in listFiles(dependency.path):
+    if file.endsWith(".nimble"):
+      nimbleFiles.add file
+  if nimbleFiles.len == 0:
+    return
+  if nimbleFiles.len != 1:
+    dependencyError("Expected at most one Nimble file in " & dependency.path)
+  let nimbleFile = nimbleFiles[0].absolutePath
+  var hasHook = false
+  for line in readFile(nimbleFile).splitLines:
+    let words = line.strip.splitWhitespace
+    if words.len >= 2 and words[0] in ["before", "after"] and
+        words[1] == "install:":
+      hasHook = true
+      break
+  if not hasHook:
+    return
+
+  var script = ""
+  for i in 0 ..< 100:
+    let candidate = dependency.path / ("nev_install_hook_" & $i & ".nims")
+    if not fileExists(candidate):
+      script = candidate
+      break
+  if script.len == 0:
+    dependencyError("Cannot create install hook script in " & dependency.path)
+  let compiler = if nimCompiler.contains(DirSep) or nimCompiler.contains('/') or nimCompiler.contains('\\'):
+      nimCompiler.absolutePath
+    else: nimCompiler
+  writeFile(script, installHookPrelude & "\ninclude " & nimbleFile.escape & "\n")
+  try:
+    echo "Run install hooks for ", dependency.name
+    withDir dependency.path:
+      exec compiler.quoteShell & " e --hints:off -d:atlas " & script.quoteShell
+  finally:
+    rmFile script
+
 proc restoreDependencies() =
   var dependencies: seq[LockedDependency]
   var paths = initTable[string, string]()
@@ -356,14 +414,17 @@ proc restoreDependencies() =
     dependencyError("Failed to read " & lockFile & ": " & e.msg)
 
   var restored, skipped = 0
+  var pending: seq[tuple[dependency: LockedDependency, marker: string]]
   for dependency in dependencies:
     let path = dependency.path
+    var cloned = false
     if not dirExists(path):
       if fileExists(path):
         dependencyError("Dependency path is a file: " & path)
       mkDir path.parentDir
       echo "Clone ", dependency.name, " into ", path
       exec "git clone -- " & dependency.url.quoteShell & " " & path.quoteShell
+      cloned = true
     if not dirExists(path / ".git") and not fileExists(path / ".git"):
       dependencyError("Dependency directory is not a Git checkout: " & path)
     let root = gitOutput(path, "rev-parse --show-toplevel").replace('/', DirSep).absolutePath
@@ -371,21 +432,32 @@ proc restoreDependencies() =
       else: root == path
     if not isRoot:
       dependencyError("Dependency directory is not the repository root: " & path)
+    let markerPath = gitOutput(path, "rev-parse --git-path nev-install-pending")
+    let marker = if markerPath.isAbsolute: markerPath else: path / markerPath
     let head = gitOutput(path, "rev-parse --verify HEAD")
-    if head.toLowerAscii == dependency.commit:
+    if head.toLowerAscii == dependency.commit and not cloned and not fileExists(marker):
       echo "Up to date: ", dependency.name
       inc skipped
       continue
-    if gitOutput(path, "status --porcelain --untracked-files=all").len != 0:
-      dependencyError("Refusing to change a dirty dependency checkout: " & path)
-    let (_, commitCode) = gorgeEx("git --no-pager -C " & path.quoteShell &
-      " cat-file -e " & (dependency.commit & "^{commit}").quoteShell)
-    if commitCode != 0:
-      discard gitOutput(path, "fetch --no-tags -- " & dependency.url.quoteShell & " " & dependency.commit)
-    echo "Check out ", dependency.name, " at ", dependency.commit
-    discard gitOutput(path, "checkout --detach " & dependency.commit)
-    if gitOutput(path, "rev-parse HEAD").toLowerAscii != dependency.commit:
-      dependencyError("Commit verification failed for " & dependency.name)
+    if head.toLowerAscii != dependency.commit:
+      if gitOutput(path, "status --porcelain --untracked-files=all").len != 0:
+        dependencyError("Refusing to change a dirty dependency checkout: " & path)
+      writeFile(marker, dependency.commit)
+      let (_, commitCode) = gorgeEx("git --no-pager -C " & path.quoteShell &
+        " cat-file -e " & (dependency.commit & "^{commit}").quoteShell)
+      if commitCode != 0:
+        discard gitOutput(path, "fetch --no-tags -- " & dependency.url.quoteShell & " " & dependency.commit)
+      echo "Check out ", dependency.name, " at ", dependency.commit
+      discard gitOutput(path, "checkout --detach " & dependency.commit)
+      if gitOutput(path, "rev-parse HEAD").toLowerAscii != dependency.commit:
+        dependencyError("Commit verification failed for " & dependency.name)
+    else:
+      writeFile(marker, dependency.commit)
+    pending.add (dependency, marker)
+
+  for item in pending:
+    runDependencyInstallHooks(item.dependency)
+    rmFile item.marker
     inc restored
   echo "Dependencies: ", restored, " restored, ", skipped, " already up to date."
 

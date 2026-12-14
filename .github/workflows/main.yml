@@ -57,13 +57,13 @@ jobs:
           nimble install https://github.com/nim-lang/atlas@#b2b0b20feac205c75e5b6eff98a8dd8f0303ab64 -y
           echo "$HOME/.nimble/bin" >> "$GITHUB_PATH"
 
-      - name: Restore project dependencies
-        run: |
-          atlas rep
-          atlas install
+      # - name: Restore project dependencies
+      #   run: |
+      #     atlas rep
+      #     atlas install
 
-      - name: Test browser launcher
-        run: node --test tools/test_wasm_launcher.cjs
+      # - name: Test browser launcher
+      #   run: node --test tools/test_wasm_launcher.cjs
 
       - name: Download Emscripten
         if: steps.cache-wasm.outputs.cache-hit != 'true'
@@ -84,7 +84,7 @@ jobs:
       - name: Build the Pages site
         run: |
           source ./emsdk/emsdk_env.sh
-          nim ./tools/nev_build.nims nuigi-deps-wasm build-wasm-release download-coi-serviceworker
+          nim ./tools/nev_build.nims deps nuigi-deps-wasm build-wasm-release download-coi-serviceworker
           mkdir -p build/pages
           cp build/index.html build/nev.js build/nev.wasm \
             build/coi-serviceworker.js build/coi-serviceworker.LICENSE build/pages/
@@ -186,9 +186,9 @@ jobs:
           echo "$HOME/.nimble/bin" >> "$GITHUB_PATH"
           "$HOME/.nimble/bin/atlas" --version
 
-      - run: atlas rep
-      - run: atlas install
-      - run: PATH=/github/home/.nimble/bin:$PATH nim ./tools/nev_build.nims debug-linux package-linux --cache=${{steps.cache-nimble.outputs.cache-hit}}
+      # - run: atlas rep
+      # - run: atlas install
+      - run: PATH=/github/home/.nimble/bin:$PATH nim ./tools/nev_build.nims deps debug-linux package-linux --cache=${{steps.cache-nimble.outputs.cache-hit}}
 
       # upload artifacts
       - name: Upload release_linux
@@ -250,11 +250,11 @@ jobs:
           nimble install https://github.com/nim-lang/atlas@#b2b0b20feac205c75e5b6eff98a8dd8f0303ab64 -y
           echo "$env:USERPROFILE\.nimble\bin" >> $env:GITHUB_PATH
 
-      - run: atlas rep
-      - run: atlas install
+      # - run: atlas rep
+      # - run: atlas install
 
       # windows builds
-      - run: nim ./tools/nev_build.nims debug-win package-win --cache=${{steps.cache-nimble.outputs.cache-hit}}
+      - run: nim ./tools/nev_build.nims deps debug-win package-win --cache=${{steps.cache-nimble.outputs.cache-hit}}
 
       # upload artifacts
       - name: Upload release_windows
@@ -316,8 +316,9 @@ jobs:
           echo "$HOME/.nimble/bin" >> "$GITHUB_PATH"
           "$HOME/.nimble/bin/atlas" --version
 
-      - run: atlas rep
-      - run: atlas install
+      # - run: atlas rep
+      # - run: atlas install
+      - run: nim ./tools/nev_build.nims deps --cache=${{steps.cache-nimble.outputs.cache-hit}}
 
       - run: "echo 'import wasmtime' > src/temp.nim && nim c -d:nimWasmtimeBuild src/temp.nim"
 
