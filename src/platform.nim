@@ -64,6 +64,7 @@ type
   SetFontHintingImpl* = proc(self: Platform, hinting: string) {.gcsafe, raises: [].}
   MoveToMonitorImpl* = proc(self: Platform, index: int) {.gcsafe, raises: [].}
   FocusWindowImpl* = proc(self: Platform) {.gcsafe, raises: [].}
+  RequestAttentionImpl* = proc(self: Platform) {.gcsafe, raises: [].}
   SetClipboardTextImpl* = proc(self: Platform, str: string) {.gcsafe, raises: [].}
   GetClipboardTextImpl* = proc(self: Platform): Future[Option[string]] {.gcsafe, async: (raises: []).}
   GetClipboardImageImpl* = proc(self: Platform): tuple[mimeType, data: string] {.gcsafe, raises: [].}
@@ -137,6 +138,7 @@ type
     setFontHintingImpl*: SetFontHintingImpl
     moveToMonitorImpl*: MoveToMonitorImpl
     focusWindowImpl*: FocusWindowImpl
+    requestAttentionImpl*: RequestAttentionImpl
     setClipboardTextImpl*: SetClipboardTextImpl
     getClipboardTextImpl*: GetClipboardTextImpl
     getClipboardImageImpl*: GetClipboardImageImpl
@@ -264,6 +266,11 @@ proc moveToMonitor*(self: Platform, index: int) =
 proc focusWindow*(self: Platform) =
   if self.focusWindowImpl != nil:
     self.focusWindowImpl(self)
+
+proc requestAttention*(self: Platform) =
+  ## Signals that the window needs interaction (e.g. flashes the taskbar button) until it is focused.
+  if self.requestAttentionImpl != nil:
+    self.requestAttentionImpl(self)
 
 proc setClipboardText*(self: Platform, str: string) =
   if self.setClipboardTextImpl != nil:
