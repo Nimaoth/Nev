@@ -624,6 +624,7 @@ proc buildNuigiStaticDependencies() =
 
 proc buildNev(output = "", extraArgs = "", cacheDir = "nimcache/nev-static") =
   requireNuigi()
+  echo &"Build nev..."
   var linkArgs = ""
   for library in staticLibraries:
     let path = (staticLibDir / library).absolutePath
@@ -649,6 +650,7 @@ proc buildNev(output = "", extraArgs = "", cacheDir = "nimcache/nev-static") =
     wasmtimeCompilerArgs() & " " & staticArgs & pathArgs & linkArgs & compileIconResource() & " " & extraArgs & " src/desktop_main.nim"
   let buildType = if extraArgs.contains("-d:useDynlib"): "dynamic" else: "static"
   recordSuccessfulBuild(buildType, outputPath)
+  echo &"Build nev done"
 
 proc wasmCompilerArgs(): string =
   let emcc = when defined(windows): "emcc.bat" else: "emcc"
@@ -955,19 +957,10 @@ while i < cmds.len:
     echo &"Build release for windows..."
     buildAndCopyWasmtime()
     buildNuigiStaticDependencies()
-    mkDir "bin"
-    try:
-      exec nimCompiler.quoteShell & """ c --out:bin/nev.exe -D:enableGui=false -D:enableTerminal=true --app:console -D:forceLogToFile --passC:-std=gnu11 -d:exposeScriptingApi -D:isCI -D:isCINimbleCached={isCINimbleCached} --cc:clang --passC:-Wno-incompatible-function-pointer-types --passL:-ladvapi32.lib """ &
-        wasmtimeCompilerArgs() & " src/desktop_main.nim"
-      recordSuccessfulBuild("static", "bin/nev.exe")
-    finally:
-      discard
-    try:
-      exec nimCompiler.quoteShell & """ c --out:bin/nevg.exe -D:enableGui=true -D:enableTerminal=false --app:gui -D:forceLogToFile --passC:-std=gnu11 -d:exposeScriptingApi -D:isCI -D:isCINimbleCached={isCINimbleCached} --cc:clang --passC:-Wno-incompatible-function-pointer-types "--passL:-ladvapi32.lib -luser32.lib" """ &
-        wasmtimeCompilerArgs() & " src/desktop_main.nim"
-      recordSuccessfulBuild("static", "bin/nevg.exe")
-    finally:
-      discard
+    let ciArgs = " -D:forceLogToFile -D:isCI " &
+      ("-D:isCINimbleCached=" & isCINimbleCached).quoteShell
+    buildNev("bin/nev.exe", "-D:enableGui=false -D:enableTerminal=true --app:console" & ciArgs)
+    buildNev("bin/nevg.exe", "-D:enableGui=true -D:enableTerminal=false --app:gui" & ciArgs)
 
   of "build":
     restoreDependencies()
@@ -1088,19 +1081,13 @@ while i < cmds.len:
   of "release-linux":
     buildWasmtime()
     buildNuigiStaticDependencies()
-    echo &"Build release for windows..."
-    exec "atlas rep"
-    mkDir "bin"
-    exec nimCompiler.quoteShell & """ c --out:bin/nev --cc:clang --passC:-Wno-incompatible-function-pointer-types -D:enableGui=false -D:enableTerminal=true --app:console -D:forceLogToFile --passC:-std=gnu11 -d:exposeScriptingApi -D:isCI -D:isCINimbleCached={isCINimbleCached} """ &
-      wasmtimeCompilerArgs() & " src/desktop_main.nim"
-    recordSuccessfulBuild("static", "bin/nev")
-    exec nimCompiler.quoteShell & """ c --out:bin/nevg --cc:clang --passC:-Wno-incompatible-function-pointer-types -D:enableGui=true -D:enableTerminal=false --app:gui -D:forceLogToFile --passC:-std=gnu11 -d:exposeScriptingApi -D:isCI -D:isCINimbleCached={isCINimbleCached} """ &
-      wasmtimeCompilerArgs() & " src/desktop_main.nim"
-    recordSuccessfulBuild("static", "bin/nevg")
+    echo &"Build release for Linux..."
+    let ciArgs = " -D:forceLogToFile -D:isCI " &
+      ("-D:isCINimbleCached=" & isCINimbleCached).quoteShell
+    buildNev("bin/nev", "-D:enableGui=false -D:enableTerminal=true --app:console" & ciArgs)
+    buildNev("bin/nevg", "-D:enableGui=true -D:enableTerminal=false --app:gui" & ciArgs)
     buildWasmtime(musl=true)
-    exec nimCompiler.quoteShell & """ c --out:bin/nev-musl --cc:clang --passC:-Wno-incompatible-function-pointer-types -D:enableGui=false -D:enableTerminal=true --app:console -d:musl -D:forceLogToFile --passC:-std=gnu11 -d:exposeScriptingApi -D:isCI -D:isCINimbleCached={isCINimbleCached} """ &
-      wasmtimeCompilerArgs(musl=true) & " src/desktop_main.nim"
-    recordSuccessfulBuild("static", "bin/nev-musl")
+    buildNev("bin/nev-musl", "-D:enableGui=false -D:enableTerminal=true --app:console -d:musl" & ciArgs)
 
   of "debug-linux":
     echo &"Build debug for linux..."
