@@ -202,8 +202,8 @@ elif implModule:
 
     if LogFile in flags:
       try:
-        createDir(getAppDir() / "logs")
-        let logFileName = getAppDir() / &"/logs/{name}.log"
+        createDir(getAppRootDir() / "logs")
+        let logFileName = getAppRootDir() / &"/logs/{name}.log"
         channel.file = open(logFileName, fmWrite)
       except OSError, IOError:
         channel.flags.excl LogFile

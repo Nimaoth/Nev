@@ -52,7 +52,7 @@ when implModule:
       self.vfs.mount("app://", newVFSEmbedded())
       self.vfs.mount("https://", newVFSHttps())
     else:
-      self.vfs.mount("app://", newVFSLink(localVfs2, getAppDir().normalizeNativePath))
+      self.vfs.mount("app://", newVFSLink(localVfs2, getAppRootDir().normalizeNativePath))
     self.vfs.mount("data://", newVFSLink(localVfs2, getDataDir().normalizeNativePath // "Nev"))
     self.vfs.mount("config://", newVFSLink(localVfs2, getConfigDir().normalizeNativePath // "Nev"))
     self.vfs.mount("cache://", newVFSLink(localVfs2, getCacheDir().normalizeNativePath // "Nev"))

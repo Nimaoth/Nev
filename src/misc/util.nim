@@ -1,4 +1,4 @@
-import std/[options, strutils, macros, genasts, tables]
+import std/[options, strutils, macros, genasts, tables, os]
 import results
 export options, results
 
@@ -7,6 +7,12 @@ export options, results
 {.push gcsafe.}
 {.push raises: [].}
 {.push warning[ProveInit]:off.}
+
+proc getAppRootDir*(): string =
+  ## The application directory, without the trailing `bin` folder that the executable is built into.
+  let dir = getAppDir()
+  let (head, tail) = splitPath(dir)
+  if tail.toLowerAscii == "bin": head else: dir
 
 # from std/sequtils
 macro evalOnceAs(expAlias, exp: untyped,

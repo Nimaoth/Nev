@@ -1164,7 +1164,7 @@ proc handleNotifiesConfigurationChanged(client: LSPClient) {.async, gcsafe.} =
 proc lspClientRunner*(client: LSPClient) {.thread, nimcall.} =
   prof("lspClientRunner")
   daTag(daLspClient)
-  logFileName = getAppDir() / &"/logs/lsp.{client.name}.log"
+  logFileName = getAppRootDir() / &"/logs/lsp.{client.name}.log"
   # try:
   #   # createDir(getAppDir() / "logs")
   #   # file = open(logFileName, fmWrite)

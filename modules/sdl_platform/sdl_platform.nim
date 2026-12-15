@@ -738,7 +738,7 @@ when implModule:
     ## assets next to the executable, then the working directory, then the
     ## repository checkout (tests run from the repo root).
     let fileName = extractFilename(basicVertShaderPath)
-    let exeDir = getAppDir() / "assets"
+    let exeDir = getAppRootDir() / "assets"
     if fileExists(exeDir / fileName):
       return exeDir
     try:

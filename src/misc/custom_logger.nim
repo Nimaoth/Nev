@@ -38,7 +38,7 @@ proc enableFileLogger*(self: CustomLogger, filename = "logs/messages.log") =
   let filename = if filename.isAbsolute:
     filename
   else:
-    getAppDir() / filename
+    getAppRootDir() / filename
   var file = open(filename, fmWrite).catch:
     return
   self.fileLogger = logging.newFileLogger(file, self.levelThreshold, "", flushThreshold=logging.lvlAll).some

@@ -26,17 +26,17 @@ when defined(useDynlib):
     const nevDepsA = nevDeps.split(",")
     when nevModuleName == "nev" or nevDepsA.contains(currentModuleName):
       # We are compiling the file importing the declarations
-      {.pragma: rtl, importc, dynlib: "native_plugins/" & currentModuleName & ".dll", cdecl.}
-      {.pragma: modrtl, importc, dynlib: "native_plugins/" & currentModuleName & ".dll", cdecl.}
-      {.pragma: rtlvar, importc, dynlib: "native_plugins/" & currentModuleName & ".dll".}
-      {.pragma: modrtlvar, importc, dynlib: "native_plugins/" & currentModuleName & ".dll".}
+      {.pragma: rtl, importc, dynlib: "bin/native_plugins/" & currentModuleName & ".dll", cdecl.}
+      {.pragma: modrtl, importc, dynlib: "bin/native_plugins/" & currentModuleName & ".dll", cdecl.}
+      {.pragma: rtlvar, importc, dynlib: "bin/native_plugins/" & currentModuleName & ".dll".}
+      {.pragma: modrtlvar, importc, dynlib: "bin/native_plugins/" & currentModuleName & ".dll".}
     else:
       import std/[strformat]
       {.error: &"{currentModuleName} is not defined as dependency for {nevModuleName}".}
-      {.pragma: rtl, importc, dynlib: "native_plugins/" & currentModuleName & ".dll", cdecl.}
-      {.pragma: modrtl, importc, dynlib: "native_plugins/" & currentModuleName & ".dll", cdecl.}
-      {.pragma: rtlvar, importc, dynlib: "native_plugins/" & currentModuleName & ".dll".}
-      {.pragma: modrtlvar, importc, dynlib: "native_plugins/" & currentModuleName & ".dll".}
+      {.pragma: rtl, importc, dynlib: "bin/native_plugins/" & currentModuleName & ".dll", cdecl.}
+      {.pragma: modrtl, importc, dynlib: "bin/native_plugins/" & currentModuleName & ".dll", cdecl.}
+      {.pragma: rtlvar, importc, dynlib: "bin/native_plugins/" & currentModuleName & ".dll".}
+      {.pragma: modrtlvar, importc, dynlib: "bin/native_plugins/" & currentModuleName & ".dll".}
 else:
   # We are linking statically
   {.pragma: rtl, exportc, dynlib, cdecl.}

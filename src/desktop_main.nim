@@ -326,7 +326,7 @@ when defined(perfProfiler):
     let profileName = executableName & "-" &
       now().format("yyyyMMdd-HHmmss") & "-" & $getCurrentProcessId() &
       ".perfprof"
-    let profilePath = getAppDir() / "sessions" / profileName
+    let profilePath = getAppRootDir() / "sessions" / profileName
     if startProfiling(profilePath):
       stderr.writeLine "[perf profiler] Recording to ", profilePath
     else:

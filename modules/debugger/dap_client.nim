@@ -19,8 +19,8 @@ proc logImpl(level: NimNode, args: NimNode, includeCategory: bool): NimNode {.us
     {.gcsafe.}:
       if file == nil:
         try:
-          logFileName = getAppDir() / "logs/dap.log"
-          createDir(getAppDir() / "logs")
+          logFileName = getAppRootDir() / "logs/dap.log"
+          createDir(getAppRootDir() / "logs")
           file = open(logFileName, fmWrite)
           fileLogger = logging.newFileLogger(file, logging.lvlAll, "", flushThreshold=logging.lvlAll)
         except IOError, OSError:
