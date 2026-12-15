@@ -292,7 +292,7 @@ which enables features like opening a recent session or opening the last session
       "Global mode to apply while the command line is open showing a command result.")
 
     (setting treesitter-wasm-download-url "string" "https://github.com/Nimaoth/tree-sitter-wasm-binaries/releases/download/v0.3/{language}.tar.gz"
-      "Global mode to apply while the command line is open showing a command result."))
+      "URL template used to download prebuilt treesitter wasm parsers. `{language}` is replaced with the language name."))
 
   (group AgentChatAcpSettings "agent-chat.acp"
     (setting providers "JsonNodeEx" nil
