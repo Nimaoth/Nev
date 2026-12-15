@@ -221,6 +221,12 @@ proc convertPalette(source: JsonNode, light: bool): JsonNode =
   widget("window-content stage", window, border)
   widget("panel panel-active", view, border)
   widget("panel-active", view, sourceColor(colors, "panelTitle.activeBorder", border))
+  for (sourceKey, targetKey) in [
+      ("editorGutter.background", "line-number.background"),
+      ("editorLineNumber.foreground", "line-number-text.foreground"),
+      ("editorLineNumber.activeForeground", "line-number-active-text.foreground")]:
+    if colors.hasKey(sourceKey) and colors[sourceKey].kind != JNull:
+      set(targetKey, sourceColor(colors, sourceKey, fg))
   set("whitespace.foreground", shifted(view, light, 0.07))
   widget("panel2 panel2-active", secondary, border)
   widget("card", sourceColor(colors, "editorWidget.background", secondary), border)

@@ -34,9 +34,12 @@ suite "VS Code theme conversion":
     check converted.theme["format"].getStr == "nev"
     let reference = parseThemeJson(readFile(currentSourcePath().parentDir.parentDir.parentDir /
       "themes" / "nev.json"))
-    check converted.theme["colors"].len == reference["colors"].len
+    let optionalLineNumberKeys = ["line-number.background", "line-number-text.foreground",
+      "line-number-active-text.foreground"]
+    check converted.theme["colors"].len == reference["colors"].len - optionalLineNumberKeys.len
     for key, value in reference["colors"]:
-      check converted.theme["colors"].hasKey(key)
+      if key notin optionalLineNumberKeys:
+        check converted.theme["colors"].hasKey(key)
     for rule in reference["tokenColors"]:
       check converted.theme.effectiveStyle(rule["scope"].getStr).len > 0
 
@@ -117,6 +120,28 @@ suite "VS Code theme conversion":
     require fallback.error == ""
     check fallback.theme["colors"]["cursor-text.foreground"].getStr == "#CCDDEEFF"
     check fallback.theme["colors"]["cursor.background"].getStr == "#102030FF"
+
+  test "line number and gutter colors preserve VS Code values when present":
+    let converted = convertVsCodeTheme(%*{"colors": {
+      "editor.background": "#19181e",
+      "editorLineNumber.foreground": "#726c7a80",
+      "editorLineNumber.activeForeground": "#b0a99f",
+      "editorGutter.background": "#1e1d24"
+    }})
+    require converted.error == ""
+    let palette = converted.theme["colors"]
+    check palette["line-number-text.foreground"].getStr == "#726C7A80"
+    check palette["line-number-active-text.foreground"].getStr == "#B0A99FFF"
+    check palette["line-number.background"].getStr == "#1E1D24FF"
+
+    let fallback = convertVsCodeTheme(%*{"colors": {
+      "editor.background": "#19181e",
+      "editorLineNumber.foreground": nil
+    }})
+    require fallback.error == ""
+    for key in ["line-number-text.foreground", "line-number-active-text.foreground",
+        "line-number.background"]:
+      check not fallback.theme["colors"].hasKey(key)
 
   test "popup selections remain distinct on dark and light surfaces":
     for bg in ["#1e1d24", "#12202b", "#EEEEEE"]:
