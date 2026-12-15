@@ -339,6 +339,7 @@ type TextDocumentEditorNuiStorage* = ref object of UiNodeStorageData
   renderDiff*: bool ## This pane is one side of a diff view.
   isDiffSide*: bool ## This pane shows the old side of the diff.
   baseBackground*: Color
+  gutterBackgroundNodeIndex*: int
   insertedLineBg*: Color
   deletedLineBg*: Color
   changedLineBg*: Color
@@ -454,6 +455,24 @@ proc contextSignGutterWidthNui(storage: TextDocumentEditorNuiStorage): float32 =
   else:
     storage.signColumnWidthPx
 
+proc nuiLineNumberColor(b: UiBuilder, storage: TextDocumentEditorNuiStorage,
+    active: bool): UiColor =
+  let fallback = b.themeTextStyle(UiStyleIndexDefaultText)[].textColor
+  let key = if active: "line-number-active-text.foreground" else: "line-number-text.foreground"
+  if storage.theme == nil or not storage.theme.colors.hasKey(key):
+    return fallback
+  let value = storage.theme.colors[key]
+  rgba(value.r.float32, value.g.float32, value.b.float32, value.a.float32)
+
+proc nuiLineNumberIsActive(storage: TextDocumentEditorNuiStorage, line: int): bool =
+  if line == storage.cursorLine:
+    return true
+  if storage.editor != nil:
+    for selection in storage.editor.selections:
+      if selection.last.line == line:
+        return true
+  false
+
 proc buildTextContextChunksNui(b: var UiBuilder,
     chunks: openArray[TextContextChunk]) =
   for chunk in chunks:
@@ -465,7 +484,7 @@ proc buildTextContextChunksNui(b: var UiBuilder,
         .fontSize(chunk.fontSize).text(chunk.text)
 
 proc buildTextContextGutterNui(b: var UiBuilder,
-    storage: TextDocumentEditorNuiStorage, number: string,
+    storage: TextDocumentEditorNuiStorage, number: string, line: int,
     includeGutter = true) =
   if not includeGutter:
     return
@@ -477,11 +496,15 @@ proc buildTextContextGutterNui(b: var UiBuilder,
       discard b.width(signWidth).height(storage.lineHeight)
   if numberWidth > 0.0'f32:
     b.layoutHorizontalReverse:
-      discard b.width(numberWidth).height(storage.lineHeight)
+      discard b.width(numberWidth).height(storage.lineHeight).reverseLayout()
       if number.len > 0:
         b.node:
+          discard b.width(storage.charWidth).height(storage.lineHeight)
+        b.node:
           let monoStyle = b.themeTextStyle(UiStyleIndexDefaultMono)[]
-          discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).fontId(monoStyle.fontId).fontSize(monoStyle.fontSize).text(number)
+          discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).fontId(monoStyle.fontId)
+            .fontSize(monoStyle.fontSize).textColor(b.nuiLineNumberColor(storage, storage.nuiLineNumberIsActive(line)))
+            .text(number)
 
 proc buildTextContextOverlayNui(b: var UiBuilder, nodeIdx: int,
     userData: int) {.nimcall, raises: [].} =
@@ -520,7 +543,7 @@ proc buildTextContextOverlayNui(b: var UiBuilder, nodeIdx: int,
               b.debugName("text-context-line")
               discard b.width(rowWidth).height(storage.lineHeight)
                 .fillBackground().backgroundColor(contextUiColor)
-              b.buildTextContextGutterNui(storage, number)
+              b.buildTextContextGutterNui(storage, number, entry.line)
               b.buildTextContextChunksNui(line.chunks)
       else:
         let separator = " " & self.config.getContextLinesSeparator() & " "
@@ -588,7 +611,7 @@ proc buildTextContextOverlayNui(b: var UiBuilder, nodeIdx: int,
                   discard b.fit().fillBackground().backgroundColor(contextUiColor)
                   b.node:
                     discard b.width(padding).height(storage.lineHeight)
-                  b.buildTextContextGutterNui(storage, number, entryIndex == 0)
+                  b.buildTextContextGutterNui(storage, number, entries[entryIndex].line, entryIndex == 0)
                   b.buildTextContextChunksNui(breadcrumbLines[entryIndex].chunks)
                   b.node:
                     discard b.width(padding).height(storage.lineHeight)
@@ -1486,9 +1509,13 @@ proc buildInteractiveTextLineHorizontalNui(b: var UiBuilder, itemIndex: int,
               usedSignWidth += sign.width
         if showNumber:
           b.layoutHorizontalReverse:
-            discard b.width(numberGutterPx).fitY()
+            discard b.width(numberGutterPx).fitY().reverseLayout()
             b.node:
-              discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).fontId(monoStyle.fontId).fontSize(baseFontSize).text(toOpenArray(numberBuf, 0, numberLen - 1))
+              discard b.width(storage.charWidth).fitY()
+            b.node:
+              discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).fontId(monoStyle.fontId)
+                .fontSize(baseFontSize).textColor(b.nuiLineNumberColor(storage, storage.nuiLineNumberIsActive(realLine)))
+                .text(toOpenArray(numberBuf, 0, numberLen - 1))
     if isContinuation:
       let wrapIndentPx = indentPx - signGutterPx - numberGutterPx
       b.node:
@@ -2262,6 +2289,9 @@ proc buildTextHighlightsNui(b: var UiBuilder, nodeIdx: int, userData: int) {.nim
       if userData < 0 or userData >= b.frame.nodes.len:
         return
       let storage = b.getOrCreateTextEditorNuiStorage(b.frame.nodes[userData].addr)
+      if storage.gutterBackgroundNodeIndex > 0 and
+          storage.gutterBackgroundNodeIndex < b.frame.nodes.len and storage.listStorage != nil:
+        b.frame.nodes[storage.gutterBackgroundNodeIndex].pos.x = -storage.listStorage.scrollOffsetX
       if storage.listStorage != nil and storage.listStorage.horizontalScrollbarTrackIndex >= 0:
         discard b.fillX(false).fillY(false).size(
           storage.listStorage.viewportWidth, storage.listStorage.viewportHeight).maskChildren()
@@ -3049,7 +3079,7 @@ proc buildTextEditorPaneNui(nui: var UiBuilder, self: TextDocumentEditor,
     # In fit mode the body uses fitY so the list sizes to its rows (immediate
     # build, no scrollbar when everything fits).
     nui.node("text-body"):
-      discard nui.fillX()
+      discard nui.fillX().maskChildren()
       if fitContentY:
         discard nui.fitY()
       else:
@@ -3067,6 +3097,18 @@ proc buildTextEditorPaneNui(nui: var UiBuilder, self: TextDocumentEditor,
         nui.node:
           discard nui.fit().textStyleIndex(int(UiStyleIndexDefaultText)).text(displayPath)
       else:
+        storage.gutterBackgroundNodeIndex = -1
+        let gutterWidth = (if storage.lineNumbers == LineNumbers.None: 0.0'f32 else: storage.gutterWidthPx) +
+          (if storage.signColumnShow in {core_settings.SignColumnShowKind.Number,
+              core_settings.SignColumnShowKind.No}: 0.0'f32 else: storage.signColumnWidthPx)
+        if gutterWidth > 0 and storage.theme != nil and storage.theme.colors.hasKey("line-number.background"):
+          let bg = storage.theme.colors["line-number.background"]
+          nui.node("text-gutter-background-layer"):
+            discard nui.fillX().fillY().noHover().maskChildren()
+            nui.node("text-gutter-background"):
+              storage.gutterBackgroundNodeIndex = nui.currentNodeIndex
+              discard nui.position(0, 0).width(gutterWidth).fillY().noHover().fillBackground()
+                .backgroundColor(rgba(bg.r.float32, bg.g.float32, bg.b.float32, bg.a.float32))
         # Keep the list storage so the deferred line builder can replicate
         # itemTop math for chunk index positions.
         result = nui.buildTextLinesListNui(rootIndex, lineCount, fitContentY, leader)
