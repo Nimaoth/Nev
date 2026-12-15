@@ -14,7 +14,6 @@ There is an [Online Demo](https://nimaoth.github.io/Nev/), but keep in mind that
 ## Table of Contents
 
 - [Features](#features)
-- [Why Nev?](#why-nev)
 - [Supported Platforms](#supported-platforms)
 - [Prerequisites](#prerequisites)
 - [Installation](#installation)
@@ -58,7 +57,7 @@ Download the latest [release](https://github.com/Nimaoth/Nev/releases) or [build
 Open a file or directory from the command line:
 
 ```bash
-nev .            # Open the current directory
+nev              # Open the current directory
 nev myfile.py    # Open a specific file
 ```
 
