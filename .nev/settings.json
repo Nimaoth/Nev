@@ -169,21 +169,21 @@
             "kind": "run",
             "description": "Nev",
             "category": "Run",
-            "command": "nev",
+            "command": "bin/nev.exe",
             "group": "build-run"
         },
         "run-nev-perf": {
             "kind": "run",
             "description": "Nev Perf",
             "category": "Run",
-            "command": "nev-perf",
+            "command": "bin/nev-perf.exe",
             "group": "build-run"
         },
         "run-nev-memory-profiler": {
             "kind": "run",
             "description": "Nev Memory Profiler",
             "category": "Run",
-            "command": "nev-memory-profiler",
+            "command": "bin/nev-memory-profiler.exe",
             "group": "build-run"
         },
         "run-nev-wasm": {

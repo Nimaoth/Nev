@@ -180,7 +180,7 @@ proc gatherModules(): Table[string, ModuleInfo] =
 
 proc loadBuildOutput(): Table[string, ModuleInfo] =
   try:
-    let f = readFile("build.json")
+    let f = readFile("bin/build.json")
     return f.parseJson().jsonTo(Table[string, ModuleInfo])
   except CatchableError as e:
     echo &"Failed to load module results: {e.msg}"
@@ -199,7 +199,7 @@ proc getAllModules(): Table[string, ModuleInfo] =
   var modules = gatherModules()
   let buildOutput = loadBuildOutput()
   for name in modules.keys:
-    let dll = &"native_plugins/{name}.dll"
+    let dll = &"bin/native_plugins/{name}.dll"
     if fileExists(dll):
       # echo &"Check if dll is up to date for {name}"
       var lastSourceModificationTime = 0.int64
@@ -239,6 +239,7 @@ proc runCmdSync(cmd: string): int =
     echo &"{cmd}    -> {result}"
 
 proc buildDirtyModules(modules: Table[string, ModuleInfo]) =
+  createDir "bin/native_plugins"
   var numBuilt = 0
   var numFailed = 0
   var numSkipped = 0
@@ -283,7 +284,7 @@ proc buildDirtyModules(modules: Table[string, ModuleInfo]) =
           " -d:freetypeStatic --passL:" & freetypeLib.absolutePath.quoteShell
         else:
           ""
-      let cmd = &"{nimCompiler.quoteShell} c --colors:on --hints:off -o:native_plugins/{name}.dll --nimcache:nimcache/{name} --app:lib -d:useDynlib -d:nevModuleName={name} -d:nevDeps={dependenciesStr} {allFeatures} --path:modules --cc:clang --passC:-Wno-incompatible-function-pointer-types --passL:-ladvapi32.lib --passL:-luser32.lib --passC:-std=gnu11 --opt:{opt} --lineDir:off -d:mallocImport -d:exposeScriptingApi=true{freetypeArgs} {m.path}"
+      let cmd = &"{nimCompiler.quoteShell} c --colors:on --hints:off -o:bin/native_plugins/{name}.dll --nimcache:nimcache/{name} --app:lib -d:useDynlib -d:nevModuleName={name} -d:nevDeps={dependenciesStr} {allFeatures} --path:modules --cc:clang --passC:-Wno-incompatible-function-pointer-types --passL:-ladvapi32.lib --passL:-luser32.lib --passC:-std=gnu11 --opt:{opt} --lineDir:off -d:mallocImport -d:exposeScriptingApi=true{freetypeArgs} {m.path}"
       if parallel:
         while cmds.len >= 10:
           for i in countdown(cmds.high, 0):
@@ -342,7 +343,7 @@ proc buildDirtyModules(modules: Table[string, ModuleInfo]) =
     for module in failedModules:
       echo module, " FAILED"
     if not dry:
-      writeFile("build.json", modules.toJson.pretty)
+      writeFile("bin/build.json", modules.toJson.pretty)
   except CatchableError as e:
     echo &"Failed to write build.json: {e.msg}"
 

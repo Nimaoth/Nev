@@ -547,7 +547,8 @@ proc copyWasmtimeDll() =
   when defined(windows):
     let buildType = if nimWasmtimeBuildDebug: "debug" else: "release"
     let dll = wasmtimeSourceDir() / "target" / buildType / "wasmtime.dll"
-    cpFile2 dll, "."
+    mkDir "bin"
+    cpFile2 dll, "bin"
   else:
     echo "Wasmtime DLL is only required on Windows."
 
@@ -641,8 +642,9 @@ proc buildNev(output = "", extraArgs = "", cacheDir = "nimcache/nev-static") =
   let staticArgs = "-d:sdlPlatform -d:nuiNoHarfbuzz -u:sdl3 -u:freetypeStatic --dynlibOverride:SDL3 --dynlibOverride:freetype"
   let pathArgs = " " & ("--path:" & (nuigiDir / "src")).quoteShell &
     " " & ("--path:" & (nuigiDir / "vendor" / "nimfreetype")).quoteShell
-  let outputPath = if output.len > 0: output
-    else: (when defined(windows): "nev.exe" else: "nev")
+  mkDir "bin"
+  let outputPath = "bin" / (if output.len > 0: output
+    else: (when defined(windows): "nev.exe" else: "nev"))
   exec nimCompiler.quoteShell & " c -o:" & outputPath & " --opt:speed --cc:clang --passC:-Wno-incompatible-function-pointer-types -d:enableSystemClipboard=true -d:exposeScriptingApi --debuginfo:on -g --lineDir:off --passC:-g --passC:-std=gnu11 --nimcache:" & cacheDir & " " &
     wasmtimeCompilerArgs() & " " & staticArgs & pathArgs & linkArgs & compileIconResource() & " " & extraArgs & " src/desktop_main.nim"
   let buildType = if extraArgs.contains("-d:useDynlib"): "dynamic" else: "static"
@@ -872,6 +874,7 @@ for kind, key, val in optParser.getopt():
   libgit2-wasm       Clone libgit2 if absent and build a local-only WASM static library.
   test-libgit2-wasm  Build libgit2 and test reading the embedded example repository.
   update-nuigi       Pin Nuigi to the local checkout's HEAD in nev.nimble and atlas.lock.
+  build              Build static Nuigi dependencies and the static Nev executable.
   build-static      Build nev-static using those archives, without HarfBuzz/FriBidi.
   build-static-incremental  Build static Nev with Nim's experimental incremental compiler.
   build-dynamic     Like build-static, but load modules as DLLs from native_plugins.
@@ -886,9 +889,10 @@ for kind, key, val in optParser.getopt():
   test-all          Compile and run every unit test under tests/unit.
   test-list         List unit tests under tests/unit.
   test-clean        Remove binaries, logs, and Nim cache created by test commands.
+  stacktracer       Build the Rust stack tracer for allocation profiling.
   build-perf        Build nev-perf with .perfprof performance recording enabled.
   build-memory-profiler  Build Nev recording allocations to a .memprof file for the Memory Profiler app.
-  wasmtime          Build Wasmtime and copy its DLL into the repository root (Windows).
+  wasmtime          Build Wasmtime and copy its DLL into bin (Windows).
   deps              Clone/check out dependencies at the commits in atlas.lock.
   --deps-dir:PATH    Dependency destination (default: deps).
   --lock-file:PATH   Dependency lock file (default: atlas.lock).
@@ -951,23 +955,25 @@ while i < cmds.len:
     echo &"Build release for windows..."
     buildAndCopyWasmtime()
     buildNuigiStaticDependencies()
+    mkDir "bin"
     try:
-      exec nimCompiler.quoteShell & """ c --out:nev.exe -D:enableGui=false -D:enableTerminal=true --app:console -D:forceLogToFile --passC:-std=gnu11 -d:exposeScriptingApi -D:isCI -D:isCINimbleCached={isCINimbleCached} --cc:clang --passC:-Wno-incompatible-function-pointer-types --passL:-ladvapi32.lib """ &
+      exec nimCompiler.quoteShell & """ c --out:bin/nev.exe -D:enableGui=false -D:enableTerminal=true --app:console -D:forceLogToFile --passC:-std=gnu11 -d:exposeScriptingApi -D:isCI -D:isCINimbleCached={isCINimbleCached} --cc:clang --passC:-Wno-incompatible-function-pointer-types --passL:-ladvapi32.lib """ &
         wasmtimeCompilerArgs() & " src/desktop_main.nim"
-      recordSuccessfulBuild("static", "nev.exe")
+      recordSuccessfulBuild("static", "bin/nev.exe")
     finally:
       discard
     try:
-      exec nimCompiler.quoteShell & """ c --out:nevg.exe -D:enableGui=true -D:enableTerminal=false --app:gui -D:forceLogToFile --passC:-std=gnu11 -d:exposeScriptingApi -D:isCI -D:isCINimbleCached={isCINimbleCached} --cc:clang --passC:-Wno-incompatible-function-pointer-types "--passL:-ladvapi32.lib -luser32.lib" """ &
+      exec nimCompiler.quoteShell & """ c --out:bin/nevg.exe -D:enableGui=true -D:enableTerminal=false --app:gui -D:forceLogToFile --passC:-std=gnu11 -d:exposeScriptingApi -D:isCI -D:isCINimbleCached={isCINimbleCached} --cc:clang --passC:-Wno-incompatible-function-pointer-types "--passL:-ladvapi32.lib -luser32.lib" """ &
         wasmtimeCompilerArgs() & " src/desktop_main.nim"
-      recordSuccessfulBuild("static", "nevg.exe")
+      recordSuccessfulBuild("static", "bin/nevg.exe")
     finally:
       discard
 
   of "build":
-    exec nimCompiler.quoteShell & " c -o:nev.exe --opt:speed --cc:clang --passC:-Wno-incompatible-function-pointer-types -d:enableSystemClipboard=true -d:exposeScriptingApi --debuginfo:on -g --lineDir:off --passC:-g --passC:-std=gnu11 --nimcache:nimcache/debug_clang" &
-      compileIconResource() & " " & wasmtimeCompilerArgs() & " ./src/desktop_main.nim"
-    recordSuccessfulBuild("static", "nev.exe")
+    restoreDependencies()
+    buildAndCopyWasmtime()
+    buildNuigiStaticDependencies()
+    buildNev()
 
   of "nuigi-deps-static":
     buildNuigiStaticDependencies()
@@ -1025,13 +1031,26 @@ while i < cmds.len:
     let output = when defined(windows): "nev-perf.exe" else: "nev-perf"
     buildNev(output, "-d:perfProfiler -d:nuigiPerfProfiler", "nimcache/nev-perf")
 
+  of "stacktracer":
+    withDir "stacktracer":
+      exec "cargo build --release"
+    when defined(windows):
+      mkDir "bin"
+      cpFile2 "stacktracer" / "target" / "release" / "stacktracer.dll", "bin"
+
   of "build-memory-profiler":
     let output = when defined(windows): "nev-memory-profiler.exe" else: "nev-memory-profiler"
     let stacktracer = "stacktracer" / "target" / "release" /
       (when defined(windows): "stacktracer.dll.lib" else: "libstacktracer.a")
     if not fileExists(stacktracer):
-      echo "[ERROR] Missing ", stacktracer, ". Build stacktracer with cargo build --release first."
+      echo "[ERROR] Missing ", stacktracer,
+        ". Run `nim .\\tools\\nev_build.nims stacktracer` first."
       quit 1
+    when defined(windows):
+      if not fileExists("bin" / "stacktracer.dll"):
+        echo "[ERROR] Missing bin\\stacktracer.dll. Run " &
+          "`nim .\\tools\\nev_build.nims stacktracer` first."
+        quit 1
     if not fileExists(memoryProfilerDir / "lib" / "debug_allocator.nim"):
       echo "[ERROR] Memory profiler checkout not found at ", memoryProfilerDir,
         ". Set --memory-profiler-dir:<path> or MEMORY_PROFILER_DIR."
@@ -1054,10 +1073,10 @@ while i < cmds.len:
     echo &"Package for windows..."
     mkDir releaseWindows
     copySharedFilesTo releaseWindows
-    cpFile2 "nev.exe", releaseWindows, optional=true
-    cpFile2 "nevg.exe", releaseWindows, optional=true
-    cpFile2 "nevt.exe", releaseWindows, optional=true
-    cpFile2 "wasmtime.dll", releaseWindows, optional=true
+    cpFile2 "bin" / "nev.exe", releaseWindows, optional=true
+    cpFile2 "bin" / "nevg.exe", releaseWindows, optional=true
+    cpFile2 "bin" / "nevt.exe", releaseWindows, optional=true
+    cpFile2 "bin" / "wasmtime.dll", releaseWindows, optional=true
 
     if fileExists(&"{releaseWindows}.zip"):
       echo &"Remove existing {releaseWindows}.zip"
@@ -1071,16 +1090,17 @@ while i < cmds.len:
     buildNuigiStaticDependencies()
     echo &"Build release for windows..."
     exec "atlas rep"
-    exec nimCompiler.quoteShell & """ c --out:nev --cc:clang --passC:-Wno-incompatible-function-pointer-types -D:enableGui=false -D:enableTerminal=true --app:console -D:forceLogToFile --passC:-std=gnu11 -d:exposeScriptingApi -D:isCI -D:isCINimbleCached={isCINimbleCached} """ &
+    mkDir "bin"
+    exec nimCompiler.quoteShell & """ c --out:bin/nev --cc:clang --passC:-Wno-incompatible-function-pointer-types -D:enableGui=false -D:enableTerminal=true --app:console -D:forceLogToFile --passC:-std=gnu11 -d:exposeScriptingApi -D:isCI -D:isCINimbleCached={isCINimbleCached} """ &
       wasmtimeCompilerArgs() & " src/desktop_main.nim"
-    recordSuccessfulBuild("static", "nev")
-    exec nimCompiler.quoteShell & """ c --out:nevg --cc:clang --passC:-Wno-incompatible-function-pointer-types -D:enableGui=true -D:enableTerminal=false --app:gui -D:forceLogToFile --passC:-std=gnu11 -d:exposeScriptingApi -D:isCI -D:isCINimbleCached={isCINimbleCached} """ &
+    recordSuccessfulBuild("static", "bin/nev")
+    exec nimCompiler.quoteShell & """ c --out:bin/nevg --cc:clang --passC:-Wno-incompatible-function-pointer-types -D:enableGui=true -D:enableTerminal=false --app:gui -D:forceLogToFile --passC:-std=gnu11 -d:exposeScriptingApi -D:isCI -D:isCINimbleCached={isCINimbleCached} """ &
       wasmtimeCompilerArgs() & " src/desktop_main.nim"
-    recordSuccessfulBuild("static", "nevg")
+    recordSuccessfulBuild("static", "bin/nevg")
     buildWasmtime(musl=true)
-    exec nimCompiler.quoteShell & """ c --out:nev-musl --cc:clang --passC:-Wno-incompatible-function-pointer-types -D:enableGui=false -D:enableTerminal=true --app:console -d:musl -D:forceLogToFile --passC:-std=gnu11 -d:exposeScriptingApi -D:isCI -D:isCINimbleCached={isCINimbleCached} """ &
+    exec nimCompiler.quoteShell & """ c --out:bin/nev-musl --cc:clang --passC:-Wno-incompatible-function-pointer-types -D:enableGui=false -D:enableTerminal=true --app:console -d:musl -D:forceLogToFile --passC:-std=gnu11 -d:exposeScriptingApi -D:isCI -D:isCINimbleCached={isCINimbleCached} """ &
       wasmtimeCompilerArgs(musl=true) & " src/desktop_main.nim"
-    recordSuccessfulBuild("static", "nev-musl")
+    recordSuccessfulBuild("static", "bin/nev-musl")
 
   of "debug-linux":
     echo &"Build debug for linux..."
@@ -1093,19 +1113,19 @@ while i < cmds.len:
     echo &"Package for linux..."
     mkDir releaseLinux
     copySharedFilesTo releaseLinux
-    if fileExists "nev":
-      cpFile2 "nev", releaseLinux
-      if fileExists "nevg":
-        cpFile2 "nevg", releaseLinux
+    if fileExists "bin" / "nev":
+      cpFile2 "bin" / "nev", releaseLinux
+      if fileExists "bin" / "nevg":
+        cpFile2 "bin" / "nevg", releaseLinux
 
       echo &"Create {releaseLinux}.tar"
       exec(&"tar -jcvf {releaseLinux}.tar {releaseLinux}")
 
-    if fileExists "nev-musl":
+    if fileExists "bin" / "nev-musl":
       mkDir releaseLinuxMusl
       copySharedFilesTo releaseLinuxMusl
-      if fileExists "nev":
-        cpFile2 "nev-musl", releaseLinuxMusl
+      if fileExists "bin" / "nev":
+        cpFile2 "bin" / "nev-musl", releaseLinuxMusl
         mvFile(releaseLinuxMusl / "nev-musl", releaseLinuxMusl / "nev")
 
       echo &"Create {releaseLinuxMusl}.tar"
