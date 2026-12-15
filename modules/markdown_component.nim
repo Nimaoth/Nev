@@ -180,7 +180,7 @@ when implModule:
     if self.closed or self.owner == nil or editor.currentDocument != document or
         document.revision != revision or self.imageScanGeneration != generation or not self.isEnabled:
       return
-    let remaps = config.get("plugin.markdown.path-remaps", newSeq[seq[string]]())
+    let remaps = config.get("markdown.path-remaps", newSeq[seq[string]]())
     var overlays: seq[OverlayDef]
     var usedPaths: HashSet[string]
     for r in ranges:
