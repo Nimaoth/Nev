@@ -33,15 +33,21 @@ jobs:
       - name: Checkout the repo
         uses: actions/checkout@v4.1.7
 
-      - run: apt-get update
-        continue-on-error: true
-      - run: apt-get install gcc-mingw-w64 libx11-xcb-dev curl wget build-essential git musl-tools cmake clang -y
-        continue-on-error: true
+      - name: Install Linux build dependencies
+        run: |
+          apt-get update
+          apt-get install -y \
+            gcc-mingw-w64 libx11-xcb-dev curl wget build-essential git musl-tools sudo \
+            cmake clang meson ninja-build pkg-config python3 \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev \
+            libxi-dev libxss-dev libxtst-dev libxkbcommon-dev \
+            libvulkan1 mesa-vulkan-drivers vulkan-tools xvfb xauth
 
       - name: Install stable rust toolchain
         uses: dtolnay/rust-toolchain@1.81
 
       - run: rustup target add x86_64-unknown-linux-musl
+
 
       - uses: iffy/install-nim@v5
         with:
@@ -82,16 +88,13 @@ jobs:
 
       - run: nimble install https://github.com/Nimaoth/nimgen@0.5.4 -y
 
-      - name: Install Atlas 0.11.0
-        run: |
-          nimble install https://github.com/nim-lang/atlas@#b2b0b20feac205c75e5b6eff98a8dd8f0303ab64 -y
-          echo "$HOME/.nimble/bin" >> "$GITHUB_PATH"
-          "$HOME/.nimble/bin/atlas" --version
+      # - name: Install Atlas 0.11.0
+      #   run: |
+      #     nimble install https://github.com/nim-lang/atlas@#b2b0b20feac205c75e5b6eff98a8dd8f0303ab64 -y
+      #     echo "$HOME/.nimble/bin" >> "$GITHUB_PATH"
+      #     "$HOME/.nimble/bin/atlas" --version
 
-      - run: atlas rep
-      - run: atlas install
-
-      - run: PATH=/github/home/.nimble/bin:$PATH nim ./tools/nev_build.nims release-linux package-linux --cache=${{steps.cache-nimble.outputs.cache-hit}}
+      - run: PATH=/github/home/.nimble/bin:$PATH nim ./tools/nev_build.nims deps release-linux package-linux --cache=${{steps.cache-nimble.outputs.cache-hit}}
 
       # upload artifacts
       - name: Upload release_linux
@@ -107,6 +110,9 @@ jobs:
       - name: Checkout the repo
         uses: actions/checkout@v4.1.7
 
+      - name: Install stable rust toolchain
+        uses: dtolnay/rust-toolchain@1.81
+
       # If I want a specific rust version
       #- name: Install latest nightly
       #  uses: actions-rs/toolchain@v1.0.6
@@ -119,6 +125,9 @@ jobs:
           version: nightly:https://github.com/nim-lang/nightlies/releases/tag/2025-10-31-version-2-2-ab00c56904e3126ad826bb520d243513a139436a
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Meson and Ninja
+        run: python -m pip install meson ninja
 
       - name: Cache nimble modules
         id: cache-nimble
@@ -142,18 +151,13 @@ jobs:
 
       - run: nimble install https://github.com/Nimaoth/nimgen@0.5.4 -y
 
-      - name: Install Atlas 0.11.0
-        run: |
-          nimble install https://github.com/nim-lang/atlas@#b2b0b20feac205c75e5b6eff98a8dd8f0303ab64 -y
-          echo "$env:USERPROFILE\.nimble\bin" >> $env:GITHUB_PATH
-          & "$env:USERPROFILE\.nimble\bin\atlas.exe" --version
+      # - name: Install Atlas 0.11.0
+      #   run: |
+      #     nimble install https://github.com/nim-lang/atlas@#b2b0b20feac205c75e5b6eff98a8dd8f0303ab64 -y
+      #     echo "$env:USERPROFILE\.nimble\bin" >> $env:GITHUB_PATH
+      #     & "$env:USERPROFILE\.nimble\bin\atlas.exe" --version
 
-      - run: Invoke-WebRequest -Uri "https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe" -OutFile "./rcedit-x64.exe"
-
-      - run: atlas rep
-      - run: atlas install
-
-      - run: nim ./tools/nev_build.nims release-win package-win --cache=${{steps.cache-nimble.outputs.cache-hit}}
+      - run: nim ./tools/nev_build.nims deps release-win package-win --cache=${{steps.cache-nimble.outputs.cache-hit}}
 
       # upload artifacts
       - name: Upload release_windows
