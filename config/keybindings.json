@@ -965,7 +965,6 @@
         "<C-g><C-r>": ["goto-references"],
         "<C-g><C-o>": ["switch-source-header"],
         "<C-g><C-k>": ["hover.toggle"],
-        "<C-g><C-h>": ["show-diagnostics-for-current"],
         "<C-SPACE>": ["get-completions"],
         "<F12>": ["goto-definition"],
         "<CS-o>": ["goto-symbol"],
