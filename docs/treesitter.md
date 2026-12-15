@@ -12,6 +12,7 @@ The list of builtin parsers is currently:
 - JavaScript
 - JSON
 - Markdown
+- Markdown inline
 
 To change the list of builtin parsers compile the editor with e.g. `-d:treesitterBuiltins=cpp,rust`
 

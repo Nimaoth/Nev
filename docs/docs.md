@@ -11,7 +11,6 @@ This file contains documentation about features that don't fit into any of the o
 - [Sessions](sessions.md)
 - [Language servers](lsp.md)
 - [Treesitter](treesitter.md)
-- [Debugger](debugger.md)
 - [Plugins](plugins.md)
 - [Virtual filesystem](virtual_file_system.md)
 - [Moves](moves.md)
@@ -275,7 +274,6 @@ on demand:
 There are multiple commands used to manipulate the layout (change active view, open/close/hide/move/resize views, etc.):
 
 - `focus-view <slot>` - Set the view in the specified slot to be the active one.
-- `focus-view-index <slot> <index>` - Set the active child index of the layout specified by the given slot.
 - `focus-view-left`, `focus-view-right`, `focus-view-up`, `focus-view-down` - Switch focus to the view in the corresponding direction.
 - `focus-next-view <slot>`, `focus-prev-view <slot>` - Focus the previous/next child of the layout in the specified slot.
 - `close-active-view` - Permanently close the active view.
@@ -531,6 +529,17 @@ With this configuration you can then do the following:
 The builds view (`builds.toggle`, or the ⚒ toolbar button) lists the build and run configurations defined in the
 `builds` setting. You can start, stop and rerun them from there and see whether they are running, succeeded or failed.
 
+Categories named Build, Run, Debug, Test, Tools and Pinned have a default icon. Pinned builds show the icon of their
+category (or its closest parent with an icon). Set icons for other categories with the `build-categories` setting:
+
+```json
+"+build-categories": [
+  {"category": "Nim.Release", "icon": "run"},       // builtin: build, run, debug, test, tools, pin, folder
+  {"category": "Docs", "icon": "📖"},               // any other text is drawn as a glyph
+  {"category": "Misc", "icon": "M4 4 H20 V20 H4 Z"} // svg path data (24x24, stroke), or a full <svg> source
+]
+```
+
 Each build runs in its own terminal: `<shell> <shell args> "<setup>; <command>"`. When the process exits, the build
 is marked as succeeded or failed based on the exit code. Note that PowerShell reports exit code 1 for any failing
 native command.
@@ -544,6 +553,7 @@ Put project specific builds in `.nev/settings.json`. Use `+builds` to add to the
     "build": {
       "description": "Build the project",
       "kind": "build",          // "build" (default), "run" or "debug"
+      "category": "Nim.Release", // Optional, dot separated path of tree categories, defaults to the kind
       "shell": "powershell",    // Shell from `editor.shells`, default is powershell on Windows, bash otherwise
       "setup": "./env.ps1",     // Optional, runs before the command
       "command": "nimble build", // String, or array of strings which are joined with "; "
@@ -641,7 +651,7 @@ Context lines show the names of surrounding functions, classes etc at the top.
     "context-lines.separator": "»",
 
     // Regex filter for which node types to show
-    "context-lines.show": "(definition\\.(function|macro|class|struct|type|method))|(controlflow.*)",
+    "context-lines.show": "(definition\\.(.*))",
 }
 ```
 
@@ -649,8 +659,7 @@ Settings can be overridden per language:
 
 ```json
 {
-    // Don't show conditionals for Python
-    "lang.python.context-lines.show": "definition\\.(function|macro|class|struct|type|method)", // Don't show control flow for python
+    "lang.python.context-lines.show": "definition\\.(function|macro|class|struct|type|method)",
 }
 ```
 
@@ -689,11 +698,10 @@ The `context-lines.show` setting is a regex applied to each capture name.
 The default value:
 
 ```regex
-(definition\.(function|macro|class|struct|type|method))|(controlflow.*)
+(definition\.(.*))
 ```
 
-This means only `definition.function`, `definition.class`, `definition.method`,
-`definition.macro`, `definition.struct`, `definition.type`, and any
-`controlflow.*` capture will be shown. You can narrow or widen this per language
-using settings overrides.
+This means any `definition.*` capture (e.g. `definition.function`, `definition.class`,
+`definition.method`) will be shown. Narrow or widen this per language using settings
+overrides, e.g. `"lang.python.context-lines.show": "definition\\.(function|class|method)"`.
 

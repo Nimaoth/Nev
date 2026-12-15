@@ -18,7 +18,7 @@ The following LSP features are currently supported:
 | `textDocument/references` | `goto-references` | `gr` | `<C-g><C-r>` or `<S-F12>` |  |
 | `textDocument/hover` | `hover.toggle` | `K` | `<C-g><C-k>` |  |
 | `textDocument/signatureHelp` | `toggle-signature-help` | `H` |  | Show function signature help. |
-| `textDocument/diagnostic` | `show-diagnostics-for-current` |  | `<C-g><C-h>` |  |
+| `textDocument/diagnostic` |  |  |  | Diagnostics are shown in the editor when `text.diagnostics.enable` is true. |
 | `textDocument/codeAction` | `select-code-action` | `ga` | `<C-g><C-a>` | Opens the code action picker for the selected diagnostic. |
 | `textDocument/rename` | `rename` | `gR` |  | Opens a prompt to rename a variable. |
 | `textDocument/switchSourceHeader` | `switch-source-header` | `go` | `<C-g><C-o>` | Only for C/C++ with `clangd` |
@@ -108,23 +108,23 @@ language servers is not configurable yet.
 
 ## Inlay hints
 
-Inlay hints are enabled by default, but can be disabled using the setting `text.inlay-hints-enabled`:
+Inlay hints are enabled by default, but can be disabled using the setting `text.inlay-hints.enable`:
 
 ```json
 // ~/.nev/settings.json
 {
     // Disable inlay hints globally (can still be overriden per language)
-    "text.inlay-hints-enabled": false,
+    "text.inlay-hints.enable": false,
 
     // Disable inlay hints for Nim
-    "lang.nim.text.inlay-hints-enabled": false,
+    "lang.nim.text.inlay-hints.enable": false,
 }
 ```
 
 ## Path language server
 
 Nev has a builtin language server which provides auto completion and goto definition for paths.
-To enable this language server for a language you need to add the language to `lsp-regex.languages` (see example below).
+To enable this language server for a language you need to add the language to `lsp.paths.languages` (see example below).
 
 ```json
 // ~/.nev/settings.json
@@ -142,7 +142,7 @@ This allows you get decent support for some LSP features without having to insta
 
 This feature currently requires [Ripgrep](https://github.com/BurntSushi/ripgrep) to be installed.
 
-To enable this language server for a language you need to add the language to `lsp-regex.languages` (see example below).
+To enable this language server for a language you need to add the language to `lsp.regex.languages` (see example below).
 
 Here is an example configuration for Nim which defines two regexes, one for goto definition and one to find symbols in the current file:
 

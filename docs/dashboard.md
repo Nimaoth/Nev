@@ -28,10 +28,10 @@ work.
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
 | `dashboard.min-two-col-chars` | int | 160 | Minimum width in characters for two-column layout |
-| `dashboard.pad-x` | float | 0.02 | Horizontal padding as fraction of width (0-1) |
+| `dashboard.pad-x` | float | 0.1 | Horizontal padding as fraction of width (0-1) |
 | `dashboard.pad-y` | float | 0.02 | Vertical padding as fraction of height (0-1) |
-| `dashboard.section-gap` | float | 0.01 | Gap between sections as fraction of height (0-1) |
-| `dashboard.col-gap` | float | 0.02 | Gap between columns as fraction of width (0-1) |
+| `dashboard.section-gap` | float | 0.02 | Gap between sections as fraction of height (0-1) |
+| `dashboard.col-gap` | float | 0.05 | Gap between columns as fraction of width (0-1) |
 
 ### Section Configuration
 

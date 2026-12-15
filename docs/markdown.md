@@ -2,7 +2,7 @@
 # Markdown
 
 Nev includes built-in support for editing markdown files with visual formatting, text toggles, and inline image rendering.
-This is disabled by default. See the configuration section at the end on how to enable it.
+The builtin settings enable these features for the `markdown` language. See the configuration section at the end on how to change this.
 
 ## Visual Formatting
 
@@ -105,7 +105,7 @@ Each remap is a pair of `[source, destination]`. If an image path starts with th
 
 ### Enabling for Other Languages
 
-By default the markdown visual features (table alignment, delimiter hiding, header hiding, toggle commands) not active. To enable them set `markdown.languages` in your settings:
+The markdown visual features (table alignment, delimiter hiding, header hiding, toggle commands) are active for the languages listed in `markdown.languages`, which is `["markdown"]` in the builtin settings. To change the list, set `markdown.languages` in your settings:
 
 ```json
 {

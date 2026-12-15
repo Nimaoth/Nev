@@ -15,11 +15,11 @@ By default Nev creates a VFS hierarchy which contains the local file system unde
 - `ws://0`, `ws://1` etc. link to the workspace folders.
 - `temp://` links to the temp directory
 
-To explore the entire VFS in the builtin file explorer you can run the command `explore-file "" true` (to see some more info about the VFSs) or just `explore-files`
+To explore the entire VFS in the builtin file explorer run the command `explore-files ""` (the empty path is the root of the VFS).
 
 ![alt](https://raw.githubusercontent.com/Nimaoth/NevScreenshots/main/vfs.png)
 
-You can also see the VFS hierarchy by running the command `dump-vfs-hierarchy`, which will output something like this to the log file:
+Here is an example of a VFS hierarchy:
 ```
 VFS()
   '' -> VFSLink(, VFSLocal(local://)/)
@@ -57,6 +57,8 @@ The `mount-vfs` command can be used to mount new VFSs in the VFS hierarchy:
 mount-vfs <parent vfs path> <prefix within parent> <vfs config>
 ```
 
+Mounts are not persisted. To mount a VFS every time the editor starts, add the command to `startup-commands`.
+
 ## Examples
 
 ### Mount the nimble packages directory under `nimble://` to have quick access to nim library source code:
@@ -77,29 +79,5 @@ mount-vfs <parent vfs path> <prefix within parent> <vfs config>
     ]
 }
 ```
+
 After running this command the path `nimble://package_name/package.nim` would refer to `home://.nimble/pkgs2/package_name/package.nim`, which in turn refers to `local:///home/xyz/.nimble/pkgs2/package_name/package.nim`
-
-### Mount a local folder as plugin source.
-The `browse-keybinds` finder shows you the source code which defined keybindings (if available). It reads this source code from `plugs://<plugin_name>/<source_file>.nim`, which by default is mounted as an in memory VFS, containing embedded source code from the wasm binary.
-
-If you develop your own plugin you might want that to link to your source code on your local file system instead.
-
-To do this you can remount the filesystem for your plugin like this:
-```json
-// ~/.nev/settings.json
-{
-    "+wasm-plugin-post-load-commands": [ // Run these commands after loading wasm plugins
-        [
-            "mount-vfs",
-            "plugs://", // Mount the new VFS under the VFS with the prefix 'plugs://'
-            "my_plugin", // The prefix under which to mount the new VFS
-            { // VFS description
-                "type": "link", // create a VFSLink
-                "target": "local://", // path of the target VFS to link to, you could also use app:// or home:// or whatever.
-                "targetPrefix": "/path/to/plugin/source" // Subdirectory within the target VFS
-            }
-        ]
-    ]
-}
-```
-After running this command the path `plugs://my_plugin/source.nim` would not refer to the in-memory VFS anymore but to `local:///path/to/plugin/source/source.nim` instead.

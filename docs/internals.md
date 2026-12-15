@@ -6,7 +6,7 @@ This describes how Nev works under the hood, and is mainly useful for contributo
 
 - Compilation and execution starts in [desktop_main.nim](../src/desktop_main.nim), which:
   - Reads command line args
-  - Creates the `Platform` (either `GuiPlatform` or `TerminalPlatform`)
+  - Creates the `Platform` (either `SdlPlatform` or `TerminalPlatform`)
   - Starts `services`
   - Creates the `App`
   - Initializes `App`
@@ -24,8 +24,8 @@ This describes how Nev works under the hood, and is mainly useful for contributo
 - `TextDocument` is a subtype of `Document` and represents a text document.
   - It stores the file content (`Buffer`, a CRDT using a Rope)
   - It stores which language servers are connected
-- `Editor` is the abstract base type for editors
-- `TextDocumentEditor` is an `Editor` for a text document
+- `DocumentEditor` is the abstract base type for editors ([document_editor.nim](../src/document_editor.nim))
+- `TextDocumentEditor` is a `DocumentEditor` for a text document
   - Multiple editors can edit the same document
   - Stores things like scroll offset, selections, etc
   - Provides a bunch of commands for editing and using the text editor in general
@@ -66,7 +66,7 @@ This describes how Nev works under the hood, and is mainly useful for contributo
                          |
                --------------------
                |                  |
-          GuiPlatform       TerminalPlatform
+          SdlPlatform       TerminalPlatform
 
 ```
 
@@ -218,10 +218,10 @@ when implModule:
 ### Building Modules
 
 **Static (default, used by CI):**
-All modules are compiled into the main binary. The `build.nim` script generates `src/module_imports.nim` which imports all modules and provides `initModules()` / `shutdownModules()` procs.
+All modules are compiled into the main binary. `tools/nev_build.nims` generates `src/module_imports.nim` which imports all modules and provides `initModules()` / `shutdownModules()` procs.
 
 **Dynamic (development):**
-Run `nim c build.nim && nim c -r build.nim` to build dirty modules as DLLs into `native_plugins/`. Use `--rebuild-dependents` to also rebuild modules that depend on changed modules, `-f` to force rebuild, `-s` for single-threaded, and `-r` for release mode.
+Build the editor once with `nim .\tools\nev_build.nims build-dynamic`. This produces `bin/nev.exe`, which loads modules as DLLs from `bin/native_plugins`. Afterwards run `nim .\tools\nev_build.nims modules` to rebuild changed modules; use `modules-f` to rebuild all of them. Rebuild with `build-dynamic` again only when code in `src/` changes.
 
 ### Module Loading
 
@@ -237,17 +237,17 @@ On shutdown, `shutdown_module_<name>` is called for each loaded module (or `shut
 Important terms: `Host` refers to the editor (native code), `guest` or `plugin` refers to the wasm side
 
 Important files and types:
-- [plugin_service.nim](../src/plugin_service.nim)
+- [plugin_service.nim](../modules/plugin_service.nim)
   - `PluginService`: `Service` which handles loading of plugin manifests, deciding which plugins to load and when
   - `PluginManifest`: Plain data containing some meta data about the plugin.
   - `PluginSystem`: Base type for the plugin system (at the moment only wasm)
-- [plugin_system_wasm.nim](../src/plugin_system_wasm.nim)
+- [plugin_system_wasm.nim](../modules/plugin_system_wasm/plugin_system_wasm.nim)
   - `PluginSystemWasm`: `PluginSystem` subtype which handles wasm engine setup and manages multiple versions of the plugin api
-- [plugin_api_base.nim](../src/plugin_api/plugin_api_base.nim)
+- [plugin_api_base.nim](../modules/plugin_system_wasm/plugin_api/plugin_api_base.nim)
   - `PluginApiBase`: Base type for a version of the plugin api
-- [plugin_api.nim](../src/plugin_api/plugin_api.nim), [plugin_api_1.nim](../src/plugin_api/plugin_api_1.nim) etc
+- [plugin_api.nim](../modules/plugin_system_wasm/plugin_api/plugin_api.nim), [plugin_api_1.nim](../modules/plugin_system_wasm/plugin_api/plugin_api_1.nim) etc
   - `PluginApi`: `PluginApiBase` subtype which implements a specific version of the plugin api and handles instantiation of wasm modules
-- [src/generated/plugin_api_host.nim](../src/generated/plugin_api_host.nim), [src/generated/plugin_api_host_1.nim](../src/generated/plugin_api_host_1.nim)
+- [modules/plugin_system_wasm/plugin_api/generated/plugin_api_host.nim](../modules/plugin_system_wasm/plugin_api/generated/plugin_api_host.nim), [plugin_api_host_1.nim](../modules/plugin_system_wasm/plugin_api/generated/plugin_api_host_1.nim)
   - Generated files based on [wit/v0/api.wit](../wit/v0/api.wit) and [wit/v1/api.wit](../wit/v1/api.wit)
   - These contain bindings for the host side
 - [plugin_api/v0/api.nim](../plugin_api/v0/api.nim), [plugin_api/v1/api.nim](../plugin_api/v1/api.nim)

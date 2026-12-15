@@ -16,7 +16,6 @@ To open this document at any time run the command `help` or `explore-help`.
 - Learn about [workspaces](workspaces.md)
 - Learn about [language servers](lsp.md)
 - Learn about [treesitter](treesitter.md)
-- Learn about [debugger](debugger.md)
 - Learn about [dashboard](dashboard.md)
 - Learn about [harpoon](harpoon.md)
 - Learn about [markdown editing](markdown.md)

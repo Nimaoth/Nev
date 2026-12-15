@@ -49,7 +49,7 @@ Here is an example of a manifest:
         }
     },
     "permissions": {          // Default permissions. Can be overriden by user who installs the plugin.
-        "filesystem": {
+        "filesystemRead": {
             "disallowAll": false,
             "allow": ["ws0://"],
         },
