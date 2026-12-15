@@ -959,8 +959,8 @@ while i < cmds.len:
     buildNuigiStaticDependencies()
     let ciArgs = " -D:forceLogToFile -D:isCI " &
       ("-D:isCINimbleCached=" & isCINimbleCached).quoteShell
-    buildNev("bin/nev.exe", "-D:enableGui=false -D:enableTerminal=true --app:console" & ciArgs)
-    buildNev("bin/nevg.exe", "-D:enableGui=true -D:enableTerminal=false --app:gui" & ciArgs)
+    buildNev("nev.exe", "-D:enableGui=false -D:enableTerminal=true --app:console" & ciArgs)
+    buildNev("nevg.exe", "-D:enableGui=true -D:enableTerminal=false --app:gui" & ciArgs)
 
   of "build":
     restoreDependencies()
@@ -1084,10 +1084,10 @@ while i < cmds.len:
     echo &"Build release for Linux..."
     let ciArgs = " -D:forceLogToFile -D:isCI " &
       ("-D:isCINimbleCached=" & isCINimbleCached).quoteShell
-    buildNev("bin/nev", "-D:enableGui=false -D:enableTerminal=true --app:console" & ciArgs)
-    buildNev("bin/nevg", "-D:enableGui=true -D:enableTerminal=false --app:gui" & ciArgs)
+    buildNev("nev", "-D:enableGui=false -D:enableTerminal=true --app:console" & ciArgs)
+    buildNev("nevg", "-D:enableGui=true -D:enableTerminal=false --app:gui" & ciArgs)
     buildWasmtime(musl=true)
-    buildNev("bin/nev-musl", "-D:enableGui=false -D:enableTerminal=true --app:console -d:musl" & ciArgs)
+    buildNev("nev-musl", "-D:enableGui=false -D:enableTerminal=true --app:console -d:musl" & ciArgs)
 
   of "debug-linux":
     echo &"Build debug for linux..."
