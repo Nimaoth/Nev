@@ -2320,7 +2320,8 @@ when implModule:
               # Wrapped text fills the bubble so it is laid out at the same width it was measured at.
               let wraps = content.kind == Text and
                 naturalWidth.x + b.nodeStyle(b.currentNode).paddingX * 2 > available
-              if wraps:
+              if wraps or content.kind == Image:
+                # Images size themselves from the parent width, which must be known up front.
                 discard b.width(available)
               else:
                 discard b.fitX()
