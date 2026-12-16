@@ -80,6 +80,104 @@ suite "VS Code theme conversion":
     for name in ["panel2", "panel2-active"]:
       check palette[name & ".background"].getStr == "#1E1D24FF"
 
+  test "view panels use editor group and sidebar border colors":
+    let converted = convertVsCodeTheme(%*{"colors": {
+      "widget.border": "#111111", "editorGroup.border": "#22334480",
+      "panel.border": "#445566", "sideBar.border": "#778899",
+      "panelTitle.activeBorder": "#ABCDEF"
+    }})
+    require converted.error == ""
+    let palette = converted.theme["colors"]
+    for name in ["panel", "panel-active"]:
+      check palette[name & ".border"].getStr == "#22334480"
+    for name in ["panel2", "panel2-active"]:
+      check palette[name & ".border"].getStr == "#778899FF"
+    let fallback = convertVsCodeTheme(%*{"colors": {"panel.border": "#445566"}})
+    require fallback.error == ""
+    for name in ["panel", "panel-active", "panel2", "panel2-active"]:
+      check fallback.theme["colors"][name & ".border"].getStr == "#445566FF"
+
+  test "gruvbox uses readable accent and opaque header and status backgrounds":
+    let path = currentSourcePath().parentDir.parentDir.parentDir / "themes" / "gruvbox-dark-hard.json"
+    let converted = loadVsCodeTheme(path)
+    require converted.error == ""
+    let palette = converted.theme["colors"]
+    let header = colorChannels(palette["header.background"].getStr)
+    check palette["header.background"].getStr == "#3C3836FF"
+    check header[3] == 255
+    check abs(luminance(header) - luminance(colorChannels(palette["panel.background"].getStr))) >= MinHeaderContrast
+    check palette["status-line.background"].getStr == "#1D2021FF"
+    let accent = colorChannels(palette["accent.background"].getStr)
+    for key in ["panel.background", "header.background", "menu.background",
+        "menu-item-selected.background", "menu-item-hover.background"]:
+      check contrast(accent, colorChannels(palette[key].getStr)) >= 4.5
+    check converted.theme.effectiveStyle("text.literal")["foreground"].getStr == "#8ec07c"
+
+  test "accent contrast respects readable colors and adjusts dark, light and transparent colors":
+    for (background, candidate) in [("#202020", "#333333"), ("#eeeeee", "#dddddd"),
+        ("#202020", "#FFFFFF20")]:
+      let converted = convertVsCodeTheme(%*{"colors": {
+        "editor.background": background, "textLink.foreground": candidate,
+        "menu.background": background, "menu.selectionBackground": background
+      }})
+      require converted.error == ""
+      let palette = converted.theme["colors"]
+      let accent = colorChannels(palette["accent.background"].getStr)
+      check accent[3] == 255
+      for key in ["panel.background", "menu-item-selected.background"]:
+        check contrast(accent, colorChannels(palette[key].getStr)) >= 4.5
+    let converted = convertVsCodeTheme(%*{"colors": {
+      "editor.background": "#202020", "textLink.foreground": "#ABCDEF",
+      "focusBorder": "#303030"
+    }})
+    require converted.error == ""
+    check converted.theme["colors"]["accent.background"].getStr == "#ABCDEFFF"
+
+  test "status background is optional and composites transparency":
+    let converted = convertVsCodeTheme(%*{"colors": {
+      "editor.background": "#202020", "sideBarSectionHeader.background": "#00000000",
+      "statusBar.background": "#FFFFFF80"
+    }})
+    require converted.error == ""
+    let palette = converted.theme["colors"]
+    check abs(luminance(colorChannels(palette["header.background"].getStr)) -
+      luminance(colorChannels(palette["panel.background"].getStr))) >= MinHeaderContrast
+    check palette["status-line.background"].getStr == "#909090FF"
+    check not convertVsCodeTheme(%*{}).theme["colors"].hasKey("status-line.background")
+
+  test "headers are distinct on light and dark views and preserve distinct source colors":
+    for (background, header) in [("#101010", "#0000"), ("#eeeeee", "#eeeeee80"),
+        ("#000000", "#000000"), ("#ffffff", "#ffffff")]:
+      let converted = convertVsCodeTheme(%*{"colors": {
+        "editor.background": background, "sideBarSectionHeader.background": header
+      }})
+      require converted.error == ""
+      let palette = converted.theme["colors"]
+      let surface = colorChannels(palette["header.background"].getStr)
+      check surface[3] == 255
+      check abs(luminance(surface) - luminance(colorChannels(palette["panel.background"].getStr))) >= MinHeaderContrast
+    let converted = convertVsCodeTheme(%*{"colors": {
+      "editor.background": "#202020", "sideBarSectionHeader.background": "#606060"
+    }})
+    require converted.error == ""
+    check converted.theme["colors"]["header.background"].getStr == "#606060FF"
+
+  test "indistinct headers use source surfaces or brighten dark themes":
+    let source = convertVsCodeTheme(%*{"colors": {
+      "editor.background": "#202020", "sideBarSectionHeader.background": "#0000",
+      "tab.activeBackground": "#38383880", "list.focusBackground": "#505050"
+    }})
+    require source.error == ""
+    check source.theme["colors"]["header.background"].getStr == "#505050FF"
+    for (typ, background) in [("dark", "#202020"), ("light", "#e0e0e0")]:
+      let fallback = convertVsCodeTheme(%*{"type": typ, "colors": {
+        "editor.background": background, "sideBarSectionHeader.background": "#0000"
+      }})
+      require fallback.error == ""
+      let difference = luminance(colorChannels(fallback.theme["colors"]["header.background"].getStr)) -
+        luminance(colorChannels(background))
+      check (if typ == "dark": difference >= MinHeaderContrast else: difference <= -MinHeaderContrast)
+
   test "opaque text highlights become translucent with the same composited color":
     let converted = convertVsCodeTheme(%*{"colors": {
       "editor.background": "#19181e",

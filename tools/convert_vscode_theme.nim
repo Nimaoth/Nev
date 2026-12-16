@@ -139,17 +139,23 @@ proc translucentOver(value, background: string): string =
   channels[3] = 224
   hexColor(channels)
 
-const MinWindowContrast = 10.0
+const
+  MinWindowContrast = 10.0
+  MinHeaderContrast = 16.0
 
 proc luminance(channels: array[4, int]): float =
   0.2126 * channels[0].float + 0.7152 * channels[1].float + 0.0722 * channels[2].float
 
-proc windowBackground(value, view, secondary: string): string =
-  ## Keeps the source window color when it is visibly distinct from views,
-  ## otherwise moves it away from the view color (darker first).
+proc windowBackground(value, view, secondary: string,
+    minimumContrast = MinWindowContrast, direction = 0): string =
+  ## Keeps a distinct surface color, otherwise moves it away from the view.
   let start = colorChannels(opaqueOver(value, view))
   let viewLuminance = luminance(colorChannels(view))
-  let directions = if luminance(start) > viewLuminance: [false, true] else: [true, false]
+  let directions =
+    if direction > 0: [false, true]
+    elif direction < 0: [true, false]
+    elif luminance(start) > viewLuminance: [false, true]
+    else: [true, false]
   for darker in directions:
     let target = if darker: 0 else: 255
     for step in 0 .. 100:
@@ -157,7 +163,7 @@ proc windowBackground(value, view, secondary: string): string =
       for i in 0 .. 2:
         channels[i] = round(start[i].float + (target - start[i]).float * step.float / 100).int
       result = hexColor(channels)
-      if abs(luminance(channels) - viewLuminance) >= MinWindowContrast and
+      if abs(luminance(channels) - viewLuminance) >= minimumContrast and
           result != view and result != secondary:
         return
   raise newException(ValueError, "Unable to distinguish window and view backgrounds")
@@ -167,6 +173,20 @@ proc sourceColor(colors: JsonNode, keys: string, fallback: string): string =
     if colors.hasKey(key) and colors[key].kind != JNull:
       return hexColor(colorChannels(colors[key].getStr))
   hexColor(colorChannels(fallback))
+
+proc headerBackground(colors: JsonNode, view, secondary: string, light: bool): string =
+  let source = opaqueOver(sourceColor(colors, "sideBarSectionHeader.background", secondary), secondary)
+  let viewLuminance = luminance(colorChannels(view))
+  if abs(luminance(colorChannels(source)) - viewLuminance) >= MinHeaderContrast and source != secondary:
+    return source
+  for key in ["tab.activeBackground", "list.focusBackground", "editorWidget.background", "list.hoverBackground"]:
+    if colors.hasKey(key) and colors[key].kind != JNull:
+      let candidate = opaqueOver(sourceColor(colors, key, view), view)
+      let difference = luminance(colorChannels(candidate)) - viewLuminance
+      if candidate != secondary and (if light: difference <= -MinHeaderContrast
+          else: difference >= MinHeaderContrast):
+        return candidate
+  windowBackground(source, view, secondary, MinHeaderContrast, if light: -1 else: 1)
 
 proc popupSelectionBackground(value, background: string, light: bool): string =
   let start = colorChannels(opaqueOver(value, background))
@@ -181,6 +201,35 @@ proc popupSelectionBackground(value, background: string, light: bool): string =
         return hexColor(channels)
   raise newException(ValueError, "Unable to distinguish popup selection background")
 
+proc contrast(foreground, background: array[4, int]): float =
+  proc relativeLuminance(color: array[4, int]): float =
+    for i, weight in [0.2126, 0.7152, 0.0722]:
+      let channel = color[i].float / 255
+      result += weight * (if channel <= 0.04045: channel / 12.92
+        else: pow((channel + 0.055) / 1.055, 2.4))
+  let a = relativeLuminance(foreground)
+  let b = relativeLuminance(background)
+  (max(a, b) + 0.05) / (min(a, b) + 0.05)
+
+proc readableAccent(value: string, backgrounds: openArray[string]): string =
+  let start = colorChannels(opaqueOver(value, backgrounds[0]))
+  var best = start
+  var bestContrast = 0.0
+  for step in 0 .. 100:
+    for target in [0, 255]:
+      var candidate = start
+      for i in 0 .. 2:
+        candidate[i] = round(start[i].float + (target - start[i]).float * step.float / 100).int
+      var minimum = Inf
+      for background in backgrounds:
+        minimum = min(minimum, contrast(candidate, colorChannels(background)))
+      if minimum >= 4.5:
+        return hexColor(candidate)
+      if minimum > bestContrast:
+        bestContrast = minimum
+        best = candidate
+  hexColor(best)
+
 proc convertPalette(source: JsonNode, light: bool): JsonNode =
   let sourceColors = source{"colors"}
   let colors = if sourceColors == nil: newJObject() else: sourceColors
@@ -192,12 +241,18 @@ proc convertPalette(source: JsonNode, light: bool): JsonNode =
   let window = windowBackground(sourceColor(colors,
     "activityBar.background titleBar.activeBackground sideBar.background", bg), view, secondary)
   let border = sourceColor(colors, "widget.border editorGroup.border contrastBorder", shifted(window, light, 0.16))
-  let accent = sourceColor(colors, "focusBorder textLink.foreground", if light: "#0066BB" else: "#569CD6")
   let muted = sourceColor(colors, "descriptionForeground disabledForeground", fg)
   let input = sourceColor(colors, "input.background", view)
   let hover = sourceColor(colors, "list.hoverBackground toolbar.hoverBackground", shifted(view, light))
   let selected = sourceColor(colors, "list.activeSelectionBackground editor.selectionBackground", shifted(view, light, 0.16))
   let menu = opaqueOver(sourceColor(colors, "menu.background editorSuggestWidget.background", secondary), view)
+  let menuHover = opaqueOver(sourceColor(colors, "list.hoverBackground", shifted(view, light, 0.05)), view)
+  let menuSelected = popupSelectionBackground(sourceColor(colors,
+    "menu.selectionBackground editorSuggestWidget.selectedBackground list.focusBackground", selected), menu, light)
+  let header = headerBackground(colors, view, secondary, light)
+  let accent = readableAccent(sourceColor(colors, "textLink.foreground list.highlightForeground focusBorder",
+    if light: "#0066BB" else: "#569CD6"), [view, header, menu, menuSelected, menuHover,
+    opaqueOver(sourceColor(colors, "list.inactiveSelectionBackground", secondary), view)])
   result = newJObject()
   let output = result
   proc set(keys, value: string) =
@@ -219,8 +274,8 @@ proc convertPalette(source: JsonNode, light: bool): JsonNode =
   # The main area around views is drawn with the title-bar style.
   widget("window-title-bar", window, sourceColor(colors, "titleBar.border", border))
   widget("window-content stage", window, border)
-  widget("panel panel-active", view, border)
-  widget("panel-active", view, sourceColor(colors, "panelTitle.activeBorder", border))
+  widget("panel panel-active", view,
+    sourceColor(colors, "editorGroup.border panel.border", border))
   for (sourceKey, targetKey) in [
       ("editorGutter.background", "line-number.background"),
       ("editorLineNumber.foreground", "line-number-text.foreground"),
@@ -228,7 +283,8 @@ proc convertPalette(source: JsonNode, light: bool): JsonNode =
     if colors.hasKey(sourceKey) and colors[sourceKey].kind != JNull:
       set(targetKey, sourceColor(colors, sourceKey, fg))
   set("whitespace.foreground", shifted(view, light, 0.07))
-  widget("panel2 panel2-active", secondary, border)
+  widget("panel2 panel2-active", secondary,
+    sourceColor(colors, "sideBar.border panel.border", border))
   widget("card", sourceColor(colors, "editorWidget.background", secondary), border)
   widget("button", TRANSPARENT, TRANSPARENT)
   widget("button-hover", shifted(view, light, 0.22), TRANSPARENT)
@@ -251,12 +307,13 @@ proc convertPalette(source: JsonNode, light: bool): JsonNode =
   widget("text-cursor", sourceColor(colors, "editorCursor.foreground", fg))
   widget("menu", menu,
     sourceColor(colors, "menu.border editorSuggestWidget.border", border))
-  widget("menu-item-hover", opaqueOver(sourceColor(colors, "list.hoverBackground", shifted(view, light, 0.05)), view))
-  widget("menu-item-selected", popupSelectionBackground(sourceColor(colors,
-    "menu.selectionBackground editorSuggestWidget.selectedBackground list.focusBackground", selected), menu, light))
+  widget("menu-item-hover", menuHover)
+  widget("menu-item-selected", menuSelected)
   widget("window-title-bar-collapse-hover", hover)
   widget("menu-bar", window, border)
-  widget("header", sourceColor(colors, "sideBarSectionHeader.background", secondary), border)
+  widget("header", header, border)
+  if colors.hasKey("statusBar.background") and colors["statusBar.background"].kind != JNull:
+    set("status-line.background", opaqueOver(sourceColor(colors, "statusBar.background", secondary), secondary))
   widget("header-active", sourceColor(colors, "tab.activeBackground", view), border)
   widget("row", view)
   widget("row-alt", sourceColor(colors, "list.inactiveSelectionBackground", secondary))
