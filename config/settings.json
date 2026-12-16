@@ -2,7 +2,7 @@
     "$schema": "settings.schema.json",
 
     "+ui": {
-        "theme": "app://themes/nev.json",
+        "theme": "app://themes/gruvbox-dark-hard.nev.json",
         "hide-tab-bar-when-single": true,
     },
 
