@@ -151,6 +151,7 @@ when implModule:
           discard nui.fillX().fitY().styleIndex(
             if self.active: UiStyleIndexHeaderActive else: UiStyleIndexHeader)
             .fillBackground().backendPadding(2)
+            .backendBorderWidth(1, 0)
             .textStyleIndex(int(UiStyleIndexHeaderText)).text(section.title)
       if section.renderer in self.sectionRenderers:
         self.sectionRenderers[section.renderer](self, nui, section)
@@ -370,7 +371,7 @@ when implModule:
                 nui.node:
                   discard nui.fit().textStyleIndex(int(UiStyleIndexMutedText)).text("|")
               nui.node:
-                discard nui.fit().textStyleIndex(int(UiStyleIndexLabelText)).text(key)
+                discard nui.fit().textStyleIndex(int(UiStyleIndexSmallText)).text(key)
 
   proc renderRecentFiles(self: DashboardView, nui: var UiBuilder, section: var SectionInfo) {.gcsafe, raises: [].} =
     discard
@@ -434,7 +435,7 @@ when implModule:
                 .textStyleIndex(int(UiStyleIndexDefaultText)).text(session)
             if hasKey:
               nui.node:
-                discard nui.fit().textStyleIndex(int(UiStyleIndexLabelText)).text(keyText)
+                discard nui.fit().textStyleIndex(int(UiStyleIndexSmallText)).text(keyText)
 
   proc renderCurrentSession(self: DashboardView, nui: var UiBuilder, section: var SectionInfo) {.gcsafe, raises: [].} =
     discard
