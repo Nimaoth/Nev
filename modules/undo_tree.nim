@@ -41,6 +41,8 @@ when implModule:
       cachedLen: int
       cachedMaxCol: int
       cachedBranchColors: array[7, Color]
+      cachedDetails: seq[string]
+      cachedCurrent: int32 = -1
       selected*: int
       autoApply*: bool = false
 
@@ -444,7 +446,7 @@ when implModule:
 
   proc renderUndoTreeNui*(self: UndoTreeView, nui: var UiBuilder) {.gcsafe, raises: [].} =
     {.cast(gcsafe).}:
-      let dirty = self.dirty
+      var dirty = self.dirty
       self.resetDirty()
       let layout = getServiceChecked(LayoutService)
       var editor = layout.getActiveEditor()
@@ -488,6 +490,11 @@ when implModule:
                   if historyNode.transaction.id == text.savedVersion:
                     detail.add(" (saved)")
                 lineDetails[lineIndex] = detail
+
+            if tree.current != self.cachedCurrent or lineDetails != self.cachedDetails:
+              dirty = true
+              self.cachedCurrent = tree.current
+              self.cachedDetails = lineDetails
 
       var charWidth = 8.0'f32
       var lineHeight = 18.0'f32
