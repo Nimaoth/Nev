@@ -705,3 +705,55 @@ This means any `definition.*` capture (e.g. `definition.function`, `definition.c
 `definition.method`) will be shown. Narrow or widen this per language using settings
 overrides, e.g. `"lang.python.context-lines.show": "definition\\.(function|class|method)"`.
 
+## Agent Chat Providers
+
+Nev's agent chat talks to coding agents through the [Agent Client Protocol (ACP)](https://agentclientprotocol.com).
+Each provider is an external program that Nev launches and communicates with over stdio.
+
+### Default providers
+
+Nev ships with two providers configured (neither starts automatically):
+
+| ID            | Name     | Command                    |
+|---------------|----------|----------------------------|
+| `copilot-acp` | Copilot  | `copilot --acp --stdio`    |
+| `opencode-acp`| OpenCode | `opencode acp`             |
+
+Install the corresponding CLI and make sure it is on your `PATH` (or use a full path in `command`).
+
+### Configuring providers
+
+Set `agent-chat.acp.providers` in your settings to an object keyed by a unique provider ID.
+Use an existing ID to override a default, or a new ID to add a provider:
+
+```json
+{
+  "agent-chat.acp.providers": {
+    "copilot-acp": {
+      "name": "Copilot",
+      "command": "copilot",
+      "args": ["--acp", "--stdio"],
+      "autoStart": true
+    },
+    "my-agent": {
+      "name": "My Agent",
+      "command": "C:/tools/my-agent.exe",
+      "args": ["--acp"]
+    }
+  }
+}
+```
+
+| Field       | Required | Description                                                           |
+|-------------|----------|-----------------------------------------------------------------------|
+| `name`      | yes      | Display name shown in the UI.                                         |
+| `command`   | yes      | Executable to launch (name on `PATH` or full path).                   |
+| `args`      | no       | Array of command-line arguments. The agent must speak ACP over stdio. |
+| `autoStart` | no       | Start the provider automatically (default `false`).                   |
+
+### Applying changes
+
+Changes are picked up while Nev is running: providers that were added, removed, or whose
+`name`, `command` or `args` changed are re-registered. If the configuration is invalid
+(for example a missing `name` or `command`, or `args` that is not an array of strings), the error is
+written to the log and the previous providers stay in place.
