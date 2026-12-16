@@ -999,6 +999,11 @@ when implModule:
 
   proc appShutdown(self: AppBase): Future[void] {.async: (raises: []).} =
     let app = self.App
+    for task in [app.closeUnusedDocumentsTask, app.showNextPossibleInputsTask,
+                 app.clearInputHistoryTask, app.insertInputTask]:
+      if task != nil:
+        task.deinit()
+
     if app.config.runtime.getEditorPrintStatisticsOnShutdown():
       app.printStatistics()
     app.saveAppState()
