@@ -37,6 +37,7 @@ There is an [Online Demo](https://nimaoth.github.io/Nev/), but keep in mind that
 - [Flexible layout system](docs/docs.md#Layout)
 - [Nice looking markdown](docs/markdown.md)
 - [Undo Trees](docs/undo_tree.md)
+- [AI agent chat via ACP](docs/docs.md#Agent-Chat-Providers) (Copilot, OpenCode, or any ACP agent)
 - And many more features...
 
 ## Supported Platforms
