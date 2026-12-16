@@ -247,14 +247,16 @@ proc selectorPopupCreateUINui*(self: SelectorPopupImpl, nui: var UiBuilder) =
   # NUI-GAP: old selector-local which-key footer (renderCommandKeys with
   # prev/next/accept/close filter) has no NUI equivalent; new shows only the
   # count/"..." status row (see §24).
+  # Multiple popups can be open at once, so the ID must be unique per popup.
+  let popupKey = cast[uint64](cast[pointer](self))
   if self.isInLayout:
-    nui.node("selector-popup"):
+    nui.node(popupKey):
       discard nui.fillX().fillY().styleIndex(UiStyleIndexMenu)
         .fillBackground().backendPadding(4, 1).maskChildren()
       buildPopupContents()
   else:
     nui.withParent(nui.overlays):
-      nui.node("selector-popup"):
+      nui.node(popupKey):
         let insetX = max(0.0'f32, (1.0'f32 - self.scale.x.float32) * 0.5'f32)
         let insetY = max(0.0'f32, (1.0'f32 - self.scale.y.float32) * 0.5'f32)
         let parent = nui.currentParent
