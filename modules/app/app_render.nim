@@ -1,4 +1,4 @@
-import std/[strutils]
+import std/[strutils, tables]
 import vmath, bumpy, chroma
 import misc/[custom_logger, rect_utils, jsonex, util]
 import platform
@@ -215,6 +215,11 @@ proc updateWidgetTreeNui*(self: App, nui: var UiBuilder, frameIndex: int) {.rais
 
     let statusLineMinHeight =
       getServiceChecked(PlatformService).platform.totalLineHeight.float32
+    let statusBackground =
+      if themes.theme != nil and themes.theme.colors.hasKey("status-line.background"):
+        toUiColorNui(themes.theme.colors["status-line.background"])
+      else:
+        nui.themeStyle(UiStyleIndexHeader)[].fillColor
     var statusBarHeight = 0.0'f32
 
     # Stub: create a top-level nuigi container for the new UI.
@@ -231,14 +236,14 @@ proc updateWidgetTreeNui*(self: App, nui: var UiBuilder, frameIndex: int) {.rais
       if statusBottomPad > 0:
         nui.node("nui-status-line-bottom"):
           discard nui.fillX().height(statusBottomPad).fillBackground()
-            .styleIndex(UiStyleIndexHeader).noHover()
+            .styleIndex(UiStyleIndexHeader).backgroundColor(statusBackground).noHover()
           if commandLineActive and
               commandLineLocation == core_settings.CommandLineLocation.StatusLine:
             discard nui.backgroundColor(nui.themeStyle(UiStyleIndexTabBarItemActive)[].fillColor)
       nui.layoutHorizontalReverse("nui-status-line"):
         discard nui.fillX().fitY().minHeight(statusLineMinHeight)
           .fillBackground().styleIndex(UiStyleIndexHeader).backendPaddingX(6).backendPaddingY(1)
-          .backendGap(8).cornerRadius(0)
+          .backendGap(8).cornerRadius(0).backgroundColor(statusBackground)
         if commandLineActive and
             commandLineLocation == core_settings.CommandLineLocation.StatusLine:
           discard nui.backgroundColor(nui.themeStyle(UiStyleIndexTabBarItemActive)[].fillColor)
