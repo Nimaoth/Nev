@@ -950,6 +950,44 @@ suite "Markdown inline layout":
       check backgrounds >= 2
       check codeBlock == 1
 
+  test "code block background follows the theme and falls back after switching":
+    let e = tableFixture("```\ncode\n```")
+    let themed = Theme()
+    themed.colors["markdown-code.background"] = chroma.color(0.1, 0.2, 0.3, 0.8)
+    for external in [false, true]:
+      var b = newBuilder(measureInlineBase)
+      b.measureTextLayout = measureInlineText
+      for syntaxTheme in [themed, Theme()]:
+        b.tableFrame(e, 100, external, syntaxTheme)
+        var found = false
+        for node in b.frame.nodes:
+          if node.debugName == "markdown-code":
+            found = true
+            let expected = if syntaxTheme == themed: rgba(0.1, 0.2, 0.3, 0.8)
+              else: b.themeStyle(UiStyleIndexHeader)[].fillColor
+            check b.nodeStyle(node.unsafeAddr).fillColor == expected
+        check found
+
+  test "inline code uses the code background in prose lists and tables":
+    let e = tableFixture("`prose`\n\n- `list`\n\n| `head` | right |\n| --- | ---: |\n| `left` | `cell` |\n")
+    let themed = Theme()
+    themed.colors["markdown-code.background"] = chroma.color(0.1, 0.2, 0.3, 0.8)
+    for external in [false, true]:
+      for inlineLayout in [false, true]:
+        var b = newBuilder(measureInlineBase)
+        if inlineLayout:
+          b.measureTextLayout = measureInlineText
+        for syntaxTheme in [themed, Theme()]:
+          b.tableFrame(e, 400, external, syntaxTheme)
+          let expected = if syntaxTheme == themed: rgba(0.1, 0.2, 0.3, 0.8)
+            else: b.themeStyle(UiStyleIndexHeader)[].fillColor
+          var count = 0
+          for node in b.frame.nodes:
+            if node.debugName == "markdown-inline-code":
+              inc count
+              check b.nodeStyle(node.unsafeAddr).fillColor == expected
+          check count >= 5
+
   test "editor scroll content applies horizontal padding without changing terminal width":
     let e = tableFixture("Preview")
     let previous = gRenderer

@@ -804,7 +804,14 @@ when implModule:
       parent.flags.incl PostProcessChildren
     b.frame.customCommands[node.commandsIndex - 1][0].size = size
 
-  proc renderRun(b: var UiBuilder, run: Run, scale = 1.0'f32, bold = false) =
+  proc codeBackground(b: UiBuilder, syntaxTheme: Theme): UiColor =
+    if syntaxTheme != nil and syntaxTheme.colors.hasKey("markdown-code.background"):
+      let tint = syntaxTheme.colors["markdown-code.background"]
+      return rgba(tint.r, tint.g, tint.b, tint.a)
+    b.themeStyle(UiStyleIndexHeader)[].fillColor
+
+  proc renderRun(b: var UiBuilder, run: Run, codeBackground: UiColor,
+      scale = 1.0'f32, bold = false) =
     if run.image != nil and run.image.loaded and b.backendType != UiBackendType.Terminal:
       let image = run.image
       image.markVisible()
@@ -830,7 +837,7 @@ when implModule:
         discard b.fontId(mono.fontId).fontSize(mono.fontSize * scale)
         discard b.textColor(b.themeStyle(UiStyleIndexAccent)[].fillColor)
         if b.backendType != UiBackendType.Terminal:
-          discard b.backgroundColor(b.themeStyle(UiStyleIndexHeader)[].fillColor).cornerRadius(4)
+          discard b.backgroundColor(codeBackground).cornerRadius(4)
           b.debugName("markdown-inline-code")
       elif scale != 1.0:
         discard b.fontSize(b.themeTextStyle(UiStyleIndexDefaultText).fontSize * scale)
@@ -850,18 +857,19 @@ when implModule:
             .backgroundColor(b.themeStyle(UiStyleIndexButtonHover)[].fillColor)
       discard b.text(run.text)
 
-  proc renderWords(b: var UiBuilder, words: seq[Word], scale = 1.0'f32, bold = false) =
+  proc renderWords(b: var UiBuilder, words: seq[Word], codeBackground: UiColor,
+      scale = 1.0'f32, bold = false) =
     prof("markdown.renderWords")
     for word in words:
       if word.len == 1:
-        b.renderRun(word[0], scale, bold)
+        b.renderRun(word[0], codeBackground, scale, bold)
       else:
         # Keep the runs of one word together so wrapping only happens between words.
         # Align baselines since runs may use different fonts.
         b.node:
           discard b.fit().flexLayout().flexDirection(FlexDirectionRow).alignItems(FlexAlignBaseline)
           for run in word:
-            b.renderRun(run, scale, bold)
+            b.renderRun(run, codeBackground, scale, bold)
 
   type
     InlineRun = object
@@ -924,7 +932,8 @@ when implModule:
       result.color = b.themeStyle(UiStyleIndexAccent)[].fillColor
       result.colored = true
 
-  proc renderInline(b: var UiBuilder, runs: seq[InlineRun], scale, width: float32): float32 =
+  proc renderInline(b: var UiBuilder, runs: seq[InlineRun], scale, width: float32,
+      codeBackground: UiColor): float32 =
     ## Lays out the runs as one wrapped paragraph in the current node, which must be `width` wide.
     ## Every run is a node covering the whole paragraph whose text starts where the previous run
     ## ended (`firstLineOffset`), so the text backend does all the wrapping. All runs share one
@@ -978,7 +987,7 @@ when implModule:
             b.node:
               b.debugName("markdown-inline-code")
               discard b.position(x0, top + l.float32 * lineHeight).size(x1 - x0, lineHeight)
-                .noHover().backgroundColor(b.themeStyle(UiStyleIndexHeader)[].fillColor).cornerRadius(4)
+                .noHover().backgroundColor(codeBackground).cornerRadius(4)
 
       if (run.flags and FlagLink) != 0:
         # The text node overlaps other runs, so links get one hit node per line below the text.
@@ -1017,7 +1026,7 @@ when implModule:
       x = endX
     return (line + 1).float32 * lineHeight
 
-  proc renderTable(b: var UiBuilder, blk: MdBlock) =
+  proc renderTable(b: var UiBuilder, blk: MdBlock, codeBackground: UiColor) =
     let terminal = b.backendType == UiBackendType.Terminal
     let borderColor = b.themeStyle(UiStyleIndexPanel)[].borderColor
     b.node:
@@ -1068,14 +1077,14 @@ when implModule:
               var height = -1.0'f32
               if blk.alignments[columnIndex] == FlexJustifyStart and b.canLayoutInline(width) and
                   inlineRuns(words, rowIndex == 0, runs) and runs.len > 0:
-                height = b.renderInline(runs, 1.0'f32, width)
+                height = b.renderInline(runs, 1.0'f32, width, codeBackground)
               if height >= 0:
                 discard b.height(height)
               else:
                 discard b.fitY().flexLayout().flexDirection(FlexDirectionRow)
                   .flexWrap(FlexWrap).alignItems(FlexAlignBaseline)
                   .justifyContent(blk.alignments[columnIndex]).backendGap(0, 0)
-                b.renderWords(words, bold = rowIndex == 0)
+                b.renderWords(words, codeBackground, bold = rowIndex == 0)
 
   proc codeLines(text: string, code: MarkdownCode, styles: seq[uint8] = @[]): seq[CellRange] =
     prof("markdown.codeLines")
@@ -1132,6 +1141,7 @@ when implModule:
       b.debugName("markdown-code")
       discard b.fillX().fitY().styleIndex(UiStyleIndexHeader).fillBackground()
         .padding(b.pixelPadding(6.0'f32 / 18.0'f32)).gap(0).maskChildren().snapRect()
+      discard b.backgroundColor(b.codeBackground(syntaxTheme))
       for line in codeLines(text, code, styles):
         let start = content.offsetToPoint(line.first)
         let finish = content.offsetToPoint(line.last)
@@ -1177,6 +1187,7 @@ when implModule:
       syntaxMap: SyntaxMap, syntaxTheme: Theme, styles: seq[uint8]) {.gcsafe, raises: [].} =
     ## Always creates exactly one top-level node, which the geometry cache relies on.
     let info = blk.info
+    let codeBackground = b.codeBackground(syntaxTheme)
     case info.kind
     of RuleBlock:
       b.node:
@@ -1195,7 +1206,7 @@ when implModule:
     of CodeBlock:
       b.renderCode(text, blk.code, syntaxMap, syntaxTheme, styles)
     of TableBlock:
-      b.renderTable(blk)
+      b.renderTable(blk, codeBackground)
     of Paragraph, Heading:
       b.node:
         discard b.fillX().fitY().layout(LayoutVertical).backendGap(0, 0)
@@ -1209,7 +1220,7 @@ when implModule:
           var height = -1.0'f32
           if b.canLayoutInline(width) and inlineRuns(blk.words, info.kind == Heading, runs):
             let scale = if info.kind == Heading: HeadingScales[clamp(info.level, 1, 6) - 1] else: 1.0'f32
-            height = b.renderInline(runs, scale, width)
+            height = b.renderInline(runs, scale, width, codeBackground)
           if height >= 0:
             discard b.height(height)
           else:
@@ -1218,9 +1229,9 @@ when implModule:
             if b.backendType != UiBackendType.Terminal:
               discard b.rowGap(round(b.themeTextStyle(UiStyleIndexDefaultText).fontSize * 0.4'f32))
             if info.kind == Heading:
-              b.renderWords(blk.words, HeadingScales[clamp(info.level, 1, 6) - 1], bold = true)
+              b.renderWords(blk.words, codeBackground, HeadingScales[clamp(info.level, 1, 6) - 1], bold = true)
             else:
-              b.renderWords(blk.words)
+              b.renderWords(blk.words, codeBackground)
             if b.backendType != UiBackendType.Terminal:
               # Flex lines get fractional heights from font metrics, which would offset later blocks.
               discard b.fitY(false).height(ceil(b.currentNode.size.y))
@@ -1253,11 +1264,11 @@ when implModule:
           if contentWidth >= 1.0'f32:
             b.node:
               discard b.position(indent, 0).fit()
-              b.renderRun(marker)
+              b.renderRun(marker, codeBackground)
             var contentHeight = -1.0'f32
             b.node:
               discard b.position(contentX, 0).width(contentWidth)
-              contentHeight = b.renderInline(runs, 1.0'f32, contentWidth)
+              contentHeight = b.renderInline(runs, 1.0'f32, contentWidth, codeBackground)
               if contentHeight >= 0:
                 discard b.height(contentHeight)
             if contentHeight >= 0:
@@ -1268,13 +1279,13 @@ when implModule:
           discard b.fitY().flexLayout().flexDirection(FlexDirectionRow)
           b.node:
             discard b.size(indent, 1)
-          b.renderRun(marker)
+          b.renderRun(marker, codeBackground)
           b.node:
             discard b.fitY().flex(1, 1, 0).flexLayout().flexDirection(FlexDirectionRow)
               .flexWrap(FlexWrap).alignItems(FlexAlignBaseline).backendGap(0, 0)
             if b.backendType != UiBackendType.Terminal:
               discard b.rowGap(b.themeTextStyle(UiStyleIndexDefaultText).fontSize * 0.4'f32)
-            b.renderWords(blk.words)
+            b.renderWords(blk.words, codeBackground)
 
   proc renderBlocks(b: var UiBuilder, blocks: seq[MdBlock], text: string,
       syntaxMap: SyntaxMap, syntaxTheme: Theme, styles: seq[uint8]) {.gcsafe, raises: [].} =
