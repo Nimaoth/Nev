@@ -173,6 +173,31 @@ proc actionOptions(actions: PanelActions): ViewPanelOptions =
     actions.splits.add "horizontal"
 
 suite "View panel header actions":
+  test "view borders use the active or inactive theme color":
+    for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
+      for active in [false, true]:
+        for showHeader in [false, true]:
+          var builder = newBuilder(measurePanelText)
+          builder.backendType = backend
+          builder.themeStyle(UiStyleIndexPanel)[].borderColor = rgba(1.0, 0.0, 0.0, 0.5)
+          builder.themeStyle(UiStyleIndexPanelActive)[].borderColor = rgba(0.0, 1.0, 0.0, 0.75)
+          discard builder.beginUiFrame(800, 600)
+          var root = -1
+          builder.viewPanel("border-panel", active, showHeader):
+            discard
+          do:
+            root = builder.currentNode.parent.int
+          builder.endUiFrame(buildMeshRenderCommands = true)
+          require root >= 0
+          let style = builder.nodeStyle(root)
+          check style.borderColor == (if active: rgba(0.0, 1.0, 0.0, 0.75) else: rgba(1.0, 0.0, 0.0, 0.5))
+          check style.borderWidth == (if backend == UiBackendType.Terminal: 0 else: 1)
+          var rootDraws = 0
+          for command in builder.frameOutput.commands:
+            if command.kind == CmdRawVertices and command.nodeIndex == root.int32:
+              inc rootDraws
+          check rootDraws == (if backend == UiBackendType.Terminal: 1 else: 2)
+
   test "header content masks overflowing children without masking actions":
     for backend in [UiBackendType.Graphical, UiBackendType.Terminal]:
       var builder = newBuilder(measurePanelText)

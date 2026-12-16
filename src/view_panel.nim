@@ -142,6 +142,7 @@ template viewPanel*(builder: var UiBuilder, key: string, active: bool,
       discard builder.fillX().fillBackground().styleIndex(
         if viewPanelActive: UiStyleIndexPanelActive else: UiStyleIndexPanel)
         .backendPadding(viewPanelOptions.padding).backendGap(viewPanelOptions.gap)
+        .backendBorderWidth(1, 0)
         .cornerRadius(viewPanelOptions.cornerRadius)
       if viewPanelOptions.fitContentY:
         discard builder.fitY()
