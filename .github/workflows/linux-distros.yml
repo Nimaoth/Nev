@@ -7,49 +7,84 @@ on:
         description: "Nim version (used for glibc based distros)"
         default: "2.2.6"
         required: false
+      ubuntu-22-04:
+        description: "Ubuntu 22.04 (apt)"
+        type: boolean
+        default: true
+      ubuntu-24-04:
+        description: "Ubuntu 24.04 (apt)"
+        type: boolean
+        default: true
+      debian-12:
+        description: "Debian 12 (apt)"
+        type: boolean
+        default: true
+      fedora:
+        description: "Fedora latest (dnf)"
+        type: boolean
+        default: true
+      almalinux-9:
+        description: "AlmaLinux 9 (dnf, RHEL-like, old glibc)"
+        type: boolean
+        default: true
+      arch:
+        description: "Arch Linux (pacman, rolling)"
+        type: boolean
+        default: true
+      opensuse:
+        description: "openSUSE Tumbleweed (zypper)"
+        type: boolean
+        default: true
+      alpine:
+        description: "Alpine (apk, musl)"
+        type: boolean
+        default: true
+      void:
+        description: "Void Linux (xbps, glibc)"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 jobs:
+  prepare:
+    name: Select distributions
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - name: Build matrix from selected inputs
+        id: select
+        env:
+          SELECTED: ${{ toJSON(inputs) }}
+        run: |
+          all='[
+            {"key":"ubuntu-22-04","name":"Ubuntu 22.04 (apt)","image":"ubuntu:22.04","pm":"apt"},
+            {"key":"ubuntu-24-04","name":"Ubuntu 24.04 (apt)","image":"ubuntu:24.04","pm":"apt"},
+            {"key":"debian-12","name":"Debian 12 (apt)","image":"debian:12","pm":"apt"},
+            {"key":"fedora","name":"Fedora latest (dnf)","image":"fedora:latest","pm":"dnf"},
+            {"key":"almalinux-9","name":"AlmaLinux 9 (dnf, RHEL-like, old glibc)","image":"almalinux:9","pm":"dnf-el"},
+            {"key":"arch","name":"Arch Linux (pacman, rolling)","image":"archlinux:latest","pm":"pacman"},
+            {"key":"opensuse","name":"openSUSE Tumbleweed (zypper)","image":"opensuse/tumbleweed:latest","pm":"zypper"},
+            {"key":"alpine","name":"Alpine (apk, musl)","image":"alpine:latest","pm":"apk"},
+            {"key":"void","name":"Void Linux (xbps, glibc)","image":"ghcr.io/void-linux/void-glibc-full:latest","pm":"xbps"}
+          ]'
+          matrix=$(jq -c --argjson sel "$SELECTED" '{include: [.[] | select($sel[.key] == true)]}' <<< "$all")
+          echo "$matrix"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
   build:
     name: ${{ matrix.name }}
+    needs: prepare
+    if: ${{ fromJSON(needs.prepare.outputs.matrix).include[0] != null }}
     runs-on: ubuntu-latest
     continue-on-error: true
     timeout-minutes: 90
 
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - name: Ubuntu 22.04 (apt)
-            image: ubuntu:22.04
-            pm: apt
-          - name: Ubuntu 24.04 (apt)
-            image: ubuntu:24.04
-            pm: apt
-          - name: Debian 12 (apt)
-            image: debian:12
-            pm: apt
-          - name: Fedora latest (dnf)
-            image: fedora:latest
-            pm: dnf
-          - name: AlmaLinux 9 (dnf, RHEL-like, old glibc)
-            image: almalinux:9
-            pm: dnf-el
-          - name: Arch Linux (pacman, rolling)
-            image: archlinux:latest
-            pm: pacman
-          - name: openSUSE Tumbleweed (zypper)
-            image: opensuse/tumbleweed:latest
-            pm: zypper
-          - name: Alpine (apk, musl)
-            image: alpine:latest
-            pm: apk
-          - name: Void Linux (xbps, glibc)
-            image: ghcr.io/void-linux/void-glibc-full:latest
-            pm: xbps
-
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     container:
       image: ${{ matrix.image }}
       env:
