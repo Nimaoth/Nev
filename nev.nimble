@@ -40,7 +40,7 @@ requires "https://github.com/Nimaoth/zippy#ab4d3d52e966b725cad2468aa0594da5db7fa
 requires "https://github.com/ba0f3/libssh2.nim#a5cf5180cddf864b1bddbb0d35b3b5c499160176"
 requires "https://github.com/ba0f3/ssh2.nim#b45447fa3892024eb5ceb5d1516beba57bd68d05"
 requires "https://github.com/Nimaoth/nimtreesitter#f5bc34a47892dd9bab2d975bcad7e2992dd1f858"
-requires "https://github.com/Nimaoth/nuigi#b487b6eb263b5edfa011b6de0a17d0f07dda8016"
+requires "https://github.com/Nimaoth/nuigi#2ed7f7015c0537e1cb4c2df644ad288ca5d9ec3d"
 
 # Put custom build commands which shouldn't be commited in nev.nimble
 when withDir(thisDir(), fileExists("local-nimble.nim")):
