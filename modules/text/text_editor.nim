@@ -2374,6 +2374,8 @@ proc unstageSelectedAsync*(self: TextDocumentEditor, inclusiveEnd: bool = false)
       rangeOld.b.row = mapping.source.last.uint32
       rangeNew.a.row = mapping.target.first.uint32
       rangeNew.b.row = mapping.target.last.uint32
+      rangeOld.a = min(rangeOld.a, ropeOld.endPoint)
+      rangeOld.b = min(rangeOld.b, ropeOld.endPoint)
 
       var text = Rope.new("")
       for line in mapping.lines:
@@ -2449,6 +2451,12 @@ proc stageSelectedAsync*(self: TextDocumentEditor, inclusiveEnd: bool = false) {
       rangeOld.b.row = mapping.source.last.uint32
       rangeNew.a.row = mapping.target.first.uint32
       rangeNew.b.row = mapping.target.last.uint32
+      # The staged text may lack the trailing newline git's hunks assume, so clamp to the real end
+      let endOld = stagedRope.endPoint
+      rangeOld.a = min(rangeOld.a, endOld)
+      rangeOld.b = min(rangeOld.b, endOld)
+      # Inserting after a last line without a newline needs a separator
+      let insertAfterUnterminatedLine = rangeOld.a == endOld and endOld.column > 0
 
       if rangeNew.a <= selection.last.toPoint and rangeNew.b >= selection.first.toPoint:
         var rangeNewClamped = rangeNew
@@ -2462,7 +2470,11 @@ proc stageSelectedAsync*(self: TextDocumentEditor, inclusiveEnd: bool = false) {
 
         let rangeNewRel = (rangeNewClamped.a - rangeNew.a).toPoint...(rangeNewClamped.b - rangeNew.a).toPoint
         if selection.isEmpty or (selection.first.toPoint <= rangeNew.a and selection.last.toPoint >= rangeNew.b):
-          ropeDiff.edits.add (rangeOld, rangeNew, text.slice(Point))
+          var textFull = Rope.new("")
+          if insertAfterUnterminatedLine:
+            textFull.add "\n"
+          textFull.add text.toRope()
+          ropeDiff.edits.add (rangeOld, rangeNew, textFull.slice(Point))
 
         else:
           let textOld = stagedRope.slice(rangeOld)
@@ -2470,7 +2482,12 @@ proc stageSelectedAsync*(self: TextDocumentEditor, inclusiveEnd: bool = false) {
           let rangeOldRel = diff.newToOld(rangeNewRel)
           let rangeOldClamped = rangeOld.a + rangeOldRel
 
-          ropeDiff.edits.add (rangeOldClamped, rangeNewClamped, text.slice(rangeNewRel))
+          var textClamped = Rope.new("")
+          if rangeOldClamped.a == endOld and endOld.column > 0:
+            textClamped.add "\n"
+          textClamped.add text.slice(rangeNewRel).toRope()
+
+          ropeDiff.edits.add (rangeOldClamped, rangeNewClamped, textClamped.slice(Point))
 
     let new = self.diffDocument.rope.slice(Point).apply(ropeDiff)
     let filename = self.getFileName().extractFilename

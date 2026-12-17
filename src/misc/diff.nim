@@ -474,10 +474,27 @@ proc diffLines*[T](a, b: RopeSlice[T]): seq[LineMapping] =
     bLines.add h
 
   let lineDiff = diff(aLines, bLines)
+  # Hunks are in ascending order, so one cursor can move forward through b without re-seeking from the root
+  var cursor = b.slice(Point).cursor(Point)
+  let endPoint = b.summary.lines
   for op in lineDiff.ops:
+    # Staging and reverting need the new text of each hunk, same as the vcs backends provide
+    var lines = newSeqOfCap[string](op.new.b - op.new.a)
+    for i in op.new.a ..< op.new.b:
+      let first = Point.init(i.uint32, 0)
+      let last = min(Point.init((i + 1).uint32, 0), endPoint)
+      if cursor.position < first:
+        cursor.seekForward(first)
+
+      var line = $cursor.slice(last)
+      if line.len > 0 and line[^1] == '\n':
+        line.setLen(line.len - 1)
+      lines.add line.ensureMove
+
     result.add LineMapping(
       source: (op.old.a, op.old.b),
       target: (op.new.a, op.new.b),
+      lines: lines.ensureMove,
     )
 
 proc oldToNew*[T](diff: RopeDiff[T], pos: T): T =
