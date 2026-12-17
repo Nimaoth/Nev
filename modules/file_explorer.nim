@@ -13,14 +13,7 @@ when implModule:
   import std/[math, strutils]
   import misc/[custom_async, custom_logger, id, myjsonutils]
   import layout/layout, command_service, workspace, vfs, vfs_service, platform, view_panel, config_provider, custom_widgets
-  from nuigi import UiBuilder, UiStyleIndex, UiTextStyleIndex,
-    fillX, fillY, fit, fitY, fillBackground, styleIndex, textStyleIndex,
-    text, padding, gap, layoutVertical, layoutHorizontal,
-    node, wasClicked, wasHovered, size, alignCenter,
-    UiBackendType, svg, themeTextStyle,
-    height, currentNode, UiColor, rgba, position, getTextArrangement,
-    UiTextLayoutOptions, textLayout, withParent, absoluteNodePosPrev,
-    offsets, pivot, finishAnchors, noHover
+  import nuigi
   from nuigi/widgets import tableColumnFill,
     tableColumnFit
   import nuigi/widgets/tree_table
@@ -70,6 +63,9 @@ when implModule:
       rootPath: string
       root: FileExplorerRoot = WorkspaceRoot
       rootFolders: seq[string]
+
+    FileExplorerDragUserData = ref object of UiDragUserData
+      cursor: VirtualFileSystemCursor
 
   var gFileExplorerView: FileExplorerView
 
@@ -380,6 +376,69 @@ when implModule:
         raise newException(ValueError, "File explorer view not initialized")
       gFileExplorerView
 
+  # The VFS has no move operation, so drag and drop only works for entries on the local disk.
+  proc localNativePath(cache: VirtualFileSystemCursorCache, path: string): string =
+    ## Returns the native path of `path`, or "" if it is not on the local disk.
+    let (vfs, relativePath) = cache.vfs.getVFS(path)
+    if vfs != cache.vfs.getVFS("local://").vfs:
+      return ""
+    relativePath.normalizeNativePath
+
+  proc comparableNativePath(path: string): string =
+    result = path
+    when defined(windows):
+      result = result.toLowerAscii
+
+  proc canMoveEntry(dragged, target: VirtualFileSystemCursor): bool =
+    if dragged == nil or target == nil or target.kind != FileKind.Directory:
+      return false
+    # Roots such as `ws0://` are not moved.
+    if dragged.location.parent == nil or dragged.fullPath.endsWith("://"):
+      return false
+    let cache = dragged.cache
+    let source = localNativePath(cache, dragged.fullPath)
+    let sourceParent = localNativePath(cache, dragged.location.parentPath)
+    let targetDir = localNativePath(cache, target.fullPath)
+    if source.len == 0 or sourceParent.len == 0 or targetDir.len == 0:
+      return false
+
+    let sourceKey = comparableNativePath(source)
+    let targetKey = comparableNativePath(targetDir)
+    if targetKey == sourceKey or targetKey.startsWith(sourceKey & "/"):
+      return false
+    if targetKey == comparableNativePath(sourceParent):
+      return false
+    let destination = targetDir / dragged.fieldName
+    return not fileExists(destination) and not dirExists(destination)
+
+  proc moveEntry(dragged, target: VirtualFileSystemCursor): bool =
+    if not canMoveEntry(dragged, target):
+      return false
+    let cache = dragged.cache
+    let source = localNativePath(cache, dragged.fullPath)
+    let destination = localNativePath(cache, target.fullPath) / dragged.fieldName
+    try:
+      if dragged.kind == FileKind.Directory:
+        moveDir(source, destination)
+      else:
+        moveFile(source, destination)
+    except CatchableError as e:
+      log lvlError, "Failed to move '", source, "' to '", destination, "': ", e.msg
+      return false
+    discard cache.requestListing(dragged.location.parentPath, reload = true)
+    discard cache.requestListing(target.fullPath, reload = true)
+    return true
+
+  proc buildFileExplorerDragTooltip(
+      b: var UiBuilder, userData: UiDragUserData, canDrop: bool) {.nimcall, raises: [].} =
+    if userData == nil or not (userData of FileExplorerDragUserData):
+      return
+    let dragged = FileExplorerDragUserData(userData).cursor
+    discard b.fit().fillBackground().styleIndex(UiStyleIndexTooltip)
+      .backendBorderWidth(1, 0).backendPaddingX(6, 1).backendPaddingY(4, 0)
+    discard b.textStyleIndex(int(UiStyleIndexDefaultText)).fit()
+      .text(dragged.fieldName & (if canDrop: " - move here" else: " - cannot move here"))
+
   proc renderFileExplorerRow(
       b: var UiBuilder, cursor: TreeCursor, index: int) {.nimcall, gcsafe, raises: [].} =
     try:
@@ -421,6 +480,21 @@ when implModule:
           else:
             discard b.height(rowHeight).textLayout(layout)
           discard b.text(cursor.fieldName)
+
+          # OS file drops are left to the app's file drop handling, so they are not consumed here.
+          if b.beginDrop() and not b.isExternalDrag():
+            let userData = b.dragData.userData
+            let canDrop = userData != nil and userData of FileExplorerDragUserData and
+              FileExplorerDragUserData(userData).cursor.canMoveEntry(fileCursor)
+            if canDrop:
+              discard b.fillBackground().backgroundColor(b.themeStyle(UiStyleIndexAccent)[].fillColor)
+            if b.endDrop(canDrop) and moveEntry(FileExplorerDragUserData(userData).cursor, fileCursor):
+              discard b.requestTreeTableExpand(cursor)
+
+          let (_, began) = b.beginDrag()
+          if began:
+            b.setDragData(FileExplorerDragUserData(cursor: VirtualFileSystemCursor(fileCursor.clone())))
+            b.setDragUiCallback(buildFileExplorerDragTooltip)
       b.node:
         let childCount = if fileCursor.kind == FileKind.Directory:
           cursor.childCount()
