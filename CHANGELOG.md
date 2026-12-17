@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.6.0](https://github.com/Nimaoth/Nev/compare/v0.5.1...v0.6.0) (2026-06-04)
+## [0.6.0](https://github.com/Nimaoth/Nev/compare/v0.5.1...v0.6.0) (2026-12-17)
 - Complete UI rework
   - Better mouse support
   - File tree
@@ -13,6 +13,11 @@
 - New Git UI with some basic git functionality
 - Memory usage and performance optimizations
 - Follow XDG specification for loading config files. (On linux configs are loaded from `$XDG_CONFIG_HOME/Nev` or `$HOME/.config/Nev`, on windows from `$APPDATA/Nev`)
+- Basic build management and execution in builtin terminal
+- Agents chat interface over ACP
+- Improved git UI
+- Preview image files
+- Basic markdown renderer
 
 ## [0.5.1](https://github.com/Nimaoth/Nev/compare/v0.5.0...v0.5.1) (2026-04-25)
 
