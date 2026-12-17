@@ -10,11 +10,10 @@
 - Floating command line
 - Added memory profiler (not in release builds)
 - Popups can now be popped and put into the main layout
-- New Git UI with some basic git functionality
 - Memory usage and performance optimizations
 - Follow XDG specification for loading config files. (On linux configs are loaded from `$XDG_CONFIG_HOME/Nev` or `$HOME/.config/Nev`, on windows from `$APPDATA/Nev`)
 - Basic build management and execution in builtin terminal
-- Agents chat interface over ACP
+- Agent chat interface over ACP
 - Improved git UI
 - Preview image files
 - Basic markdown renderer

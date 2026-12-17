@@ -51,7 +51,9 @@ There is an [Online Demo](https://nimaoth.github.io/Nev/), but keep in mind that
 
 ## Installation
 
-Download the latest [release](https://github.com/Nimaoth/Nev/releases) or [build from source](docs/building_from_source.md).
+Download the latest [release](https://github.com/Nimaoth/Nev/releases).
+
+To build it yourself run `./build.ps1` or `./build.sh`. [More details here](docs/building_from_source.md), like required tools.
 
 ## Quick Start
 
