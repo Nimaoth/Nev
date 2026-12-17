@@ -607,6 +607,7 @@ proc buildNuigiStaticDependencies() =
     exec "cmake -S " & sdlSource.quoteShell & " -B " &
       (nuigiDir / "build" / "sdl3_static").quoteShell &
       " -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=OFF -DSDL_STATIC=ON" &
+      " -DCMAKE_POSITION_INDEPENDENT_CODE=ON" &
       " -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF" &
       " -DSDL_X11_XSCRNSAVER=OFF -DSDL_X11_XTEST=OFF"
   withDir nuigiDir:
