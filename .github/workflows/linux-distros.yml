@@ -138,7 +138,7 @@ jobs:
 
       - name: Install Rust
         run: |
-          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.81.0
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Tool versions
