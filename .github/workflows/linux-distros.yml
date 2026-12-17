@@ -1,0 +1,157 @@
+name: Build on Linux distributions
+
+on:
+  workflow_dispatch:
+    inputs:
+      nim-version:
+        description: "Nim version (used for glibc based distros)"
+        default: "2.2.6"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 90
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu 22.04 (apt)
+            image: ubuntu:22.04
+            pm: apt
+          - name: Ubuntu 24.04 (apt)
+            image: ubuntu:24.04
+            pm: apt
+          - name: Debian 12 (apt)
+            image: debian:12
+            pm: apt
+          - name: Fedora latest (dnf)
+            image: fedora:latest
+            pm: dnf
+          - name: AlmaLinux 9 (dnf, RHEL-like, old glibc)
+            image: almalinux:9
+            pm: dnf-el
+          - name: Arch Linux (pacman, rolling)
+            image: archlinux:latest
+            pm: pacman
+          - name: openSUSE Tumbleweed (zypper)
+            image: opensuse/tumbleweed:latest
+            pm: zypper
+          - name: Alpine (apk, musl)
+            image: alpine:latest
+            pm: apk
+          - name: Void Linux (xbps, glibc)
+            image: ghcr.io/void-linux/void-glibc-full:latest
+            pm: xbps
+
+    container:
+      image: ${{ matrix.image }}
+
+    defaults:
+      run:
+        shell: sh
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          case "${{ matrix.pm }}" in
+            apt)
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y \
+                build-essential git curl wget xz-utils ca-certificates sudo \
+                cmake clang meson ninja-build pkg-config python3 nodejs \
+                libx11-dev libx11-xcb-dev libxext-dev libxrandr-dev libxcursor-dev \
+                libxfixes-dev libxi-dev libxss-dev libxtst-dev libxkbcommon-dev \
+                libwayland-dev libgl1-mesa-dev libvulkan-dev
+              ;;
+            dnf)
+              dnf install -y \
+                gcc gcc-c++ make git curl wget xz tar which sudo \
+                cmake clang meson ninja-build pkgconf-pkg-config python3 nodejs \
+                libX11-devel libXext-devel libXrandr-devel libXcursor-devel \
+                libXfixes-devel libXi-devel libXScrnSaver-devel libXtst-devel \
+                libxkbcommon-devel wayland-devel mesa-libGL-devel vulkan-loader-devel
+              ;;
+            dnf-el)
+              dnf install -y epel-release
+              dnf install -y --allowerasing \
+                gcc gcc-c++ make git curl wget xz tar which sudo \
+                cmake clang meson ninja-build pkgconf-pkg-config python3 nodejs \
+                libX11-devel libXext-devel libXrandr-devel libXcursor-devel \
+                libXfixes-devel libXi-devel libXScrnSaver-devel libXtst-devel \
+                libxkbcommon-devel wayland-devel mesa-libGL-devel vulkan-loader-devel
+              ;;
+            pacman)
+              pacman -Syu --noconfirm \
+                base-devel git curl wget xz sudo cmake clang meson ninja pkgconf \
+                python nodejs libx11 libxext libxrandr libxcursor libxfixes libxi \
+                libxss libxtst libxkbcommon wayland mesa vulkan-icd-loader
+              ;;
+            zypper)
+              zypper --non-interactive install -y \
+                gcc gcc-c++ make git curl wget xz tar gzip which sudo \
+                cmake clang meson ninja pkg-config python3 nodejs \
+                libX11-devel libXext-devel libXrandr-devel libXcursor-devel \
+                libXfixes-devel libXi-devel libXss-devel libXtst-devel \
+                libxkbcommon-devel wayland-devel Mesa-libGL-devel vulkan-devel
+              ;;
+            apk)
+              apk add --no-cache \
+                build-base git curl wget xz bash sudo cmake clang meson samurai \
+                pkgconf python3 nodejs nim nimble \
+                libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev \
+                libxi-dev libxscrnsaver-dev libxtst-dev libxkbcommon-dev \
+                wayland-dev mesa-dev vulkan-loader-dev
+              ;;
+            xbps)
+              xbps-install -Syu xbps
+              xbps-install -Sy \
+                base-devel git curl wget xz bash sudo cmake clang meson ninja \
+                pkg-config python3 nodejs libX11-devel libXext-devel libXrandr-devel \
+                libXcursor-devel libXfixes-devel libXi-devel libXScrnSaver-devel \
+                libXtst-devel libxkbcommon-devel wayland-devel MesaLib-devel \
+                vulkan-loader-devel
+              ;;
+          esac
+
+      - name: Checkout the repo
+        uses: actions/checkout@v4.1.7
+
+      - name: Install Nim (official binaries)
+        if: matrix.pm != 'apk'
+        run: |
+          curl -fsSL "https://nim-lang.org/download/nim-${{ inputs.nim-version }}-linux_x64.tar.xz" -o /tmp/nim.tar.xz
+          mkdir -p /opt && tar -xJf /tmp/nim.tar.xz -C /opt
+          ln -sf "/opt/nim-${{ inputs.nim-version }}/bin/nim" /usr/local/bin/nim
+          ln -sf "/opt/nim-${{ inputs.nim-version }}/bin/nimble" /usr/local/bin/nimble
+
+      - name: Install Rust
+        run: |
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Tool versions
+        run: |
+          cat /etc/os-release
+          nim --version | head -n 2
+          gcc --version | head -n 1
+          git --version
+
+      - name: Configure git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Install Nim dependency tooling
+        run: |
+          nimble install https://github.com/Nimaoth/nimgen@0.5.4 -y
+          echo "$HOME/.nimble/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        shell: bash
+        run: ./build.sh
