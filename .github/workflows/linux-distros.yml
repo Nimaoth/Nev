@@ -109,7 +109,7 @@ jobs:
             apk)
               apk add --no-cache \
                 build-base git curl wget xz bash sudo cmake clang meson samurai \
-                pkgconf python3 nodejs nim nimble \
+                pkgconf python3 nodejs linux-headers \
                 libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev \
                 libxi-dev libxscrnsaver-dev libxtst-dev libxkbcommon-dev \
                 wayland-dev mesa-dev vulkan-loader-dev
@@ -135,6 +135,19 @@ jobs:
           mkdir -p /opt && tar -xJf /tmp/nim.tar.xz -C /opt
           ln -sf "/opt/nim-${{ inputs.nim-version }}/bin/nim" /usr/local/bin/nim
           ln -sf "/opt/nim-${{ inputs.nim-version }}/bin/nimble" /usr/local/bin/nimble
+
+      - name: Install Nim (build from source, musl)
+        if: matrix.pm == 'apk'
+        run: |
+          curl -fsSL "https://nim-lang.org/download/nim-${{ inputs.nim-version }}.tar.xz" -o /tmp/nim.tar.xz
+          mkdir -p /opt && tar -xJf /tmp/nim.tar.xz -C /opt
+          cd "/opt/nim-${{ inputs.nim-version }}"
+          sh build.sh
+          bin/nim c -d:release koch
+          ./koch boot -d:release
+          ./koch nimble
+          ln -sf "$PWD/bin/nim" /usr/local/bin/nim
+          ln -sf "$PWD/bin/nimble" /usr/local/bin/nimble
 
       - name: Install Rust
         run: |
