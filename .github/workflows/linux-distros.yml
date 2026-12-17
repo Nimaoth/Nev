@@ -52,6 +52,9 @@ jobs:
 
     container:
       image: ${{ matrix.image }}
+      env:
+        # Some images (e.g. openSUSE) define no PATH, which breaks when GITHUB_PATH entries are prepended
+        PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
     defaults:
       run:
@@ -81,6 +84,7 @@ jobs:
               ;;
             dnf-el)
               dnf install -y epel-release
+              /usr/bin/crb enable
               dnf install -y --allowerasing \
                 gcc gcc-c++ make git curl wget xz tar which sudo \
                 cmake clang meson ninja-build pkgconf-pkg-config python3 nodejs \
@@ -154,4 +158,4 @@ jobs:
 
       - name: Build
         shell: bash
-        run: ./build.sh
+        run: bash ./build.sh
