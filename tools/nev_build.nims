@@ -86,7 +86,7 @@ var isCINimbleCached = "0"
 var cmds = newSeq[string]()
 var nuigiDir = getEnv("NUIGI_DIR", "deps" / "nuigi").absolutePath
 var nuigiPinDir = r"C:\dev\nuigi"
-var memoryProfilerDir = getEnv("MEMORY_PROFILER_DIR", r"C:\dev\memory-profiler").absolutePath
+var memoryProfilerDir = getEnv("MEMORY_PROFILER_DIR", r"C:\dev\nprof").absolutePath
 var depsDir = "deps".absolutePath
 var lockFile = "atlas.lock".absolutePath
 var nimCompiler = "nim"
@@ -319,6 +319,88 @@ proc updateNuigiPin() =
     echo "Nuigi pinned to ", commit, " from ", nuigiPinDir
   except CatchableError as e:
     dependencyError("Failed to update nuigi pin: " & e.msg)
+
+proc pinRequirements(text, url, commit: string): string =
+  ## Points every `<url>#<hash>` requirement in `text` to `commit`, abbreviated hashes of the same commit are kept.
+  let prefix = url & "#"
+  var pos = 0
+  while true:
+    let start = text.find(prefix, pos)
+    if start < 0:
+      result.add text[pos .. ^1]
+      break
+    let hashStart = start + prefix.len
+    var hashEnd = hashStart
+    while hashEnd < text.len and text[hashEnd] in {'0'..'9', 'a'..'f', 'A'..'F'}:
+      inc hashEnd
+    let oldHash = text[hashStart ..< hashEnd]
+    result.add text[pos ..< hashStart]
+    result.add(if oldHash.len == 0 or commit.startsWith(oldHash.toLowerAscii): oldHash else: commit)
+    pos = hashEnd
+
+proc pinDependencies() =
+  ## Updates atlas.lock and nev.nimble to the commits currently checked out in the dependencies.
+  let nimbleFile = "nev.nimble"
+  let nimble = readFile(nimbleFile)
+  let lock = readFile(lockFile)
+  var newNimble = nimble
+  var newLock = lock
+  var pinned, unchanged, skipped = 0
+  try:
+    let lockJson = parseJson(lock)
+    if lockJson.kind != JObject or not lockJson.hasKey("items") or lockJson["items"].kind != JObject:
+      dependencyError("Lock file must contain an 'items' object: " & lockFile)
+    for name, item in lockJson["items"].pairs:
+      for field in ["dir", "url", "commit"]:
+        if not item.hasKey(field) or item[field].kind != JString or item[field].getStr.len == 0:
+          dependencyError("Missing or invalid '" & field & "' in lock entry: " & name)
+      let dir = item["dir"].getStr.replace('\\', '/')
+      if not dir.startsWith("$deps/"):
+        dependencyError("Expected a $deps/ directory for " & name & ": " & dir)
+      let path = (depsDir / dir[6..^1]).absolutePath
+      if not dirExists(path / ".git"):
+        echo "[WARN] Skip ", name, ": no Git checkout in ", path
+        inc skipped
+        continue
+
+      let (headOutput, headCode) = gorgeEx("git --no-pager -C " & path.quoteShell & " rev-parse --verify HEAD")
+      let commit = headOutput.strip.toLowerAscii
+      if headCode != 0 or commit.len != 40 or commit.strip(chars = {'0'..'9', 'a'..'f'}).len != 0:
+        echo "[WARN] Skip ", name, ": cannot read HEAD of ", path
+        inc skipped
+        continue
+      let (status, _) = gorgeEx("git --no-pager -C " & path.quoteShell & " status --porcelain --untracked-files=no")
+      if status.strip.len > 0:
+        echo "[WARN] ", name, " has uncommitted changes, they are not part of the pinned commit"
+
+      let oldCommit = item["commit"].getStr.toLowerAscii
+      if commit == oldCommit:
+        inc unchanged
+        continue
+
+      let entryPrefix = "\"" & name & "\": {"
+      let entryStart = newLock.find(entryPrefix)
+      if entryStart < 0 or newLock.find(entryPrefix, entryStart + entryPrefix.len) >= 0:
+        dependencyError("Expected exactly one entry for " & name & " in " & lockFile)
+      let entryEnd = newLock.find('}', entryStart)
+      if entryEnd < 0:
+        dependencyError("Missing terminator for " & name & " entry in " & lockFile)
+      let entry = replaceCommit(newLock[entryStart .. entryEnd], "\"commit\": \"", "\"", commit, "commit of " & name & " in " & lockFile)
+      newLock = newLock[0 ..< entryStart] & entry & newLock[entryEnd + 1 .. ^1]
+
+      let url = item["url"].getStr
+      newLock = pinRequirements(newLock, url, commit)
+      newNimble = pinRequirements(newNimble, url, commit)
+      echo name, ": ", oldCommit[0 ..< 7], " -> ", commit[0 ..< 7]
+      inc pinned
+  except CatchableError as e:
+    dependencyError("Failed to pin dependencies: " & e.msg)
+
+  if newNimble != nimble:
+    writeFile(nimbleFile, newNimble)
+  if newLock != lock:
+    writeFile(lockFile, newLock)
+  echo "Pinned ", pinned, " dependencies (", unchanged, " unchanged, ", skipped, " skipped)"
 
 const installHookPrelude = """
 import std/tables
@@ -897,6 +979,7 @@ for kind, key, val in optParser.getopt():
   build-memory-profiler  Build Nev recording allocations to a .memprof file for the Memory Profiler app.
   wasmtime          Build Wasmtime and copy its DLL into bin (Windows).
   deps              Clone/check out dependencies at the commits in atlas.lock.
+  pin               Pin atlas.lock and nev.nimble to the commits currently checked out in deps.
   --deps-dir:PATH    Dependency destination (default: deps).
   --lock-file:PATH   Dependency lock file (default: atlas.lock).
   --nim:PATH         Nim compiler executable (default: nim on PATH).
@@ -939,6 +1022,9 @@ while i < cmds.len:
 
   of "deps":
     restoreDependencies()
+
+  of "pin":
+    pinDependencies()
 
   of "update-nuigi":
     updateNuigiPin()

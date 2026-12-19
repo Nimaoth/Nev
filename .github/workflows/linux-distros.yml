@@ -201,7 +201,6 @@ jobs:
 
       - name: Install Nim dependency tooling
         run: |
-          nimble install https://github.com/Nimaoth/nimgen@0.5.4 -y
           echo "$HOME/.nimble/bin" >> "$GITHUB_PATH"
 
       - name: Build

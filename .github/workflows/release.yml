@@ -86,8 +86,6 @@ jobs:
       - run: echo "${GITHUB_WORKSPACE}/emsdk/node/22.16.0_64bit/bin" >> $GITHUB_PATH
       - run: echo "${GITHUB_WORKSPACE}/emsdk/upstream/emscripten" >> $GITHUB_PATH
 
-      - run: nimble install https://github.com/Nimaoth/nimgen@0.5.4 -y
-
       # - name: Install Atlas 0.11.0
       #   run: |
       #     nimble install https://github.com/nim-lang/atlas@#b2b0b20feac205c75e5b6eff98a8dd8f0303ab64 -y
@@ -148,8 +146,6 @@ jobs:
       - if: ${{ steps.cache-nimble.outputs.cache-hit != 'true' }}
         name: Install emscripten
         run: ./emsdk/emsdk.ps1 install 4.0.10
-
-      - run: nimble install https://github.com/Nimaoth/nimgen@0.5.4 -y
 
       # - name: Install Atlas 0.11.0
       #   run: |
