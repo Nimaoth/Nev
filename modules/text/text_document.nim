@@ -847,13 +847,17 @@ proc textDocumentDeinit(self: Document) =
 
 proc addFileVcsAsync*(self: TextDocument, prompt: bool = true) {.async.}
 
+proc promptFilename(self: TextDocument): Future[bool] {.async.}
+
 proc saveAsync*(self: TextDocument) {.async.} =
   try:
     log lvlInfo, &"[save] '{self.filename}'"
 
-    if self.filename.len == 0:
-      log lvlError, &"save: Missing filename"
-      return
+    if self.filename.len == 0 or self.vfs.getFileKind(self.filename).await == FileKind.Directory.some:
+      if not await self.promptFilename():
+        return
+      if not self.isInitialized:
+        return
 
     if self.staged:
       return
@@ -906,10 +910,6 @@ proc saveAsync*(self: TextDocument) {.async.} =
 proc textDocumentSave(self: Document, filename: string = ""): Future[void] {.async: (raises: []).} =
   let self = self.TextDocument
   self.filename = if filename.len > 0: self.vfs.normalize(filename) else: self.filename
-
-  if self.filename.len == 0:
-    log lvlError, &"save: Missing filename"
-    return
 
   if self.staged:
     return
@@ -1903,6 +1903,20 @@ proc trimTrailingWhitespace*(self: TextDocument) =
 func isInitialized*(self: TextDocument): bool = self.isInitialized
 
 import layout/layout
+
+proc promptFilename(self: TextDocument): Future[bool] {.async.} =
+  let layoutService = self.services.getServiceChecked(LayoutService)
+  let dir = self.filename
+  let text = await layoutService.promptString("Save as")
+  if not self.isInitialized:
+    return false
+  if text.isNone or text.get.len == 0:
+    return false
+
+  let name = text.get
+  let isAbsolute = name.isAbsolute or name.contains("://") or name.startsWith("@")
+  self.filename = if dir.len > 0 and not isAbsolute: self.vfs.normalize(dir & "/" & name) else: self.vfs.normalize(name)
+  return true
 
 proc addFileVcsAsync*(self: TextDocument, prompt: bool = true) {.async.} =
   let path = self.localizedPath
