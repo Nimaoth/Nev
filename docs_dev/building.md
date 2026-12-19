@@ -97,7 +97,7 @@ nim .\tools\nev_build.nims deps
 
 New or updated checkouts run their Nimble `before install` and `after install`
 hooks after checkout restoration. Hook commands and their prerequisites (such as
-`nimgen`) must be on `PATH`. Hook detection recognizes those declarations in a
+`git`) must be on `PATH`. Hook detection recognizes those declarations in a
 checkout's root Nimble file; it does not parse Nim syntax. Hook failures stop the
 restore and are retried next time. Dirty checkouts are rejected if they need to
 change commits. The command does not resolve versions, rewrite the lock file,
