@@ -8,20 +8,20 @@ when defined(nimony):
   echo "Skipping file explorer SVG tests: Pixie requires Nim."
 else:
   import file_explorer {.all.}
-  import std/[importutils, tables, unittest]
-  from vfs import FileKind
-  from workspace import Workspace
+  import std/[importutils, options, unittest]
+  from vfs import FileKind, newVFS
+  from workspace import Workspace, WorkspaceFileItem
+  import misc/[item_tree, custom_async, event]
+  import tree_view, file_icons
   import nuigi
   import nuigi/core/[array_view, vecmath]
   import nuigi/widgets
   import nuigi/widgets/tree_table
   import pixie/fileformats/svg as pixieSvg
 
-  privateAccess(VirtualFileSystemCursor)
-  privateAccess(VirtualFileSystemCursorCache)
-  privateAccess(VirtualFileSystemCursorLocation)
-  privateAccess(VirtualFileSystemEntry)
   privateAccess(FileExplorerView)
+
+  type Item = WorkspaceFileItem
 
   proc measureExplorerText(text: openArray[char], fontId: UiFontId,
       fontSize, maxWidth: float32, textFlags: UiTextFlags): UiTextArrangement
@@ -52,142 +52,103 @@ else:
     UiSvgImage(imageId: UiImageId(93), uv1: vecmath.vec2(1, 1))
 
   proc renderExplorerRow(builder: var UiBuilder, name: string, kind: FileKind) =
-    let cursor = VirtualFileSystemCursor(cache: VirtualFileSystemCursorCache(
-      listings: initTable[string, seq[VirtualFileSystemEntry]]()))
-    cursor.cache.listings["sample"] = @[]
-    cursor.applyLocation(VirtualFileSystemCursorLocation(
-      fullPath: "sample", fieldName: name, kind: kind))
     builder.node:
       discard builder.size(300, 24)
-      renderFileExplorerRow(builder, cursor, 0)
+      renderFileExplorerRow(builder, nil, WorkspaceRoot,
+        Item(name: name, path: name, isDirectory: kind == FileKind.Directory), TreeViewRow())
+
+  proc folderTree(names: openArray[string]): ItemTree[Item] =
+    var builder = TreeBuilder[Item]()
+    for name in names:
+      builder.add Item(name: name, path: "C:/" & name, isDirectory: true)
+    builder.build()
+
+  proc settle(tree: TreeView[Item]) =
+    var tries = 0
+    while tree.isFiltering and tries < 3000:
+      waitFor sleepAsync(1.milliseconds)
+      inc tries
+    check not tree.isFiltering
+
+  proc explorerFrame(builder: var UiBuilder, tree: TreeView[Item]) =
+    discard builder.beginUiFrame(600, 300)
+    builder.layoutVertical("file-explorer-tree"):
+      discard builder.fillX().fillY()
+      builder.build(tree)
+    builder.endUiFrame()
+
+  proc textCount(builder: UiBuilder, text: string): int =
+    for index in 0 ..< builder.frame.nodes.len:
+      if builder.nodeText(index).text == text.uiString:
+        inc result
 
   suite "File explorer":
-    test "all workspace folders are top-level siblings with distinct mount paths":
-      let view = FileExplorerView(workspace: Workspace(
-        path: "C:\\projects\\same",
-        additionalPaths: @["C:\\libraries\\same", "C:\\tools\\other\\"]))
-      view.resetCursor()
-      let root = view.cursor
-      check root.childCount() == 3
-      let child = VirtualFileSystemCursor(root.clone())
-      require child.enterChild()
-      check child.fieldName == "same"
-      check child.fullPath == "ws0://"
-      require child.moveNext()
-      check child.fieldName == "same"
-      check child.fullPath == "ws1://"
-      let second = child.clone()
-      require child.moveNext()
-      check child.fieldName == "other"
-      check child.fullPath == "ws2://"
-      check not child.moveNext()
-      require child.movePrev()
-      check child.fullPath == "ws1://"
-      require child.exitChild()
-      check child.fullPath == root.fullPath
-      let resolved = VirtualFileSystemCursor(root.resolveChild(second))
-      require resolved != nil
-      check resolved.fullPath == "ws1://"
-      root.cache.listings["ws1://"] = @[
-        VirtualFileSystemEntry(name: "main.nim", kind: FileKind.File)]
-      require resolved.enterChild()
-      check resolved.fullPath == "ws1://main.nim"
-      require resolved.exitChild()
-      check resolved.fullPath == "ws1://"
-      require resolved.exitChild()
-      check resolved.fullPath == root.fullPath
+    teardown:
+      var tries = 0
+      while searchesInFlight() > 0 and tries < 3000:
+        waitFor sleepAsync(1.milliseconds)
+        inc tries
 
-    test "root switching and refresh reflect workspace additions and removals":
-      let workspace = Workspace(path: "C:\\project", additionalPaths: @["C:\\library"])
-      let view = FileExplorerView(workspace: workspace)
-      view.resetCursor()
-      let workspaceRoot = view.cursor.fullPath
-      view.selectRoot(VirtualFileSystemRoot)
-      check view.cursor.fullPath == ""
-      check view.cursor.fieldName == "Virtual File System"
-      view.selectRoot(WorkspaceRoot)
-      check view.cursor.fullPath == workspaceRoot
-      check view.cursor.childCount() == 2
-      workspace.additionalPaths.add "C:\\tools"
-      check view.rootFolders != view.workspaceFolderPaths()
-      view.resetCursor()
-      check view.cursor.childCount() == 3
-      workspace.path = "C:\\library"
-      workspace.additionalPaths = @["C:\\tools"]
-      view.resetCursor()
-      let child = VirtualFileSystemCursor(view.cursor.clone())
-      require child.enterChild()
-      check child.fieldName == "library"
-      check child.fullPath == "ws0://"
-      require child.moveNext()
-      check child.fieldName == "tools"
-      check child.fullPath == "ws1://"
-      check not child.moveNext()
-      let empty = FileExplorerView()
-      empty.resetCursor()
-      check empty.cursor.childCount() == 0
-
-    test "workspace mode renders every folder without a synthetic root row":
-      let view = FileExplorerView(workspace: Workspace(
-        path: "C:\\project", additionalPaths: @["C:\\library"]))
-      view.resetCursor()
-      var requests: IconRequests
+    test "all workspace folders are top-level rows without a synthetic root row":
+      let workspace = Workspace(path: "C:/project", additionalPaths: @["C:/library", "C:/other"],
+        fileTree: some(folderTree(["project", "library", "other"])))
+      let view = newFileExplorerView(workspace, newVFS())
+      defer: view.closeFileExplorer()
+      let tree = view.trees[WorkspaceRoot]
+      tree.settle()
       var builder = newBuilder(measureExplorerText)
-      builder.rasterizeSvgFn = explorerSvg
-      builder.svgUserData = requests.addr
-      for mode in [WorkspaceRoot, VirtualFileSystemRoot, WorkspaceRoot]:
-        view.selectRoot(mode)
-        if mode == WorkspaceRoot:
-          view.cursor.cache.listings["ws0://"] = @[]
-          view.cursor.cache.listings["ws1://"] = @[]
-        else:
-          view.cursor.cache.listings[""] = @[]
-        discard builder.beginUiFrame(600, 300)
-        builder.layoutVertical("file-explorer-tree-" & $view.cursorVersion):
-          discard builder.fillX().fillY()
-          var options = defaultTreeTableOptions()
-          options.columns = @[tableColumnFill(), tableColumnFit()]
-          options.expandCollapseButtons = false
-          options.hideRoot = mode == WorkspaceRoot
-          builder.treeTable(view.cursor, options, renderFileExplorerRow)
-        builder.endUiFrame()
-        var folders, roots = 0
-        for index in 0 ..< builder.frame.nodes.len:
-          let text = builder.nodeText(index).text
-          if text == "project".uiString or text == "library".uiString:
-            inc folders
-          elif text == "Virtual File System".uiString:
-            inc roots
-          check text != "Workspaces".uiString
-        check folders == (if mode == WorkspaceRoot: 2 else: 0)
-        check roots == (if mode == VirtualFileSystemRoot: 1 else: 0)
+      builder.explorerFrame(tree)
+      check builder.textCount("project") == 1
+      check builder.textCount("library") == 1
+      check builder.textCount("other") == 1
+      check builder.textCount("Workspaces") == 0
+      check builder.textCount("Virtual File System") == 0
+
+    test "root switching and a new scan reflect workspace additions and removals":
+      let workspace = Workspace(path: "C:/project", additionalPaths: @["C:/library"])
+      let view = newFileExplorerView(workspace, newVFS())
+      defer: view.closeFileExplorer()
+      check view.root == WorkspaceRoot
+      check workspace.fileTree.isNone # scanning
+      view.trees[WorkspaceRoot].settle()
+      check view.trees[WorkspaceRoot].view.len == 0
+
+      workspace.fileTree = some(folderTree(["project", "library"]))
+      workspace.onCachedFilesUpdated.invoke()
+      view.trees[WorkspaceRoot].settle()
+      check view.trees[WorkspaceRoot].view.len == 2
+
+      view.selectRoot(VirtualFileSystemRoot)
+      check view.root == VirtualFileSystemRoot
+      check not view.vfsTree.isNil
+      view.trees[VirtualFileSystemRoot].settle()
+      view.selectRoot(WorkspaceRoot)
+      check view.root == WorkspaceRoot
+
+      workspace.fileTree = some(folderTree(["library", "tools", "extra"]))
+      workspace.onCachedFilesUpdated.invoke()
+      view.trees[WorkspaceRoot].settle()
+      check view.trees[WorkspaceRoot].view.len == 3
 
     test "extensions are case insensitive, directories and unknown files have fallbacks":
-      check fileExplorerIcon("MAIN.NIM", FileKind.File) ==
-        fileExplorerIcon("main.nim", FileKind.File)
-      check fileExplorerIcon("main.tsx", FileKind.File) ==
-        fileExplorerIcon("main.ts", FileKind.File)
-      check fileExplorerIcon("main.nim", FileKind.File) !=
-        fileExplorerIcon("photo.png", FileKind.File)
-      check fileExplorerIcon("README", FileKind.File) ==
-        fileExplorerIcon("unknown.xyz", FileKind.File)
-      check fileExplorerIcon("folder.py", FileKind.Directory) ==
-        fileExplorerIcon("folder", FileKind.Directory)
-      check fileExplorerIcon("folder.py", FileKind.Directory) !=
-        fileExplorerIcon("folder.py", FileKind.File)
+      check fileIcon("MAIN.NIM", false) == fileIcon("main.nim", false)
+      check fileIcon("main.tsx", false) == fileIcon("main.ts", false)
+      check fileIcon("main.nim", false) != fileIcon("photo.png", false)
+      check fileIcon("README", false) == fileIcon("unknown.xyz", false)
+      check fileIcon("folder.py", true) == fileIcon("folder", true)
+      check fileIcon("folder.py", true) != fileIcon("folder.py", false)
 
     test "every built-in icon rasterizes visible pixels with Pixie at explorer size":
       for name in ["main.nim", "main.py", "main.js", "main.ts", "main.cpp",
           "index.html", "style.css", "config.json", "config.toml", "README.md", "notes.txt",
           "image.svg", "audio.wav", "video.mp4", "archive.tar.gz", "unknown"]:
-        let source = fileExplorerIcon(name, FileKind.File)
+        let source = fileIcon(name, false)
         let image = pixieSvg.newImage(pixieSvg.parseSvg(source, 14, 14))
         var visible = false
         for pixel in image.data:
           visible = visible or pixel.a > 0
         check visible
-      let folder = pixieSvg.newImage(pixieSvg.parseSvg(
-        fileExplorerIcon("folder", FileKind.Directory), 14, 14))
+      let folder = pixieSvg.newImage(pixieSvg.parseSvg(fileIcon("folder", true), 14, 14))
       var visible = false
       for pixel in folder.data:
         visible = visible or pixel.a > 0
@@ -204,9 +165,9 @@ else:
       builder.renderExplorerRow("folder.py", FileKind.Directory)
       builder.endUiFrame()
       check requests.sources == @[
-        fileExplorerIcon("main.nim", FileKind.File),
-        fileExplorerIcon("photo.png", FileKind.File),
-        fileExplorerIcon("folder.py", FileKind.Directory)]
+        fileIcon("main.nim", false),
+        fileIcon("photo.png", false),
+        fileIcon("folder.py", true)]
       check requests.sizes == @[(14, 14), (14, 14), (14, 14)]
       var names = 0
       var draws = 0
@@ -255,19 +216,14 @@ else:
       var builder = newBuilder(measureFractionalExplorerText)
       builder.rasterizeSvgFn = explorerSvg
       builder.svgUserData = requests.addr
-      let cursor = VirtualFileSystemCursor(cache: VirtualFileSystemCursorCache(
-        listings: initTable[string, seq[VirtualFileSystemEntry]]()))
-      cursor.cache.listings["sample"] = @[]
-      cursor.applyLocation(VirtualFileSystemCursorLocation(
-        fullPath: "sample", fieldName: "main.nim", kind: FileKind.File))
-      discard builder.beginUiFrame(600, 300)
-      builder.node:
-        discard builder.fillX().fillY()
-        var options = defaultTreeTableOptions()
-        options.columns = @[tableColumnFill(), tableColumnFit()]
-        options.expandCollapseButtons = false
-        builder.treeTable(cursor, options, renderFileExplorerRow)
-      builder.endUiFrame()
+      var files = TreeBuilder[Item]()
+      files.add Item(name: "main.nim", path: "C:/main.nim")
+      let workspace = Workspace(path: "C:/", fileTree: some(files.build()))
+      let view = newFileExplorerView(workspace, newVFS())
+      defer: view.closeFileExplorer()
+      let tree = view.trees[WorkspaceRoot]
+      tree.settle()
+      builder.explorerFrame(tree)
       var rows = 0
       for index in 0 ..< builder.frame.nodes.len:
         if builder.nodeText(index).text == "main.nim".uiString:

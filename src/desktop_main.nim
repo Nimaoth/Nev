@@ -267,6 +267,7 @@ when enableGui:
 import malebolgia # required for dll exported global vars
 import view # required for dll exported global vars
 import vcs # required for dll exported global vars
+import misc/item_tree_gate # required for dll exported global vars
 import service
 import config_provider
 import config_component # todo: make these modules
