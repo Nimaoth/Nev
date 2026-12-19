@@ -1,6 +1,6 @@
 #use vfs_service theme
 import std/[options, sequtils, os, json]
-import misc/[custom_async, id, util, custom_regex, event]
+import misc/[custom_async, id, util, custom_regex, event, item_tree]
 import vfs, vfs_service, service
 import finder
 
@@ -25,6 +25,11 @@ type
     column*: int
     text*: string
 
+  WorkspaceFileItem* = object
+    name*: string
+    path*: string
+    isDirectory*: bool
+
   Workspace* = ref object of DynamicService
     name*: string
     path*: string
@@ -32,6 +37,7 @@ type
     id*: Id
     ignore*: Globs
     cachedFiles*: Option[ItemList]
+    fileTree*: Option[ItemTree[WorkspaceFileItem]]
 
     onCachedFilesUpdated*: Event[void]
     onWorkspaceFolderAdded*: Event[string]
@@ -86,7 +92,7 @@ proc getWorkspacePath*(self: Workspace): string =
 
 # Implementation
 when implModule:
-  import std/[unicode]
+  import std/[unicode, algorithm, strutils]
   import malebolgia
   import misc/[timer, async_process, static_array, custom_logger]
   import compilation_config, event_service, platform
@@ -278,8 +284,48 @@ when implModule:
       c.collectFiles(files, startIndex)
       startIndex += c.totalFiles
 
+  func lastPathSegment(path: string): string =
+    let i = path.rfind({'/', '\\'})
+    if i >= 0: path[i + 1..^1] else: path
+
+  proc buildDirectoryTree(dir: Directory): ItemTree[WorkspaceFileItem] =
+    ## Items of `dir`: sub directories first (each owning its subtree), then files, both sorted by name.
+    ## Returns a nil tree if `dir` is empty.
+    if dir.children.len == 0 and dir.files.len == 0:
+      return
+
+    var childNames = newSeq[tuple[name: string, index: int]](dir.children.len)
+    for i, c in dir.children:
+      childNames[i] = (c.path.lastPathSegment, i)
+    childNames.sort(proc(a, b: tuple[name: string, index: int]): int = cmp(a.name, b.name))
+
+    var builder = TreeBuilder[WorkspaceFileItem]()
+    for (name, i) in childNames:
+      let index = builder.add WorkspaceFileItem(name: name, path: dir.children[i].path, isDirectory: true)
+      let subTree = dir.children[i].buildDirectoryTree()
+      if not subTree.isNil:
+        builder.addChild(index, subTree)
+
+    for fileName in dir.files.sorted(cmp[string]):
+      builder.add WorkspaceFileItem(name: fileName, path: dir.path & "/" & fileName)
+
+    return builder.build()
+
+  proc buildWorkspaceTree*(roots: openArray[Directory]): ItemTree[WorkspaceFileItem] =
+    ## One tree for all workspace folders, the root items being the folders themselves.
+    var builder = TreeBuilder[WorkspaceFileItem]()
+    for root in roots:
+      var name = root.path.lastPathSegment
+      if name == "":
+        name = root.path
+      let index = builder.add WorkspaceFileItem(name: name, path: root.path, isDirectory: true)
+      let subTree = root.buildDirectoryTree()
+      if not subTree.isNil:
+        builder.addChild(index, subTree)
+    return builder.build()
+
   proc collectFilesThread(args: tuple[roots: seq[string], ignore: Globs]):
-      tuple[files: ItemList, time: float] =
+      tuple[files: ItemList, tree: ItemTree[WorkspaceFileItem], time: float] =
     prof("collectFilesThread")
     try:
       let t = startTimer()
@@ -302,6 +348,7 @@ when implModule:
         startIndex += d.totalFiles
 
       result.files = newItemList(files.ensureMove)
+      result.tree = buildWorkspaceTree(dirs)
       result.time = t.elapsed.ms
     except:
       discard
@@ -320,6 +367,7 @@ when implModule:
       log lvlInfo, fmt"[recomputeFileCacheAsync] Found {res.files.len} files in {res.time}ms"
 
       self.cachedFiles = res.files.some
+      self.fileTree = res.tree.some
       self.onCachedFilesUpdated.invoke()
     except CancelledError:
       discard

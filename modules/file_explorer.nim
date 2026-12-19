@@ -2,385 +2,123 @@
 import std/[algorithm, json, os, sets, tables]
 import service, view
 import component
-import nuigi/debug/profiler
 
 export component
 
 const currentSourcePath2 = currentSourcePath()
 include module_base
 
+## File explorer built on `TreeView[WorkspaceFileItem]`.
+##
+## - The workspaces root displays `workspace.fileTree` itself (shared, fully scanned, searchable without
+##   expanding anything) and follows rescans through `onCachedFilesUpdated`.
+## - The virtual file system root owns an `ItemTree` which starts with the top level listing. Directories
+##   are listed when they are expanded (`TreeView.onExpansionChanged`) and the listing is put into the tree in
+##   place with `setChild`, always through `requestTreeMutation` and addressed by key path, because the tree
+##   may have changed by the time the listing arrives. A listed directory which is one of the workspace folders
+##   uses the subtree of `workspace.fileTree` instead (shared, not copied) and is spliced again after a rescan.
+## - Collapsing only hides rows, loaded subtrees stay in the tree and stay searchable.
+
 when implModule:
-  import std/[math, strutils]
-  import misc/[custom_async, custom_logger, id, myjsonutils]
-  import layout/layout, command_service, workspace, vfs, vfs_service, platform, view_panel, config_provider, custom_widgets
+  import std/[math, strutils, options]
+  import misc/[custom_async, custom_logger, id, myjsonutils, event, item_tree, item_tree_filter]
+  import layout/layout, command_service, workspace, vfs, vfs_service, platform, view_panel, config_provider, custom_widgets, document
   import nuigi
   from nuigi/widgets import tableColumnFill,
     tableColumnFit
   import nuigi/widgets/tree_table
   import file_icons
-  import session, tree_table_session
+  import session, tree_table_session, tree_view
+  import input_handler/input_handler
 
   logCategory "file-explorer"
 
   const
     ExplorerRefreshIcon = smallIconSvg("M3 12 A9 9 0 0 1 18.7 5.7 L21 8 M21 3 V8 H16 M21 12 A9 9 0 0 1 5.3 18.3 L3 16 M3 21 V16 H8")
     ExplorerVfsIcon = smallIconSvg("M12 3 A9 9 0 1 0 12 21 A9 9 0 1 0 12 3 M3 12 H21 M12 3 C7 7 7 17 12 21 M12 3 C17 7 17 17 12 21")
+    ExplorerLocateIcon = smallIconSvg("M12 8 A4 4 0 1 0 12 16 A4 4 0 1 0 12 8 M12 2 V6 M12 18 V22 M2 12 H6 M18 12 H22")
+    FieldName = 0 ## Match field of the file name
 
   type
     FileExplorerRoot = enum
       VirtualFileSystemRoot
       WorkspaceRoot
 
-    VirtualFileSystemEntry = object
-      name: string
-      kind: FileKind
-      fullPath: string
-
-    VirtualFileSystemCursorCache = ref object
-      vfs: VFS
-      listings: Table[string, seq[VirtualFileSystemEntry]]
-      loading: HashSet[string]
-      onChanged: proc() {.gcsafe, raises: [].}
-
-    VirtualFileSystemCursorLocation = ref object
-      parent: VirtualFileSystemCursorLocation
-      fullPath: string
-      parentPath: string
-      fieldName: string
-      path: seq[int]
-      index: int
-      kind: FileKind
-
-    VirtualFileSystemCursor = ref object of TreeCursor
-      cache: VirtualFileSystemCursorCache
-      location: VirtualFileSystemCursorLocation
-
     FileExplorerView* = ref object of View
       workspace: Workspace
       vfs: VFS
-      cursor: VirtualFileSystemCursor
-      treeStates: array[FileExplorerRoot, TreeTable]
-      rootPath: string
+      trees: array[FileExplorerRoot, TreeView[WorkspaceFileItem]]
+      vfsTree: ItemTree[WorkspaceFileItem] # Owned by the explorer, nil until the VFS root was shown once
+      vfsRootPending: bool
+      # Key paths (joined with `KeySeparator`) of directories of `vfsTree`
+      loaded: HashSet[string] ## Listed or spliced, never listed again just because they are expanded
+      spliced: HashSet[string] ## Subtree is shared with `workspace.fileTree`
+      pending: HashSet[string] ## Listing in flight
+      failed: HashSet[string] ## Listing failed, retried on refresh
       root: FileExplorerRoot = WorkspaceRoot
-      rootFolders: seq[string]
+      scanListener: Id
+      pendingRevealPath: string ## File which gets expanded and scrolled into view as soon as the tree is ready
 
     FileExplorerDragUserData = ref object of UiDragUserData
-      cursor: VirtualFileSystemCursor
+      item: WorkspaceFileItem
+      keyPath: seq[string]
+      isRoot: bool ## Top level entries (workspace folders, VFS mounts) are not moved.
 
   var gFileExplorerView: FileExplorerView
 
-  func fullPath(cursor: VirtualFileSystemCursor): string {.inline.} =
-    cursor.location.fullPath
+  proc fileItemKey(item: WorkspaceFileItem): string = item.name
 
-  func kind(cursor: VirtualFileSystemCursor): FileKind {.inline.} =
-    cursor.location.kind
+  proc fileItemCanExpand(item: WorkspaceFileItem): bool = item.isDirectory
 
-  proc pathWithIndex(path: seq[int], index: int): seq[int] =
-    result = newSeqOfCap[int](path.len + 1)
-    result.add(path)
-    result.add(index)
+  proc joinKey(keyPath: openArray[string]): string = keyPath.join($KeySeparator)
 
-  proc applyLocation(
-      cursor: VirtualFileSystemCursor,
-      location: VirtualFileSystemCursorLocation) =
-    cursor.location = location
-    cursor.fieldName = location.fieldName
-    cursor.path = location.path
-    cursor.index = location.index
+  proc splitKey(key: string): seq[string] = key.split(KeySeparator)
 
-  proc cursorAt(
-      cursor: VirtualFileSystemCursor,
-      location: VirtualFileSystemCursorLocation): VirtualFileSystemCursor =
-    result = VirtualFileSystemCursor(cache: cursor.cache)
-    result.applyLocation(location)
+  proc listingItems(parentPath: string, listing: vfs.DirectoryListing): seq[WorkspaceFileItem] =
+    ## Directories first, then files, both sorted by name. Names are unique among siblings.
+    var folders = listing.folders
+    var files = listing.files
+    folders.sort(system.cmp[string])
+    files.sort(system.cmp[string])
+    var seen = initHashSet[string]()
+    for name in folders:
+      if not seen.containsOrIncl(name):
+        result.add WorkspaceFileItem(name: name, path: parentPath // name, isDirectory: true)
+    for name in files:
+      if not seen.containsOrIncl(name):
+        result.add WorkspaceFileItem(name: name, path: parentPath // name)
 
-  proc copyPathPrefix(path: seq[int], count: int): seq[int] =
-    result = newSeqOfCap[int](count)
-    for index in 0 ..< count:
-      result.add(path[index])
+  proc buildListedTree(items: seq[WorkspaceFileItem], old: ItemTree[WorkspaceFileItem]): ItemTree[WorkspaceFileItem] =
+    ## Tree for a listing. Subtrees which were loaded below directories of the same name in `old` are kept.
+    var oldDirs = initTable[string, int]()
+    if not old.isNil:
+      for i in 0 ..< old.len:
+        if old[i].isDirectory and old.hasChild(i):
+          oldDirs[old[i].name] = i
+    var builder = TreeBuilder[WorkspaceFileItem]()
+    for item in items:
+      let index = builder.add item
+      if item.isDirectory and item.name in oldDirs:
+        builder.addChild(index, old.child(oldDirs[item.name]))
+    return builder.build()
 
-  proc rebaseLocation(
-      location: VirtualFileSystemCursorLocation,
-      path: seq[int],
-      depth: int): VirtualFileSystemCursorLocation =
-    var parent: VirtualFileSystemCursorLocation = nil
-    if location.parent != nil:
-      parent = location.parent.rebaseLocation(path, depth - 1)
-    result = VirtualFileSystemCursorLocation(
-      parent: parent,
-      fullPath: location.fullPath,
-      parentPath: location.parentPath,
-      fieldName: location.fieldName,
-      path: copyPathPrefix(path, depth),
-      index: if depth > 0: path[depth - 1] else: 0,
-      kind: location.kind)
-
-  proc requestListing(
-      cache: VirtualFileSystemCursorCache,
-      directoryPath: string,
-      reload: bool = false): ptr seq[VirtualFileSystemEntry] =
-    prof("requestListing")
-    if directoryPath notin cache.listings or reload:
-      if directoryPath notin cache.listings:
-        cache.listings[directoryPath] = @[]
-      if directoryPath notin cache.loading:
-        prof("load")
-        cache.loading.incl(directoryPath)
-        proc loadListing() {.async: (raises: []).} =
-          let listing = await cache.vfs.getDirectoryListing(directoryPath)
-          var folders = listing.folders
-          var files = listing.files
-          folders.sort(system.cmp[string])
-          files.sort(system.cmp[string])
-          var entries = newSeqOfCap[VirtualFileSystemEntry](
-            folders.len + files.len)
-          for name in folders:
-            entries.add VirtualFileSystemEntry(
-              name: name,
-              kind: FileKind.Directory)
-          for name in files:
-            entries.add VirtualFileSystemEntry(
-              name: name,
-              kind: FileKind.File)
-          cache.listings[directoryPath] = entries
-          cache.loading.excl(directoryPath)
-          if cache.onChanged != nil:
-            cache.onChanged()
-        asyncSpawn loadListing()
-    return cache.listings.mgetOrPut(directoryPath, @[]).addr
-
-  proc listedChild(
-      cursor: VirtualFileSystemCursor,
-      parent: VirtualFileSystemCursorLocation,
-      entry: VirtualFileSystemEntry,
-      index: int): VirtualFileSystemCursorLocation =
-    VirtualFileSystemCursorLocation(
-      parent: parent,
-      fullPath: if entry.fullPath.len > 0: entry.fullPath else: parent.fullPath // entry.name,
-      parentPath: parent.fullPath,
-      fieldName: entry.name,
-      path: pathWithIndex(parent.path, index),
-      index: index,
-      kind: entry.kind)
-
-  method clone(cursor: VirtualFileSystemCursor): TreeCursor =
-    cursor.cursorAt(cursor.location)
-
-  method updatePath(cursor: VirtualFileSystemCursor, path: seq[int]) =
-    cursor.applyLocation(cursor.location.rebaseLocation(path, path.len))
-
-  method replacePathPrefix(
-      cursor: VirtualFileSystemCursor,
-      oldPrefixLen: int,
-      newPrefix: seq[int]) =
-    prof("replacePathPrefix")
-    if oldPrefixLen != newPrefix.len:
-      let suffixLen = max(0, cursor.path.len - oldPrefixLen)
-      var replacedPath = newSeq[int](newPrefix.len + suffixLen)
-      for index in 0 ..< newPrefix.len:
-        replacedPath[index] = newPrefix[index]
-      for index in 0 ..< suffixLen:
-        replacedPath[newPrefix.len + index] = cursor.path[oldPrefixLen + index]
-      cursor.applyLocation(cursor.location.rebaseLocation(
-        replacedPath, replacedPath.len))
+  proc itemAtKeyPath(tree: ItemTree[WorkspaceFileItem], keyPath: seq[string]): Option[tuple[path: seq[int], item: WorkspaceFileItem]] =
+    if tree.isNil or keyPath.len == 0:
       return
-
-    var sharedDepth = 0
-    while sharedDepth < newPrefix.len and
-        cursor.path[sharedDepth] == newPrefix[sharedDepth]:
-      inc sharedDepth
-    if sharedDepth == newPrefix.len:
+    let found = tree.findKeyPath(fileItemKey, keyPath)
+    if found.isNone:
       return
-
-    var oldLocations: seq[VirtualFileSystemCursorLocation] = @[]
-    var sharedLocation = cursor.location
-    while sharedLocation.path.len > sharedDepth:
-      oldLocations.add(sharedLocation)
-      if sharedLocation.parent == nil:
-        break
-      sharedLocation = sharedLocation.parent
-
-    var parentLocation = sharedLocation
-    for locationIndex in countdown(oldLocations.high, 0):
-      let oldLocation = oldLocations[locationIndex]
-      var path = newSeq[int](oldLocation.path.len)
-      for pathIndex in 0 ..< path.len:
-        path[pathIndex] = if pathIndex < newPrefix.len:
-          newPrefix[pathIndex]
-        else:
-          oldLocation.path[pathIndex]
-      parentLocation = VirtualFileSystemCursorLocation(
-        parent: parentLocation,
-        fullPath: oldLocation.fullPath,
-        parentPath: oldLocation.parentPath,
-        fieldName: oldLocation.fieldName,
-        path: path,
-        index: path[^1],
-        kind: oldLocation.kind)
-    cursor.applyLocation(parentLocation)
-
-  method cursorKey(cursor: VirtualFileSystemCursor): string =
-    cursor.fullPath
-
-  method childCount(cursor: VirtualFileSystemCursor): int =
-    if cursor.kind != FileKind.Directory:
-      return 0
-    cursor.cache.requestListing(cursor.fullPath)[].len
-
-  method resolveChild(
-      cursor: VirtualFileSystemCursor,
-      child: TreeCursor): TreeCursor =
-    prof("resolveChild")
-    let expected = VirtualFileSystemCursor(child)
-    if expected.location.parentPath != cursor.fullPath:
-      return nil
-    let entries = cursor.cache.requestListing(cursor.fullPath)
-    var foundIndex = -1
-    if expected.index >= 0 and expected.index < entries[].len and
-        cursor.listedChild(cursor.location, entries[][expected.index],
-          expected.index).fullPath == expected.fullPath:
-      foundIndex = expected.index
-    else:
-      for index, entry in entries[]:
-        if cursor.listedChild(cursor.location, entry, index).fullPath ==
-            expected.fullPath and entry.kind == expected.kind:
-          foundIndex = index
-          break
-    if foundIndex < 0:
-      return nil
-    cursor.cursorAt(cursor.listedChild(
-      cursor.location, entries[][foundIndex], foundIndex))
-
-  method enterChild(cursor: VirtualFileSystemCursor): bool =
-    prof("enterChild")
-    if cursor.kind != FileKind.Directory:
-      return false
-    let entries = cursor.cache.requestListing(cursor.fullPath)
-    if entries[].len == 0:
-      return false
-    cursor.applyLocation(cursor.listedChild(
-      cursor.location, entries[][0], 0))
-    true
-
-  proc moveBy(cursor: VirtualFileSystemCursor, count: int): bool =
-    prof("moveBy")
-    if cursor.location.parent == nil:
-      return false
-    let entries = cursor.cache.requestListing(cursor.location.parentPath)
-    let targetIndex = cursor.index + count
-    if targetIndex < 0 or targetIndex >= entries[].len:
-      return false
-    cursor.applyLocation(cursor.listedChild(
-      cursor.location.parent, entries[][targetIndex], targetIndex))
-    true
-
-  method moveNext(
-      cursor: VirtualFileSystemCursor, count: int = 1): bool =
-    cursor.moveBy(count)
-
-  method movePrev(
-      cursor: VirtualFileSystemCursor, count: int = 1): bool =
-    cursor.moveBy(-count)
-
-  method exitChild(cursor: VirtualFileSystemCursor): bool =
-    if cursor.location.parent == nil:
-      return false
-    cursor.applyLocation(cursor.location.parent)
-    true
-
-  proc virtualFileSystemCursor(
-      vfs: VFS,
-      root: string,
-      displayName: string,
-      onChanged: proc() {.gcsafe, raises: [].}): VirtualFileSystemCursor =
-    let cache = VirtualFileSystemCursorCache(
-      vfs: vfs,
-      listings: initTable[string, seq[VirtualFileSystemEntry]](),
-      loading: initHashSet[string](),
-      onChanged: onChanged)
-    result = VirtualFileSystemCursor(cache: cache)
-    result.applyLocation(VirtualFileSystemCursorLocation(
-      fullPath: root,
-      parentPath: parentDirectory(root),
-      fieldName: displayName,
-      path: @[],
-      index: 0,
-      kind: FileKind.Directory))
-
-  proc selectedRootPath(view: FileExplorerView): string =
-    case view.root
-    of VirtualFileSystemRoot:
-      result = ""
-    of WorkspaceRoot:
-      result = "file-explorer-workspaces://"
-
-  proc workspaceFolderPaths(view: FileExplorerView): seq[string] =
-    if view.workspace != nil:
-      result.add view.workspace.path
-      result.add view.workspace.additionalPaths
-
-  proc selectedRootDisplayName(view: FileExplorerView): string =
-    case view.root
-    of VirtualFileSystemRoot:
-      result = "Virtual File System"
-    of WorkspaceRoot:
-      result = "Workspaces"
-
-  proc resetCursor(view: FileExplorerView) =
-    let root = view.selectedRootPath()
-    view.rootPath = root
-    view.rootFolders = view.workspaceFolderPaths()
-    view.cursor = virtualFileSystemCursor(
-      view.vfs,
-      root,
-      view.selectedRootDisplayName(),
-      proc() {.gcsafe, raises: [].} = view.markDirty())
-    if view.root == WorkspaceRoot:
-      var entries: seq[VirtualFileSystemEntry]
-      for index, path in view.rootFolders:
-        if path.len == 0:
-          continue
-        let name = path.normalizedPath.splitPath.tail
-        entries.add VirtualFileSystemEntry(
-          name: if name.len > 0: name else: path,
-          kind: FileKind.Directory,
-          fullPath: "ws" & $index & "://")
-      view.cursor.cache.listings[root] = entries
-
-  proc selectRoot(view: FileExplorerView, root: FileExplorerRoot) =
-    if view.root == root:
+    let path = found.get
+    let owner = tree.subtreeAt(path[0..^2])
+    if owner.isNil:
       return
-    view.root = root
-    view.resetCursor()
-    view.markDirty()
-
-  proc fileExplorerRefresh(view: FileExplorerView) {.gcsafe, raises: [].} =
-    try:
-      if view.cursor == nil or view.rootPath != view.selectedRootPath() or
-          view.rootFolders != view.workspaceFolderPaths():
-        view.resetCursor()
-      else:
-        var paths: seq[string]
-        for path in view.cursor.cache.listings.keys:
-          if path != "file-explorer-workspaces://":
-            paths.add path
-        for path in paths:
-          discard view.cursor.cache.requestListing(path, reload = true)
-      view.markDirty()
-    except:
-      log lvlError, "Failed to refresh file explorer"
-
-  proc getFileExplorerView(): FileExplorerView =
-    {.gcsafe.}:
-      if gFileExplorerView.isNil:
-        raise newException(ValueError, "File explorer view not initialized")
-      gFileExplorerView
+    return some((path: path, item: owner[path[^1]]))
 
   # The VFS has no move operation, so drag and drop only works for entries on the local disk.
-  proc localNativePath(cache: VirtualFileSystemCursorCache, path: string): string =
+  proc localNativePath(vfs: VFS, path: string): string =
     ## Returns the native path of `path`, or "" if it is not on the local disk.
-    let (vfs, relativePath) = cache.vfs.getVFS(path)
-    if vfs != cache.vfs.getVFS("local://").vfs:
+    let (pathVfs, relativePath) = vfs.getVFS(path)
+    if pathVfs != vfs.getVFS("local://").vfs:
       return ""
     relativePath.normalizeNativePath
 
@@ -389,16 +127,326 @@ when implModule:
     when defined(windows):
       result = result.toLowerAscii
 
-  proc canMoveEntry(dragged, target: VirtualFileSystemCursor): bool =
-    if dragged == nil or target == nil or target.kind != FileKind.Directory:
+  proc comparableAbsolutePath(path: string): string =
+    try:
+      return comparableNativePath(path.absolutePath.normalizeNativePath)
+    except CatchableError:
+      return comparableNativePath(path.normalizeNativePath)
+
+  func isUnder(key, prefix: string): bool =
+    key.len > prefix.len and key.startsWith(prefix) and key[prefix.len] == KeySeparator
+
+  proc isLoadedKey(view: FileExplorerView, key: string): bool =
+    if key in view.loaded:
+      return true
+    for s in view.spliced:
+      if key.isUnder(s):
+        return true
+    return false
+
+  proc workspaceFolderIndex(view: FileExplorerView, path: string): int =
+    ## Index of the root item of `workspace.fileTree` which is the directory `path`, or -1.
+    if view.workspace == nil or view.workspace.fileTree.isNone:
+      return -1
+    let native = localNativePath(view.vfs, path)
+    if native.len == 0:
+      return -1
+    let key = comparableAbsolutePath(native)
+    let tree = view.workspace.fileTree.get
+    for i in 0 ..< tree.len:
+      if comparableAbsolutePath(tree[i].path) == key:
+        return i
+    return -1
+
+  proc insideWorkspace(view: FileExplorerView, nativePath: string): bool =
+    if view.workspace == nil or nativePath.len == 0:
       return false
-    # Roots such as `ws0://` are not moved.
-    if dragged.location.parent == nil or dragged.fullPath.endsWith("://"):
+    let key = comparableAbsolutePath(nativePath)
+    for folder in @[view.workspace.path] & view.workspace.additionalPaths:
+      if folder.len == 0:
+        continue
+      let folderKey = comparableAbsolutePath(folder)
+      if key == folderKey or key.startsWith(folderKey & "/"):
+        return true
+    return false
+
+  proc forgetBelow(view: FileExplorerView, key: string, onlyMissing: bool) =
+    ## Drops the state of directories below `key`: all of them, or only those which aren't in the tree anymore.
+    for s in [addr view.loaded, addr view.spliced, addr view.failed, addr view.pending]:
+      var gone: seq[string]
+      for k in s[]:
+        if k.isUnder(key) and (not onlyMissing or
+            view.vfsTree.findKeyPath(fileItemKey, splitKey(k)).isNone):
+          gone.add k
+      for k in gone:
+        s[].excl k
+
+  proc applySplice(view: FileExplorerView, keyPath: seq[string]) =
+    ## Makes the directory at `keyPath` share the subtree of the workspace folder it is. Mutation, apply only
+    ## through `requestTreeMutation`.
+    let key = joinKey(keyPath)
+    view.pending.excl key
+    view.markDirty()
+    let found = view.vfsTree.itemAtKeyPath(keyPath)
+    if found.isNone:
+      return
+    let (path, item) = found.get
+    let index = view.workspaceFolderIndex(item.path)
+    if index < 0:
+      # The folder isn't part of the workspace anymore, it is listed normally when it is expanded again.
+      if key in view.spliced:
+        view.vfsTree.removeChild(path)
+        view.loaded.excl key
+        view.spliced.excl key
+        view.forgetBelow(key, onlyMissing = false)
+      return
+    let sub = view.workspace.fileTree.get.child(index)
+    if sub.isNil:
+      view.vfsTree.removeChild(path)
+    else:
+      view.vfsTree.setChild(path, sub)
+    view.loaded.incl key
+    view.spliced.incl key
+    view.failed.excl key
+    view.forgetBelow(key, onlyMissing = false)
+
+  proc applyListing(view: FileExplorerView, keyPath: seq[string], items: seq[WorkspaceFileItem], error: string) =
+    ## Puts a listing into the tree. Mutation, apply only through `requestTreeMutation`.
+    let key = joinKey(keyPath)
+    view.pending.excl key
+    view.markDirty()
+    if error.len > 0:
+      log lvlError, "Failed to list '", key.replace($KeySeparator, "/"), "': ", error
+      view.failed.incl key
+      return
+    let found = view.vfsTree.itemAtKeyPath(keyPath)
+    if found.isNone:
+      return # The tree changed while the listing was in flight
+    let path = found.get.path
+    if items.len == 0:
+      view.vfsTree.removeChild(path)
+    else:
+      view.vfsTree.setChild(path, buildListedTree(items, view.vfsTree.subtreeAt(path)))
+    view.loaded.incl key
+    view.spliced.excl key
+    view.failed.excl key
+    view.forgetBelow(key, onlyMissing = true)
+
+  proc requestListing(view: FileExplorerView, keyPath: seq[string], path: string) =
+    ## Lists the directory `path` which is at `keyPath` in the VFS tree (or splices the workspace subtree)
+    ## and replaces its children, also if it was loaded before.
+    let key = joinKey(keyPath)
+    if key in view.pending:
+      return
+    view.pending.incl key
+    view.failed.excl key
+    view.markDirty()
+    if view.workspaceFolderIndex(path) >= 0:
+      requestTreeMutation(proc() {.gcsafe, raises: [].} = view.applySplice(keyPath))
+      return
+
+    proc load() {.async: (raises: []).} =
+      var items: seq[WorkspaceFileItem]
+      var error = ""
+      try:
+        let listing = await view.vfs.getDirectoryListing(path)
+        items = listingItems(path, listing)
+      except CatchableError as e:
+        error = if e.msg.len > 0: e.msg else: "unknown error"
+      requestTreeMutation(proc() {.gcsafe, raises: [].} = view.applyListing(keyPath, items, error))
+    asyncSpawn load()
+
+  proc requestRootListing(view: FileExplorerView) =
+    if view.vfsRootPending:
+      return
+    view.vfsRootPending = true
+    proc load() {.async: (raises: []).} =
+      let listing = await view.vfs.getDirectoryListing("")
+      let items = listingItems("", listing)
+      requestTreeMutation(proc() {.gcsafe, raises: [].} =
+        view.vfsRootPending = false
+        # The root items can't be replaced in place, so the tree is rebuilt. Loaded subtrees are kept.
+        view.vfsTree = buildListedTree(items, view.vfsTree)
+        view.trees[VirtualFileSystemRoot].setTree(view.vfsTree)
+        view.markDirty())
+    asyncSpawn load()
+
+  proc ensureVfsTree(view: FileExplorerView) =
+    if not view.vfsTree.isNil:
+      return
+    view.vfsTree = newTree[WorkspaceFileItem](@[])
+    view.trees[VirtualFileSystemRoot].setTree(view.vfsTree)
+    view.requestRootListing()
+
+  proc reloadDirectory(view: FileExplorerView, keyPath: seq[string]) =
+    ## Lists a directory again if it was loaded.
+    let key = joinKey(keyPath)
+    if keyPath.len == 0 or not (key in view.loaded or key in view.failed):
+      return
+    let found = view.vfsTree.itemAtKeyPath(keyPath)
+    if found.isSome:
+      view.requestListing(keyPath, found.get.item.path)
+
+  proc refreshVfs(view: FileExplorerView) =
+    ## Lists the root and every loaded directory which is still in the tree again. Spliced directories are
+    ## spliced again, and the workspace is rescanned so they get up to date.
+    if view.vfsTree.isNil:
+      view.ensureVfsTree()
+      return
+    view.requestRootListing()
+    var keys: seq[string]
+    for key in view.loaded:
+      keys.add key
+    for key in view.failed:
+      if key notin view.loaded:
+        keys.add key
+    keys.sort(proc(a, b: string): int = cmp(a.count(KeySeparator), b.count(KeySeparator)))
+    var anySpliced = false
+    for key in keys:
+      anySpliced = anySpliced or key in view.spliced
+      view.reloadDirectory(splitKey(key))
+    if anySpliced and view.workspace != nil:
+      view.workspace.recomputeFileCache()
+
+  proc vfsExpansionChanged(view: FileExplorerView, item: WorkspaceFileItem, keyPath: seq[string], expanded: bool) =
+    if not expanded or not item.isDirectory:
+      return
+    let key = joinKey(keyPath)
+    if view.isLoadedKey(key) or key in view.pending:
+      return
+    view.requestListing(keyPath, item.path)
+
+  proc syncWorkspaceTree(view: FileExplorerView) =
+    let tree = if view.workspace != nil and view.workspace.fileTree.isSome:
+      view.workspace.fileTree.get
+    else:
+      newTree[WorkspaceFileItem](@[])
+    view.trees[WorkspaceRoot].setTree(tree)
+    view.markDirty()
+
+  proc workspaceScanned(view: FileExplorerView) =
+    view.syncWorkspaceTree()
+    var keys: seq[string]
+    for key in view.spliced:
+      keys.add key
+    for key in keys:
+      let keyPath = splitKey(key)
+      requestTreeMutation(proc() {.gcsafe, raises: [].} = view.applySplice(keyPath))
+
+  proc selectRoot(view: FileExplorerView, root: FileExplorerRoot) =
+    if view.root == root:
+      return
+    view.root = root
+    if root == VirtualFileSystemRoot:
+      view.ensureVfsTree()
+    view.markDirty()
+
+  proc fileExplorerRefresh(view: FileExplorerView) {.gcsafe, raises: [].} =
+    try:
+      case view.root
+      of VirtualFileSystemRoot:
+        view.refreshVfs()
+      of WorkspaceRoot:
+        if view.workspace != nil:
+          view.workspace.recomputeFileCache()
+      view.markDirty()
+    except CatchableError:
+      log lvlError, "Failed to refresh file explorer"
+
+  proc absoluteNativePath(path: string): string =
+    try:
+      return path.absolutePath.normalizeNativePath
+    except CatchableError:
+      return path.normalizeNativePath
+
+  proc workspaceKeyPath(view: FileExplorerView, path: string): seq[string] =
+    ## Key path of the file in `workspace.fileTree`, empty if it isn't inside one of the workspace folders.
+    if view.workspace == nil or view.workspace.fileTree.isNone:
+      return
+    let native = localNativePath(view.vfs, path)
+    if native.len == 0:
+      return
+    let file = absoluteNativePath(native)
+    let tree = view.workspace.fileTree.get
+    for i in 0 ..< tree.len:
+      let folder = absoluteNativePath(tree[i].path)
+      if file.len > folder.len and file[folder.len] == '/' and
+          comparableNativePath(file[0 ..< folder.len]) == comparableNativePath(folder):
+        return @[tree[i].name] & file[folder.len + 1 .. ^1].split('/')
+
+  proc vfsKeyPath(view: FileExplorerView, path: string): seq[string] =
+    ## Key path of the file below the top level entry of the VFS tree which is the longest prefix of the path.
+    for candidate in [path, view.vfs.normalize(path)]:
+      var bestLen = -1
+      var best = -1
+      for i in 0 ..< view.vfsTree.len:
+        let prefix = view.vfsTree[i].path
+        if prefix.len > bestLen and candidate.startsWith(prefix) and
+            (candidate.len == prefix.len or prefix.endsWith("/") or candidate[prefix.len] == '/'):
+          best = i
+          bestLen = prefix.len
+      if best >= 0:
+        let rest = candidate[bestLen .. ^1].strip(chars = {'/'}, trailing = false)
+        return @[view.vfsTree[best].name] & (if rest.len > 0: rest.split('/') else: @[])
+
+  proc processReveal(view: FileExplorerView) =
+    ## Expands the pending file and scrolls it into view. Waits for the tree it needs to be loaded.
+    let path = view.pendingRevealPath
+    if path.len == 0:
+      return
+    case view.root
+    of WorkspaceRoot:
+      if view.workspace != nil and view.workspace.fileTree.isNone:
+        return
+      let keyPath = view.workspaceKeyPath(path)
+      if keyPath.len > 0:
+        view.pendingRevealPath = ""
+        view.trees[WorkspaceRoot].reveal(keyPath)
+      else:
+        view.selectRoot(VirtualFileSystemRoot)
+    of VirtualFileSystemRoot:
+      view.ensureVfsTree()
+      if view.vfsRootPending:
+        return
+      view.pendingRevealPath = ""
+      let keyPath = view.vfsKeyPath(path)
+      if keyPath.len > 0:
+        view.trees[VirtualFileSystemRoot].reveal(keyPath)
+    view.markDirty()
+
+  proc activeFilePath(): string =
+    ## File of the active view if it's a document editor, otherwise of the previous view.
+    let layout = getServiceChecked(LayoutService)
+    for view in [layout.tryGetCurrentView(), layout.tryGetPreviousView()]:
+      if view.isSome and view.get of EditorView:
+        let document = view.get.EditorView.document
+        if document != nil and document.filename.len > 0:
+          return document.filename
+
+  proc revealActiveFile(view: FileExplorerView) =
+    view.pendingRevealPath = activeFilePath()
+    view.processReveal()
+
+  proc closeFileExplorer(view: FileExplorerView) =
+    ## Stops listening to workspace scans and tree changes.
+    if view.workspace != nil:
+      view.workspace.onCachedFilesUpdated.unsubscribe(view.scanListener)
+    for tree in view.trees:
+      if tree != nil:
+        tree.close()
+
+  proc getFileExplorerView(): FileExplorerView =
+    {.gcsafe.}:
+      if gFileExplorerView.isNil:
+        raise newException(ValueError, "File explorer view not initialized")
+      gFileExplorerView
+
+  proc canMoveEntry(view: FileExplorerView, dragged: FileExplorerDragUserData, target: WorkspaceFileItem): bool =
+    if dragged == nil or not target.isDirectory or dragged.isRoot or dragged.item.path.endsWith("://"):
       return false
-    let cache = dragged.cache
-    let source = localNativePath(cache, dragged.fullPath)
-    let sourceParent = localNativePath(cache, dragged.location.parentPath)
-    let targetDir = localNativePath(cache, target.fullPath)
+    let source = localNativePath(view.vfs, dragged.item.path)
+    let sourceParent = localNativePath(view.vfs, parentDirectory(dragged.item.path))
+    let targetDir = localNativePath(view.vfs, target.path)
     if source.len == 0 or sourceParent.len == 0 or targetDir.len == 0:
       return false
 
@@ -408,41 +456,60 @@ when implModule:
       return false
     if targetKey == comparableNativePath(sourceParent):
       return false
-    let destination = targetDir / dragged.fieldName
+    let destination = targetDir / dragged.item.name
     return not fileExists(destination) and not dirExists(destination)
 
-  proc moveEntry(dragged, target: VirtualFileSystemCursor): bool =
-    if not canMoveEntry(dragged, target):
+  proc moveEntry(view: FileExplorerView, dragged: FileExplorerDragUserData, target: WorkspaceFileItem,
+      targetKeyPath: seq[string]): bool =
+    if not view.canMoveEntry(dragged, target):
       return false
-    let cache = dragged.cache
-    let source = localNativePath(cache, dragged.fullPath)
-    let destination = localNativePath(cache, target.fullPath) / dragged.fieldName
+    let source = localNativePath(view.vfs, dragged.item.path)
+    let destination = localNativePath(view.vfs, target.path) / dragged.item.name
     try:
-      if dragged.kind == FileKind.Directory:
+      if dragged.item.isDirectory:
         moveDir(source, destination)
       else:
         moveFile(source, destination)
     except CatchableError as e:
       log lvlError, "Failed to move '", source, "' to '", destination, "': ", e.msg
       return false
-    discard cache.requestListing(dragged.location.parentPath, reload = true)
-    discard cache.requestListing(target.fullPath, reload = true)
+
+    if view.root == VirtualFileSystemRoot and dragged.keyPath.len > 1:
+      view.reloadDirectory(dragged.keyPath[0..^2])
+      view.reloadDirectory(targetKeyPath)
+    # The scanned workspace tree (shown directly, or spliced into the VFS tree) is only updated by a rescan.
+    if view.insideWorkspace(source) or view.insideWorkspace(destination):
+      view.workspace.recomputeFileCache()
     return true
 
   proc buildFileExplorerDragTooltip(
       b: var UiBuilder, userData: UiDragUserData, canDrop: bool) {.nimcall, raises: [].} =
     if userData == nil or not (userData of FileExplorerDragUserData):
       return
-    let dragged = FileExplorerDragUserData(userData).cursor
+    let dragged = FileExplorerDragUserData(userData).item
     discard b.fit().fillBackground().styleIndex(UiStyleIndexTooltip)
       .backendBorderWidth(1, 0).backendPaddingX(6, 1).backendPaddingY(4, 0)
     discard b.textStyleIndex(int(UiStyleIndexDefaultText)).fit()
-      .text(dragged.fieldName & (if canDrop: " - move here" else: " - cannot move here"))
+      .text(dragged.name & (if canDrop: " - move here" else: " - cannot move here"))
 
-  proc renderFileExplorerRow(
-      b: var UiBuilder, cursor: TreeCursor, index: int) {.nimcall, gcsafe, raises: [].} =
+  proc rowCountText(view: FileExplorerView, root: FileExplorerRoot, item: WorkspaceFileItem,
+      row: TreeViewRow): string =
+    if not item.isDirectory:
+      return ""
+    if view != nil and root == VirtualFileSystemRoot:
+      if row.key in view.pending:
+        return "..."
+      if row.key in view.failed:
+        return "failed"
+      if not view.isLoadedKey(row.key):
+        return ""
+    if row.cursor == nil:
+      return "0"
+    return $row.cursor.childCount()
+
+  proc renderFileExplorerRow(b: var UiBuilder, view: FileExplorerView, root: FileExplorerRoot,
+      item: WorkspaceFileItem, row: TreeViewRow) {.gcsafe, raises: [].} =
     try:
-      let fileCursor = VirtualFileSystemCursor(cursor)
       let clicked = b.wasClicked(includeChildren = true)
 
       b.layoutHorizontal:
@@ -463,75 +530,99 @@ when implModule:
           else:
             discard b.size(14, rowHeight)
           discard b.textStyleIndex(int(UiStyleIndexMutedText))
-          let icon = fileIcon(cursor.fieldName, fileCursor.kind == FileKind.Directory)
+          let icon = fileIcon(item.name, item.isDirectory)
           let tint = fileIconColor(icon,
             b.themeTextStyle(UiStyleIndexMutedText).textColor)
           if terminal:
-            discard b.text(if fileCursor.kind == FileKind.Directory: "📁" else: "📄")
+            discard b.text(if item.isDirectory: "📁" else: "📄")
           else:
             b.node:
               discard b.position(0, floor((rowHeight - 14.0'f32) * 0.5'f32))
               if not b.svg(icon, 14, 14, tint, pixelSnap = true):
-                discard b.text(if fileCursor.kind == FileKind.Directory: "📁" else: "📄")
+                discard b.text(if item.isDirectory: "📁" else: "📄")
         b.node:
           discard b.fillX().textStyleIndex(int(UiStyleIndexDefaultText))
           if terminal:
             discard b.fitY()
           else:
             discard b.height(rowHeight).textLayout(layout)
-          discard b.text(cursor.fieldName)
+          discard b.text(item.name)
+          let namePositions = row.matchPositions(FieldName)
+          if namePositions.len > 0 and b.measureStyledText != nil:
+            discard b.textRuns(matchRuns(item.name, namePositions, b.themeStyle(UiStyleIndexAccent)[].fillColor))
 
-          # OS file drops are left to the app's file drop handling, so they are not consumed here.
-          if b.beginDrop() and not b.isExternalDrag():
-            let userData = b.dragData.userData
-            let canDrop = userData != nil and userData of FileExplorerDragUserData and
-              FileExplorerDragUserData(userData).cursor.canMoveEntry(fileCursor)
-            if canDrop:
-              discard b.fillBackground().backgroundColor(b.themeStyle(UiStyleIndexAccent)[].fillColor)
-            if b.endDrop(canDrop) and moveEntry(FileExplorerDragUserData(userData).cursor, fileCursor):
-              discard b.requestTreeTableExpand(cursor)
+          if view != nil:
+            # OS file drops are left to the app's file drop handling, so they are not consumed here.
+            if b.beginDrop() and not b.isExternalDrag():
+              let userData = b.dragData.userData
+              let canDrop = userData != nil and userData of FileExplorerDragUserData and
+                view.canMoveEntry(FileExplorerDragUserData(userData), item)
+              if canDrop:
+                discard b.fillBackground().backgroundColor(b.themeStyle(UiStyleIndexAccent)[].fillColor)
+              if b.endDrop(canDrop) and
+                  view.moveEntry(FileExplorerDragUserData(userData), item, splitKey(row.key)):
+                discard b.requestTreeTableExpand(row.cursor)
 
-          let (_, began) = b.beginDrag()
-          if began:
-            b.setDragData(FileExplorerDragUserData(cursor: VirtualFileSystemCursor(fileCursor.clone())))
-            b.setDragUiCallback(buildFileExplorerDragTooltip)
+            let (_, began) = b.beginDrag()
+            if began:
+              b.setDragData(FileExplorerDragUserData(item: item, keyPath: splitKey(row.key),
+                isRoot: row.depth == 0))
+              b.setDragUiCallback(buildFileExplorerDragTooltip)
       b.node:
-        let childCount = if fileCursor.kind == FileKind.Directory:
-          cursor.childCount()
-        else:
-          0
         discard b.fit().textStyleIndex(int(UiStyleIndexSmallText))
-          .text(if fileCursor.kind == FileKind.Directory: $childCount else: "")
+          .text(view.rowCountText(root, item, row))
 
       discard b.fitY(false).height(ceil(b.currentNode.size.y))
 
       if clicked:
-        if fileCursor.kind == FileKind.File:
-          discard getServiceChecked(LayoutService).openFile(fileCursor.fullPath)
+        if not item.isDirectory:
+          discard getServiceChecked(LayoutService).openFile(item.path)
         else:
           # The pending toggle is a single slot, so a chevron click doesn't toggle twice.
-          discard b.requestTreeTableToggle(cursor)
+          discard b.requestTreeTableToggle(row.cursor)
     except:
       discard
+
+  proc fileItemText(item: WorkspaceFileItem): string = item.name
+
+  proc newExplorerTree(view: FileExplorerView, root: FileExplorerRoot): TreeView[WorkspaceFileItem] =
+    let tree = newTreeView[WorkspaceFileItem]("file-explorer-tree-" & $root,
+      proc(b: var UiBuilder, item: WorkspaceFileItem, row: TreeViewRow) {.gcsafe, raises: [].} =
+        renderFileExplorerRow(b, view, root, item, row),
+      fileItemKey, fileItemCanExpand)
+    result = tree
+    tree.setMatcher(fuzzyMatcher[WorkspaceFileItem](
+      [FuzzyField[WorkspaceFileItem](id: FieldName, text: fileItemText, weight: 1.0)]))
+    tree.searchHint = "Search files..."
+    tree.options.columns = @[tableColumnFill(), tableColumnFit()]
+    tree.options.showIndentationLines = true
+    tree.options.highlightHoveredRow = true
+    tree.options.expandCollapseButtons = false
+    tree.setFilterOptions(FilterOptions(scope: AllNodes, display: WithParents, sort: PerNodeSort, trackBest: 3))
+    tree.onViewChanged = proc() {.gcsafe, raises: [].} = view.markDirty()
+    if root == VirtualFileSystemRoot:
+      tree.onExpansionChanged = proc(item: WorkspaceFileItem, keyPath: seq[string], expanded: bool) {.gcsafe, raises: [].} =
+        view.vfsExpansionChanged(item, keyPath, expanded)
 
   proc renderFileExplorerNui(
       self: FileExplorerView, nui: var UiBuilder) {.gcsafe, raises: [].} =
     {.cast(gcsafe).}:
+      self.processReveal()
       let dirty = self.dirty
       self.resetDirty()
-      let root = self.selectedRootPath()
-      if self.cursor == nil or self.rootPath != root or
-          self.rootFolders != self.workspaceFolderPaths():
-        self.resetCursor()
+      # A focused search field gets its text input without any mouse event, which would keep the cache.
+      let searching = nui.focusedNode != noneNodeId()
 
       nui.viewPanel("file-explorer", self.active, true,
           getServiceChecked(ConfigService).runtime,
-          ViewPanelOptions(padding: 4, cacheSubtree: true, cacheDirty: dirty)
+          ViewPanelOptions(padding: 4, cacheSubtree: true, cacheDirty: dirty or searching)
             .withViewActions(getServiceChecked(LayoutService), self)):
         nui.node:
           discard nui.fit().textStyleIndex(int(UiStyleIndexHeaderText))
             .text("File Explorer")
       do:
+        if nui.smallIconButton("Show active file", ExplorerLocateIcon, "◎"):
+          self.revealActiveFile()
         if nui.smallIconButton("Refresh", ExplorerRefreshIcon, "⟳"):
           self.fileExplorerRefresh()
         let rootLabel = if self.root == WorkspaceRoot:
@@ -560,21 +651,16 @@ when implModule:
 
         nui.layoutVertical("file-explorer-tree-" & $self.root):
           discard nui.fillX().fillY()
-          if self.cursor != nil:
-            var options = defaultTreeTableOptions()
-            options.columns = @[
-              tableColumnFill(),
-              tableColumnFit(),
-            ]
-            options.hideRoot = self.root == WorkspaceRoot
-            options.showIndentationLines = true
-            options.highlightHoveredRow = true
-            options.expandCollapseButtons = false
-            nui.treeTable(self.treeStates[self.root], self.cursor, options, renderFileExplorerRow)
-          else:
+          if self.root == WorkspaceRoot and self.workspace == nil:
             nui.node:
               discard nui.fit().textStyleIndex(int(UiStyleIndexMutedText))
                 .text("No workspace")
+          elif self.root == WorkspaceRoot and self.workspace.fileTree.isNone:
+            nui.node:
+              discard nui.fit().textStyleIndex(int(UiStyleIndexMutedText))
+                .text("Scanning workspace...")
+          else:
+            nui.build(self.trees[self.root])
 
   proc kind(self: FileExplorerView): string = "file-explorer"
   proc desc(self: FileExplorerView): string = "File Explorer"
@@ -593,7 +679,7 @@ when implModule:
     result = newJObject()
     result["root"] = %($view.root)
     for root in FileExplorerRoot:
-      result[$root] = view.treeStates[root].saveTreeExpansion()
+      result[$root] = view.trees[root].table.saveTreeExpansion()
 
   proc loadFileExplorerSession(view: FileExplorerView, data: JsonNode) =
     try:
@@ -609,36 +695,46 @@ when implModule:
           raise newException(ValueError, "File explorer root must be a string")
         selected = parseEnum[FileExplorerRoot](data["root"].getStr())
       for root in FileExplorerRoot:
-        view.treeStates[root].restoreExpansionState(expansions[root])
+        view.trees[root].table.restoreExpansionState(expansions[root])
       view.selectRoot(selected)
       view.markDirty()
     except CatchableError as e:
       log lvlError, "Failed to restore file explorer session: ", e.msg
 
   proc newFileExplorerView(workspace: Workspace, vfs: VFS): FileExplorerView =
-    result = FileExplorerView(workspace: workspace, vfs: vfs)
+    let view = FileExplorerView(workspace: workspace, vfs: vfs)
+    result = view
     for root in FileExplorerRoot:
-      result.treeStates[root] = newTreeTable(TreeCursor())
-    result.renderNuiImpl = proc(
+      view.trees[root] = view.newExplorerTree(root)
+    view.renderNuiImpl = proc(
         view: View, nui: var UiBuilder) {.gcsafe, raises: [].} =
       renderFileExplorerNui(view.FileExplorerView, nui)
-    result.kindImpl = proc(self: View): string = kind(self.FileExplorerView)
-    result.descImpl = proc(self: View): string = desc(self.FileExplorerView)
-    result.displayImpl = proc(self: View): string = display(self.FileExplorerView)
-    result.copyImpl = proc(self: View): View = copy(self.FileExplorerView)
-    result.saveLayoutImpl = proc(
+    view.getEventHandlersImpl = proc(
+        self: View, inject: Table[string, EventHandler]): seq[EventHandler] =
+      let explorer = self.FileExplorerView
+      let focused = getServiceChecked(PlatformService).platform.nui.focusedNode
+      explorer.trees[explorer.root].getEventHandlers(focused)
+    view.kindImpl = proc(self: View): string = kind(self.FileExplorerView)
+    view.descImpl = proc(self: View): string = desc(self.FileExplorerView)
+    view.displayImpl = proc(self: View): string = display(self.FileExplorerView)
+    view.copyImpl = proc(self: View): View = copy(self.FileExplorerView)
+    view.saveLayoutImpl = proc(
         self: View, discardedViews: HashSet[Id]): JsonNode =
       saveLayout(self.FileExplorerView, discardedViews)
-    result.saveStateImpl = proc(self: View): JsonNode =
+    view.saveStateImpl = proc(self: View): JsonNode =
       saveState(self.FileExplorerView)
-    result.fileExplorerRefresh()
+    if workspace != nil:
+      view.scanListener = workspace.onCachedFilesUpdated.subscribe(
+        proc() {.gcsafe, raises: [].} = view.workspaceScanned())
+    view.syncWorkspaceTree()
 
   proc fileExplorerToggle(view: FileExplorerView) {.gcsafe, raises: [].} =
     let layout = getServiceChecked(LayoutService)
     if layout.isViewVisible(view):
       layout.closeView(view, keepHidden = false, restoreHidden = false)
     else:
-      view.fileExplorerRefresh()
+      if view.root == VirtualFileSystemRoot:
+        view.fileExplorerRefresh()
       layout.addView(view, slot = "#small-left", focus = true)
 
   include generated/file_explorer_commands

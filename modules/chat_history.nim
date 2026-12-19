@@ -1,7 +1,6 @@
 #use layout command_service text_editor_component input_handler markdown_renderer
 import std/[base64, json, math, options, sets, strutils, tables]
 from std/unicode import runeLen
-from nuigi/widgets/tree_table import TreeTable, TreeTableExpansionEntry
 import service, view, platform
 from scripting_api import Backend
 import input_handler/input_handler
@@ -304,8 +303,8 @@ type
     sessionsLoading: bool
     sessionsHaveMore: bool
     sessionProviders: seq[ChatSessionProvider]
-    sessionTree: TreeTable
-    sessionTreeRoot: RootRef ## Cached `ChatSessionNode` tree; reset whenever its inputs change.
+    sessionTreeState: RootRef ## `ChatSessionTreeState` with the tree view, created on demand.
+    sessionTreeDirty: bool ## The item tree has to be rebuilt because its inputs changed.
     sessionTreeAutoExpanded: HashSet[string]
     sessionTreeExpandRequested: bool
     sessionListRequested: bool
@@ -674,15 +673,17 @@ proc restorePrompt*(self: ChatHistoryView, prompt: ChatPrompt) =
   chatHistoryRestorePrompt(self, prompt)
 
 when implModule:
-  import std/[algorithm, json, options, os, sets, strutils, tables, times]
-  import misc/[custom_logger, id, jsonex, myjsonutils]
+  import std/[algorithm, json, options, os, sets, strutils, tables]
+  from std/times import fromUnix, local, format, DateTime, Time, `$`, `<`, `-`, now, toTime, toUnix, epochTime
+  import misc/[custom_logger, id, jsonex, myjsonutils, custom_async]
   import nuigi/debug/profiler
   import layout/[layout, layouts], command_service, config_provider, platform, view_panel
   import document, document_editor, text_editor_component
   import markdown_renderer
   import nimsumtree/[arc, rope]
   import nuigi
-  import custom_widgets, tree_table_session
+  import custom_widgets, tree_table_session, tree_view
+  import misc/[item_tree, item_tree_filter]
   import nuigi/widgets/tree_table
   import nuigi/core/[arena, array_view]
   import nuigi/core/vecmath as nuiMath
@@ -1295,7 +1296,7 @@ when implModule:
     self.sessionsLoading = loading
     self.sessionErrors = errors
     self.sessionsHaveMore = hasMore
-    self.sessionTreeRoot = nil
+    self.sessionTreeDirty = true
     self.markDirty()
 
   proc chatHistorySetPresentationStatus(self: ChatHistoryView,
@@ -1345,7 +1346,7 @@ when implModule:
   proc chatHistorySetSessionProviders(self: ChatHistoryView,
       providers: seq[ChatSessionProvider], defaultLocation: string) =
     self.sessionProviders = providers
-    self.sessionTreeRoot = nil
+    self.sessionTreeDirty = true
     if self.newSessionProvider.len > 0 and not self.creatingSession:
       var found = false
       for provider in providers:
@@ -1367,7 +1368,7 @@ when implModule:
   proc cancelSessionCreation(self: ChatHistoryView) =
     if self.creatingSession:
       self.sessionCreationNotice = "The session may still be created. Refresh the list before retrying."
-      self.sessionTreeRoot = nil
+      self.sessionTreeDirty = true
     if self.onSessionCreateCancelled != nil:
       self.onSessionCreateCancelled(self)
     self.newSessionProvider = ""
@@ -3463,42 +3464,37 @@ when implModule:
 
   type
     ChatSessionNodeKind = enum
-      csRoot, csNotice, csProvider, csSession, csMessage, csMore
+      csNotice, csProvider, csSession, csMessage, csMore
 
-    # Rebuilt only when the sessions, providers or notices change.
-    ChatSessionNode = ref object of RootObj
+    # Item of the session tree. The key is unique among siblings.
+    ChatSessionItem = object
       kind: ChatSessionNodeKind
-      parent: ChatSessionNode
-      children: seq[ChatSessionNode]
       key: string
       label: string
       isError: bool
-      view: ChatHistoryView
       provider: ChatSessionProvider
       session: ChatSessionEntry
-      index: int
-      path: seq[int]
 
-    ChatSessionCursor = ref object of TreeCursor
-      node: ChatSessionNode
+    ChatSessionTreeState = ref object of RootObj
+      tree: TreeView[ChatSessionItem]
 
-  proc attach(parent, node: ChatSessionNode) =
-    node.parent = parent
-    node.index = parent.children.len
-    node.path = parent.path & node.index
-    parent.children.add node
+  const FieldTitle = 0.MatchField
 
   proc providerKey(providerId, source: string): string =
     if providerId.len > 0: providerId else: source
 
-  proc buildSessionTree(self: ChatHistoryView): ChatSessionNode =
-    result = ChatSessionNode(kind: csRoot, key: "sessions", view: self)
+  proc sessionItemKey(item: ChatSessionItem): string = item.key
+
+  proc sessionItemCanExpand(item: ChatSessionItem): bool = item.kind == csProvider
+
+  proc buildSessionTree(self: ChatHistoryView): ItemTree[ChatSessionItem] =
+    var root = TreeBuilder[ChatSessionItem]()
     if self.sessionCreationNotice.len > 0:
-      result.attach ChatSessionNode(kind: csNotice, key: "notice:creation",
-        label: self.sessionCreationNotice, view: self)
+      root.add ChatSessionItem(kind: csNotice, key: "notice:creation",
+        label: self.sessionCreationNotice)
     if self.sessionsLoading:
-      result.attach ChatSessionNode(kind: csNotice, key: "notice:loading",
-        label: "Loading sessions...", view: self)
+      root.add ChatSessionItem(kind: csNotice, key: "notice:loading",
+        label: "Loading sessions...")
 
     var providers = self.sessionProviders
     var known = initHashSet[string]()
@@ -3522,89 +3518,44 @@ when implModule:
         result = cmp(a.id, b.id))
 
     for provider in providers:
-      let providerNode = ChatSessionNode(kind: csProvider, key: "provider:" & provider.id,
-        label: provider.label, provider: provider, view: self)
-      result.attach providerNode
+      let providerKeyStr = "provider:" & provider.id
+      var children = TreeBuilder[ChatSessionItem]()
       for index, error in self.sessionErrors:
         if providerKey(error.providerId, error.source) == provider.id:
-          providerNode.attach ChatSessionNode(kind: csMessage,
-            key: providerNode.key & "/error:" & $index, label: error.message,
-            isError: true, view: self)
+          children.add ChatSessionItem(kind: csMessage,
+            key: providerKeyStr & "/error:" & $index, label: error.message, isError: true)
       for session in self.sessions:
         if providerKey(session.providerId, session.source) == provider.id:
-          providerNode.attach ChatSessionNode(kind: csSession,
-            key: providerNode.key & "/session:" & session.id, session: session, view: self)
+          children.add ChatSessionItem(kind: csSession,
+            key: providerKeyStr & "/session:" & session.id,
+            label: session.title.splitWhitespace().join(" "), session: session)
+      let index = root.add ChatSessionItem(kind: csProvider, key: providerKeyStr,
+        label: provider.label, provider: provider)
+      let childTree = children.build()
+      if childTree.len > 0:
+        root.addChild(index, childTree)
 
     if not self.sessionsLoading and providers.len == 0:
-      result.attach ChatSessionNode(kind: csNotice, key: "notice:empty",
-        label: "No sessions are available.", view: self)
+      root.add ChatSessionItem(kind: csNotice, key: "notice:empty",
+        label: "No sessions are available.")
     if self.sessionsHaveMore and self.onSessionsRequested != nil:
-      result.attach ChatSessionNode(kind: csMore, key: "more", view: self)
+      root.add ChatSessionItem(kind: csMore, key: "more")
+    root.build()
 
-  proc applyNode(cursor: ChatSessionCursor, node: ChatSessionNode) =
-    cursor.node = node
-    cursor.fieldName = node.label
-    cursor.path = node.path
-    cursor.index = node.index
-
-  proc cursorAt(node: ChatSessionNode): ChatSessionCursor =
-    result = ChatSessionCursor()
-    result.applyNode(node)
-
-  method clone(cursor: ChatSessionCursor): TreeCursor =
-    result = ChatSessionCursor(node: cursor.node)
-    result.fieldName = cursor.fieldName
-    result.path = cursor.path
-    result.index = cursor.index
-
-  method cursorKey(cursor: ChatSessionCursor): string =
-    cursor.node.key
-
-  method childCount(cursor: ChatSessionCursor): int =
-    cursor.node.children.len
-
-  method enterChild(cursor: ChatSessionCursor): bool =
-    if cursor.node.children.len == 0:
-      return false
-    cursor.applyNode(cursor.node.children[0])
-    true
-
-  method exitChild(cursor: ChatSessionCursor): bool =
-    if cursor.node.parent == nil:
-      return false
-    cursor.applyNode(cursor.node.parent)
-    true
-
-  proc moveBy(cursor: ChatSessionCursor, count: int): bool =
-    let parent = cursor.node.parent
-    if parent == nil:
-      return false
-    let target = cursor.node.index + count
-    if target < 0 or target >= parent.children.len:
-      return false
-    cursor.applyNode(parent.children[target])
-    true
-
-  method moveNext(cursor: ChatSessionCursor, count: int = 1): bool =
-    cursor.moveBy(count)
-
-  method movePrev(cursor: ChatSessionCursor, count: int = 1): bool =
-    cursor.moveBy(-count)
-
-  proc autoExpandSessionNode(self: ChatHistoryView, b: var UiBuilder, cursor: TreeCursor,
-      node: ChatSessionNode) =
+  proc autoExpandSessionNode(self: ChatHistoryView, b: var UiBuilder, row: TreeViewRow) =
     # The tree table keeps a single pending expansion, so request one node per frame.
-    if node.key notin self.sessionTreeAutoExpanded and not self.sessionTreeExpandRequested:
+    if row.key notin self.sessionTreeAutoExpanded and not self.sessionTreeExpandRequested:
       self.sessionTreeExpandRequested = true
-      self.sessionTreeAutoExpanded.incl node.key
-      discard b.requestTreeTableExpand(cursor)
+      self.sessionTreeAutoExpanded.incl row.key
+      discard b.requestTreeTableExpand(row.cursor)
       self.markDirty()
 
-  proc renderSessionProviderRow(self: ChatHistoryView, b: var UiBuilder, cursor: TreeCursor,
-      entry: ChatSessionNode) =
-    let provider = entry.provider
+  proc renderSessionProviderRow(self: ChatHistoryView, b: var UiBuilder, item: ChatSessionItem,
+      row: TreeViewRow) =
+    let cursor = row.cursor
+    let provider = item.provider
     let providerLabel: string = provider.label
-    self.autoExpandSessionNode(b, cursor, entry)
+    self.autoExpandSessionNode(b, row)
     b.layoutVertical("chat-session-provider"):
       discard b.fitY().backendGap(3)
       var buttonClicked = false
@@ -3619,7 +3570,7 @@ when implModule:
           if b.smallIconButton("Refresh sessions", SessionRefreshIcon, "⟳"):
             buttonClicked = true
             self.sessionCreationNotice = ""
-            self.sessionTreeRoot = nil
+            self.sessionTreeDirty = true
             let callback = self.onProviderSessionsRequested
             let providerId = provider.id
             b.enqueueNextFrame(proc() = callback(self, providerId))
@@ -3662,8 +3613,9 @@ when implModule:
           if b.chatSessionAction(if self.creatingSession: "Stop waiting" else: "Cancel new session"):
             self.cancelSessionCreation()
 
-  proc renderSessionEntryRow(self: ChatHistoryView, b: var UiBuilder, entry: ChatSessionNode) =
-    let session {.cursor.} = entry.session
+  proc renderSessionEntryRow(self: ChatHistoryView, b: var UiBuilder, item: ChatSessionItem,
+      row: TreeViewRow) =
+    let session {.cursor.} = item.session
     let rowClicked = b.wasClicked(includeChildren = true)
     b.node("chat-session-entry"):
       discard b.fitY().flexLayout().alignItems(FlexAlignCenter).backendGap(8, 1)
@@ -3671,7 +3623,11 @@ when implModule:
         b.debugName("chat-session-title")
         discard b.fitY().flex(1, 1, 0).minWidth(0).maskChildren()
           .textStyleIndex(int(UiStyleIndexDefaultText))
-          .text(session.title.splitWhitespace().join(" "))
+          .text(item.label)
+        let positions = row.matchPositions(FieldTitle)
+        if positions.len > 0 and b.measureStyledText != nil:
+          discard b.textRuns(matchRuns(item.label, positions,
+            b.themeStyle(UiStyleIndexAccent)[].fillColor))
       if session.updatedAt > 0:
         b.node:
           b.debugName("chat-session-time")
@@ -3689,42 +3645,56 @@ when implModule:
         self.markDirty()
         callback(self, sessionId))
 
-  proc renderSessionTreeRow(b: var UiBuilder, cursor: TreeCursor, index: int)
-      {.nimcall, gcsafe, raises: [].} =
-    {.cast(gcsafe).}:
-      try:
-        let node = ChatSessionCursor(cursor).node
-        let view = node.view
-        case node.kind
-        of csProvider: view.renderSessionProviderRow(b, cursor, node)
-        of csSession: view.renderSessionEntryRow(b, node)
-        of csNotice, csMessage:
-          b.chatText(node.label, if node.isError: UiStyleIndexErrorText else: UiStyleIndexMutedText)
-        of csMore:
-          if b.chatSessionAction(if view.sessionsLoading: "Loading more..." else: "Load more"):
-            if not view.sessionsLoading:
-              let callback = view.onSessionsRequested
-              b.enqueueNextFrame(proc() = callback(view, true))
-        of csRoot: discard
-      except:
-        discard
+  proc renderSessionItem(self: ChatHistoryView, b: var UiBuilder, item: ChatSessionItem,
+      row: TreeViewRow) =
+    case item.kind
+    of csProvider: self.renderSessionProviderRow(b, item, row)
+    of csSession: self.renderSessionEntryRow(b, item, row)
+    of csNotice, csMessage:
+      b.chatText(item.label, if item.isError: UiStyleIndexErrorText else: UiStyleIndexMutedText)
+    of csMore:
+      if b.chatSessionAction(if self.sessionsLoading: "Loading more..." else: "Load more"):
+        if not self.sessionsLoading:
+          let callback = self.onSessionsRequested
+          b.enqueueNextFrame(proc() = callback(self, true))
+
+  proc sessionTreeView(self: ChatHistoryView): TreeView[ChatSessionItem] =
+    if self.sessionTreeState == nil:
+      let view = self
+      let tree = newTreeView[ChatSessionItem]("chat-session-tree-view",
+        proc(b: var UiBuilder, item: ChatSessionItem, row: TreeViewRow) {.gcsafe, raises: [].} =
+          {.cast(gcsafe).}:
+            try:
+              view.renderSessionItem(b, item, row)
+            except Exception:
+              discard,
+        sessionItemKey, sessionItemCanExpand)
+      tree.setMatcher(fuzzyMatcher[ChatSessionItem]([
+        FuzzyField[ChatSessionItem](id: FieldTitle, weight: 1.0,
+          text: proc(item: ChatSessionItem): string {.gcsafe, raises: [].} =
+            if item.kind in {csSession, csProvider}: item.label else: "")]))
+      tree.searchHint = "Search sessions..."
+      tree.showOptions = false
+      tree.options.columns = @[tableColumnFill()]
+      tree.options.showIndentationLines = true
+      tree.options.highlightHoveredRow = true
+      tree.options.expandCollapseButtons = false
+      tree.options.indentationStep = 12.0'f32
+      tree.setFilterOptions(FilterOptions(scope: AllNodes, display: WithParents,
+        sort: PerNodeSort, trackBest: 3))
+      tree.onViewChanged = proc() {.gcsafe, raises: [].} = view.markDirty()
+      self.sessionTreeState = ChatSessionTreeState(tree: tree)
+      self.sessionTreeDirty = true
+    ChatSessionTreeState(self.sessionTreeState).tree
 
   proc buildSessionEntries(self: ChatHistoryView, b: var UiBuilder) =
     prof("chatHistory.buildSessionEntries")
-    if self.sessionTree == nil:
-      self.sessionTree = newTreeTable(TreeCursor())
+    let tree = self.sessionTreeView()
     self.sessionTreeExpandRequested = false
-    var options = defaultTreeTableOptions()
-    options.columns = @[tableColumnFill()]
-    options.hideRoot = true
-    options.showIndentationLines = true
-    options.highlightHoveredRow = true
-    options.expandCollapseButtons = false
-    options.indentationStep = 12.0'f32
-    if self.sessionTreeRoot == nil:
-      self.sessionTreeRoot = self.buildSessionTree()
-    b.treeTable(self.sessionTree, cursorAt(ChatSessionNode(self.sessionTreeRoot)), options,
-      renderSessionTreeRow)
+    if self.sessionTreeDirty:
+      self.sessionTreeDirty = false
+      tree.setTree(self.buildSessionTree())
+    b.build(tree)
 
   proc buildSessionList(self: ChatHistoryView, b: var UiBuilder) =
     self.interactionInputNodes.setLen(0)
@@ -3774,7 +3744,10 @@ when implModule:
           b.focusedNode in self.interactionInputNodes))
     let dirty = self.dirty or (textInputFocused and
       (input.textInput.len > 0 or input.keysPressed != {} or
-        input.keysRepeated != {} or input.keysReleased != {}))
+        input.keysRepeated != {} or input.keysReleased != {})) or
+      (self.showSessions and b.focusedNode != noneNodeId() and
+        (input.textInput.len > 0 or input.keysPressed != {} or
+          input.keysRepeated != {} or input.keysReleased != {}))
     self.resetDirty()
     if self.onRendered != nil:
       self.onRendered(self)
@@ -3803,9 +3776,9 @@ when implModule:
         "context": self.sessionIdentity.context}
       result["agentChat"]["providerName"] = %self.sessionIdentity.providerName
       result["agentChat"]["sessionName"] = %self.sessionIdentity.sessionName
-    if self.sessionTree != nil:
+    if self.sessionTreeState != nil:
       result["sessionTree"] = %*{
-        "expansion": self.sessionTree.saveTreeExpansion(),
+        "expansion": self.sessionTreeView().table.saveTreeExpansion(),
         "autoExpanded": self.sessionTreeAutoExpanded.saveTreeDefaults()}
 
   proc restoreSessionTree(view: ChatHistoryView, data: JsonNode) =
@@ -3816,8 +3789,7 @@ when implModule:
         loadTreeExpansion(data["expansion"]) else: @[]
       let defaults = if data.hasKey("autoExpanded"):
         loadTreeDefaults(data["autoExpanded"]) else: initHashSet[string]()
-      view.sessionTree = newTreeTable(TreeCursor())
-      view.sessionTree.restoreExpansionState(expansion)
+      view.sessionTreeView().table.restoreExpansionState(expansion)
       view.sessionTreeAutoExpanded = defaults
     except CatchableError as e:
       log lvlError, "Failed to restore chat session tree state: ", e.msg
@@ -3855,6 +3827,10 @@ when implModule:
         inject: Table[string, EventHandler]): seq[EventHandler] =
       let history = self.ChatHistoryView
       let platform = getServiceChecked(PlatformService).platform
+      if history.showSessions and history.sessionTreeState != nil:
+        let handlers = history.sessionTreeView().getEventHandlers(platform.nui.focusedNode)
+        if handlers.len > 0:
+          return handlers
       if platform.nui.focusedNode == noneNodeId() or
           ((history.showSessions or platform.nui.focusedNode != history.promptNodeId) and
             (history.showSessions != history.interactionInputSessionList or
