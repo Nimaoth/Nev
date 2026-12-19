@@ -288,8 +288,10 @@ proc convertPalette(source: JsonNode, light: bool): JsonNode =
   widget("card", sourceColor(colors, "editorWidget.background", secondary), border)
   widget("button", TRANSPARENT, TRANSPARENT)
   widget("button-hover", shifted(view, light, 0.22), TRANSPARENT)
-  widget("checkbox", sourceColor(colors, "settings.checkboxBackground", input), border)
-  widget("checkbox-hover", sourceColor(colors, "settings.checkboxBackground", input), accent)
+  let checkbox = sourceColor(colors, "settings.checkboxBackground", input)
+  let checkboxBackground = if opaqueOver(checkbox, view) == view: shifted(view, false, 0.08) else: checkbox
+  widget("checkbox", checkboxBackground, border)
+  widget("checkbox-hover", checkboxBackground, accent)
   widget("checkbox-mark slider-fill slider-handle accent", accent)
   widget("slider-track", input, border)
   widget("slider-track-hover", hover, border)
