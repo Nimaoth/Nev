@@ -39,7 +39,7 @@ requires "https://github.com/Nimaoth/asynctools#214b057"
 requires "https://github.com/Nimaoth/zippy#ab4d3d52e966b725cad2468aa0594da5db7fa2ac"
 requires "https://github.com/ba0f3/libssh2.nim#a5cf5180cddf864b1bddbb0d35b3b5c499160176"
 requires "https://github.com/ba0f3/ssh2.nim#b45447fa3892024eb5ceb5d1516beba57bd68d05"
-requires "https://github.com/Nimaoth/nimtreesitter#9c0b5d9220bec103c7a6a9c7984b315c5c2fee72"
+requires "https://github.com/Nimaoth/nimtreesitter#91966c085afdf2aef7ab44b820be55d30f64966a"
 requires "https://github.com/Nimaoth/nuigi#2ed7f7015c0537e1cb4c2df644ad288ca5d9ec3d"
 
 # Put custom build commands which shouldn't be commited in nev.nimble
