@@ -24,6 +24,8 @@ type ToastStyle* {.pure.} = enum Minimal = "minimal", Box = "box"
 
 type CommandLineLocation* {.pure.} = enum StatusLine = "status-line", Floating = "floating"
 
+type ToolbarLocation* {.pure.} = enum Left = "left", Right = "right", Top = "top", Bottom = "bottom", Hidden = "hidden"
+
 type DiagnosticsLocation* {.pure.} = enum LineEnd = "line-end", Below = "below", LineEndOrBelow = "line-end-or-below"
 
 # CommandServerRegistrySettings - command-server.registry
@@ -65,10 +67,10 @@ proc setUiToastMax*(s: ConfigStore, value: int) =
   s.set("ui.toast.max", value)
 
 # ToolbarSettings - ui.toolbar
-proc getUiToolbarEnabled*(s: ConfigStore, def = bool.default): bool =
-  s.get("ui.toolbar.enabled", def)
-proc setUiToolbarEnabled*(s: ConfigStore, value: bool) =
-  s.set("ui.toolbar.enabled", value)
+proc getUiToolbarLocation*(s: ConfigStore, def = ToolbarLocation.default): ToolbarLocation =
+  s.get("ui.toolbar.location", def)
+proc setUiToolbarLocation*(s: ConfigStore, value: ToolbarLocation) =
+  s.set("ui.toolbar.location", value)
 
 # ViewPanelSettings - ui.view-panel
 proc getUiViewPanelPadding*(s: ConfigStore, def = float.default): float =

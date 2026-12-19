@@ -178,7 +178,7 @@ This file documents most settings. Some settings are not documented yet. You mig
 | `ui.toast.duration` | int | 8000 | How long toasts are displayed for, in milliseconds. |
 | `ui.toast.max` | int | 5 | Max number of toast to show at a time |
 | `ui.toast.style` | "minimal", "box" | "minimal" | Animate toast positions |
-| `ui.toolbar.enabled` | bool | true | Show the toolbar with icon buttons on the left side of the window. |
+| `ui.toolbar.location` | "left", "right", "top", "bottom", "hidden" | "left" | Where the toolbar with icon buttons is displayed: left, right, top or bottom of the main content, or hidden. At the bottom it is centered inside the status bar. |
 | `ui.ui-font-family` | string | "app://fonts/Ubuntu/Ubuntu-Regular.ttf" | Full path to the regular UI font file. |
 | `ui.ui-font-family-bold` | string | "app://fonts/Ubuntu/Ubuntu-Bold.ttf" | Full path to the bold UI font file. |
 | `ui.ui-font-family-bold-italic` | string | "app://fonts/Ubuntu/Ubuntu-BoldItalic.ttf" | Full path to the bold italic UI font file. |

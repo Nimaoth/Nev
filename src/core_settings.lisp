@@ -17,6 +17,8 @@
 
   (enum CommandLineLocation status-line floating)
 
+  (enum ToolbarLocation left right top bottom hidden)
+
   (enum DiagnosticsLocation line-end below line-end-or-below)
 
   (group CommandServerRegistrySettings "command-server.registry"
@@ -44,8 +46,8 @@
       "Max number of toast to show at a time"))
 
   (group ToolbarSettings "ui.toolbar"
-    (setting enabled "bool" true
-      "Show the toolbar with icon buttons on the left side of the window."))
+    (setting location "ToolbarLocation" left
+      "Where the toolbar with icon buttons is displayed: left, right, top or bottom of the main content, or hidden. At the bottom it is centered inside the status bar."))
 
   (group ViewPanelSettings "ui.view-panel"
     (setting padding "float" 1.0

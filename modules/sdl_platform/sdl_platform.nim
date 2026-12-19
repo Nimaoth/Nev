@@ -1,4 +1,4 @@
-#use theme command_service session
+#use theme command_service session status_line
 import platform
 import compilation_config
 
@@ -16,7 +16,7 @@ when implModule:
   import nuigi/core/vecmath as nuiMath
   import misc/[custom_logger, util, event, timer, custom_async, custom_unicode, process_memory]
   from misc/render_command import FontInfo, UINodeFlag, UINodeFlags, contains, `==`
-  import app_options, vfs, vfs_service, service, command_service
+  import app_options, vfs, vfs_service, service, command_service, status_line
   import nimsumtree/arc
   from std/times import now, format, getTime, toUnix
   import ./sdl_capture
@@ -1135,7 +1135,8 @@ when implModule:
   {.pop: raises.}
   {.pop: gcsafe.}
   # ----- settings view content -----
-  proc buildSettingsMetricRow(self: SdlPlatform, b: var UiBuilder, prefix: string, metric: int, maxY: float32, precision: int) {.raises: [Exception].} =
+  proc buildSettingsMetricRow(self: SdlPlatform, b: var UiBuilder, prefix: string, metric: int, maxY: float32, precision: int,
+      plotSize = nuiMath.vec2(100.0'f32, 40.0'f32)) {.raises: [Exception].} =
     try:
       b.layoutHorizontal:
         discard b.fit().gap(8)
@@ -1148,10 +1149,13 @@ when implModule:
             prefix & ": " & formatFloat(self.plotMetricAvg(metric, 50).float64, ffDecimal, precision)
         b.node:
           b.debugName("settings-metric-plot")
-          let plotSize = nuiMath.vec2(100.0'f32, 40.0'f32)
           discard b.size(plotSize).backgroundColor(b.themeStyle(UiStyleIndexStage)[].fillColor)
           let nodeIdx = b.currentNodeIndex()
-          let nodeAbs = b.absoluteNodePos(nodeIdx)
+          let nodeId = b.currentNode.id
+          let nodeAbs = if b.previousNodeIndex(nodeId, nodeIdx) >= 0:
+            b.absoluteNodePosPrev(nodeId, nodeIdx)
+          else:
+            b.absoluteNodePos(nodeIdx)
           let style = b.nodeStyle(b.currentNode)
           let contentPos = nodeAbs + nuiMath.vec2(style.paddingX, style.paddingY)
           let contentSize = plotSize - nuiMath.vec2(style.paddingX * 2.0'f32, style.paddingY * 2.0'f32)
@@ -2749,6 +2753,25 @@ when implModule:
           discard
 
       getServiceChecked(SessionService).addSaveHandler("window", save, load)
+
+      if getService(StatusLineService).getSome(statusLine):
+        proc addMetricRenderer(name, label: string, metric: int, maxY: float32, precision: int) =
+          statusLine.addRendererNui name, proc(nui: var UiBuilder) {.gcsafe, raises: [].} =
+            {.cast(gcsafe).}:
+              try:
+                let height = max(1.0'f32, ceil(platform.totalLineHeight.float32))
+                self.buildSettingsMetricRow(nui, label, metric, maxY, precision,
+                  nuiMath.vec2(50.0'f32, height))
+              except Exception:
+                discard
+
+        addMetricRenderer("sdl.fps", "FPS", 0, 120, 0)
+        addMetricRenderer("sdl.frame", "Total frame", 1, 20, 1)
+        addMetricRenderer("sdl.processing", "Processing", 2, 8, 1)
+        when defined(emscripten):
+          addMetricRenderer("sdl.memory", "WASM memory (MiB)", 3, 1, 1)
+        else:
+          addMetricRenderer("sdl.memory", "Memory (MiB)", 3, 1, 1)
 
 elif implModule:
   proc init_module_sdl_platform*() {.cdecl, exportc, dynlib.} =

@@ -204,6 +204,7 @@ proc updateWidgetTreeNui*(self: App, nui: var UiBuilder, frameIndex: int) {.rais
 
     let statusLine = getServiceChecked(StatusLineService)
     let commandLineLocation = runtimeConfig.getUiCommandLineLocation()
+    let toolbarLocation = runtimeConfig.getUiToolbarLocation()
     let commandLineEditor = commands.commandLineEditor
     let commandLineActive =
       commandLineEditor != nil and commands.commandLineMode
@@ -214,7 +215,7 @@ proc updateWidgetTreeNui*(self: App, nui: var UiBuilder, frameIndex: int) {.rais
         commandLineEditor.markDirty(notify=false)
 
     let statusLineMinHeight =
-      getServiceChecked(PlatformService).platform.totalLineHeight.float32
+      ceil(getServiceChecked(PlatformService).platform.totalLineHeight.float32)
     let statusBackground =
       if themes.theme != nil and themes.theme.colors.hasKey("status-line.background"):
         toUiColorNui(themes.theme.colors["status-line.background"])
@@ -241,12 +242,14 @@ proc updateWidgetTreeNui*(self: App, nui: var UiBuilder, frameIndex: int) {.rais
               commandLineLocation == core_settings.CommandLineLocation.StatusLine:
             discard nui.backgroundColor(nui.themeStyle(UiStyleIndexTabBarItemActive)[].fillColor)
       nui.layoutHorizontalReverse("nui-status-line"):
-        discard nui.fillX().fitY().minHeight(statusLineMinHeight)
+        discard nui.fillX().height(statusLineMinHeight)
           .fillBackground().styleIndex(UiStyleIndexHeader).backendPaddingX(6).backendPaddingY(1)
           .backendGap(8).cornerRadius(0).backgroundColor(statusBackground)
         if commandLineActive and
             commandLineLocation == core_settings.CommandLineLocation.StatusLine:
           discard nui.backgroundColor(nui.themeStyle(UiStyleIndexTabBarItemActive)[].fillColor)
+        if toolbarLocation == core_settings.ToolbarLocation.Bottom:
+          getServiceChecked(ToolbarService).renderNui(nui, toolbarLocation)
         # Left side: status sections from config
         nui.layoutHorizontal("nui-status-left"):
           discard nui.fit().backendGap(8)
@@ -304,19 +307,28 @@ proc updateWidgetTreeNui*(self: App, nui: var UiBuilder, frameIndex: int) {.rais
               commandLineEditor.renderNui(nui)
       statusBarHeight = nui.lastNode.size.y + statusBottomPad
       let h = nui.currentNode.size.y - statusBarHeight
-      nui.layoutHorizontal("nui-main-row"):
+      template mainRowContent() =
         # The row owns the background and padding so the toolbar shares them
         # with the main area. styleIndex first, it would reset padding/gap.
         discard nui.fillX().height(h).styleIndex(UiStyleIndexWindowTitleBar)
           .fillBackground().backendBorderWidth(0, 0).backendPadding(4)
           .backendGap(4)
-        if runtimeConfig.getUiToolbarEnabled():
-          getServiceChecked(ToolbarService).renderNui(nui)
+        if toolbarLocation in {core_settings.ToolbarLocation.Left, core_settings.ToolbarLocation.Top}:
+          getServiceChecked(ToolbarService).renderNui(nui, toolbarLocation)
         # Main area – renders layout via NUI
         # layoutVertical already creates a node, so we use it directly for the container (no extra nui.node wrapper)
         nui.layoutVertical("nui-main"):
           discard nui.fillX().fillY().backendGap(0)
           layout.renderNui(nui)
+        if toolbarLocation == core_settings.ToolbarLocation.Right:
+          getServiceChecked(ToolbarService).renderNui(nui, toolbarLocation)
+
+      if toolbarLocation == core_settings.ToolbarLocation.Top:
+        nui.layoutVertical("nui-main-row"):
+          mainRowContent()
+      else:
+        nui.layoutHorizontal("nui-main-row"):
+          mainRowContent()
 
     # NUI-GAP: old popups render via OverlayFunction seq with FlushBorders panels
     # flushed per popup; new renders popup.render(nui) directly with no

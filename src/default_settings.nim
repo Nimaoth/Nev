@@ -14,7 +14,7 @@ proc fillDefaultSettings*(s: ConfigStore) =
   s.set("ui.toast.duration", 8000)
   s.set("ui.toast.animation", true)
   s.set("ui.toast.max", 5)
-  s.set("ui.toolbar.enabled", true)
+  s.set("ui.toolbar.location", "left")
   s.set("ui.view-panel.padding", 1)
   s.set("ui.view-panel.gap", 4)
   s.set("ui.view-panel.corner-radius", 8)
