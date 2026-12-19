@@ -1025,7 +1025,7 @@ method addView*(self: Layout, view: View, path: string = "", focus: bool = true)
 
   if insert:
     if self.children.len == self.maxChildren:
-      if self.children[index] of Layout:
+      if index < self.children.len and self.children[index] of Layout:
         return self.children[index].Layout.addView(view, path, focus)
       if replaceLast or index >= self.children.len:
         result = self.children.pop()
