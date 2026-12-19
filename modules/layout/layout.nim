@@ -36,6 +36,7 @@ proc layoutServiceAddViewRegisterView(self: LayoutService, view: View, last: boo
 proc layoutServiceShowView(self: LayoutService, view: View, slot: string = "", focus: bool = true, addToHistory: bool = true)
 proc layoutServiceCloseView(self: LayoutService, view: View, keepHidden: bool = false, restoreHidden: bool = true)
 proc layoutServiceTryGetCurrentView(self: LayoutService): Option[View]
+proc layoutServiceTryGetPreviousView(self: LayoutService): Option[View]
 proc layoutServiceFocusView(self: LayoutService, slot: string)
 proc layoutServiceAddViewFactory(self: LayoutService, name: string, create: CreateView, override: bool = false)
 proc layoutServicePushSelectorPopup(self: LayoutService, builder: SelectorPopupBuilder): ISelectorPopup
@@ -101,6 +102,7 @@ proc getViewForEditor*(self: LayoutService, editor: DocumentEditor): Option[View
 proc showView*(self: LayoutService, view: View, slot: string = "", focus: bool = true, addToHistory: bool = true) = self.layoutServiceShowView(view, slot, focus, addToHistory)
 proc closeView*(self: LayoutService, view: View, keepHidden: bool = false, restoreHidden: bool = true) = self.layoutServiceCloseView(view, keepHidden, restoreHidden)
 proc tryGetCurrentView*(self: LayoutService): Option[View] = self.layoutServiceTryGetCurrentView()
+proc tryGetPreviousView*(self: LayoutService): Option[View] = self.layoutServiceTryGetPreviousView()
 proc focusView*(self: LayoutService, slot: string) = layoutServiceFocusView(self, slot)
 proc addViewFactory*(self: LayoutService, name: string, create: CreateView, override: bool = false) = self.layoutServiceAddViewFactory(name, create, override)
 proc pushSelectorPopup*(self: LayoutService, builder: SelectorPopupBuilder): ISelectorPopup = self.layoutServicePushSelectorPopup(builder)
@@ -624,6 +626,17 @@ when implModule:
       self.fallbackView.some
     else:
       View.none
+
+  proc layoutServiceTryGetPreviousView(self: LayoutService): Option[View] =
+    ## The view which was focused before the current one.
+    let self = self.LayoutServiceImpl
+    let current = self.layout.activeLeafView()
+    for i in countdown(self.focusHistory.len - 1, 0):
+      let id = self.focusHistory[i]
+      if current != nil and id == current.id:
+        continue
+      return self.layoutServiceGetView(id)
+    return View.none
 
   proc tryGetCurrentEditorView*(self: LayoutService): Option[EditorView] =
     let self = self.LayoutServiceImpl

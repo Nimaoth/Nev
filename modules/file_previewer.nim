@@ -41,6 +41,7 @@ when implModule:
       currentLocation: Option[Cursor]
       currentStaged: bool
       currentDiff: bool
+      currentDiffTarget: string
       currentLoadTask: Future[void]
       customPreviewEditor: DocumentEditor
       customPreviewView: EditorView
@@ -117,6 +118,24 @@ when implModule:
 
     self[] = default(typeof(self[]))
 
+  proc itemDiffTarget(item: FinderItem): string =
+    ## Items may carry a `diffTarget` (the old side of the diff, e.g. a file at a parent commit).
+    try:
+      let json = item.data.parseJson
+      if json.kind == JObject and json.hasKey("diffTarget") and json["diffTarget"].kind == JString:
+        return json["diffTarget"].getStr
+    except CatchableError:
+      discard
+
+  proc startPreviewDiff(self: FilePreviewer) =
+    let commands = self.editor.getCommandComponent().get
+    if self.currentDiffTarget.len > 0:
+      commands.executeCommand(&"""start-diff {$(%self.currentDiffTarget)} true""")
+    elif self.currentDiff:
+      commands.executeCommand(&"""start-diff "" true {self.currentStaged}""")
+    else:
+      commands.executeCommand(&"""close-diff""")
+
   proc loadAsync(self: FilePreviewer): Future[void] {.async.} =
     let revision = self.revision
     let path = self.currentPath
@@ -126,7 +145,7 @@ when implModule:
 
     logScope lvlInfo, &"loadAsync '{path}', (staged: {self.currentStaged}, is file: {isFile}, reuse existing: {self.reuseExistingDocuments}, open new: {self.openNewDocuments})"
 
-    let document = if self.currentStaged or not self.reuseExistingDocuments or not isFile:
+    let document = if self.currentStaged or self.currentDiffTarget.len > 0 or not self.reuseExistingDocuments or not isFile:
       Document.none
     elif self.openNewDocuments:
       self.editors.getOrOpenDocument(path)
@@ -223,10 +242,7 @@ when implModule:
       te.targetSelection = point(0, 0).toRange
       te.centerCursor(point(0, 0), snap = true)
 
-    if self.currentDiff:
-      self.editor.getCommandComponent().get.executeCommand(&"""start-diff "" true {self.currentStaged}""")
-    else:
-      self.editor.getCommandComponent().get.executeCommand(&"""close-diff""")
+    self.startPreviewDiff()
 
     editor.markDirty()
 
@@ -332,7 +348,10 @@ when implModule:
     var location: Option[Cursor]
     var isFile = bool.none
 
-    let fileInfo = item.data.parseJson.jsonTo(VCSFileInfo, Joptions(allowExtraKeys: true)).some.catch: VCSFileInfo.none
+    let diffTarget = itemDiffTarget(item)
+    var fileInfo = VCSFileInfo.none
+    if diffTarget.len == 0:
+      fileInfo = item.data.parseJson.jsonTo(VCSFileInfo, Joptions(allowExtraKeys: true)).some.catch: VCSFileInfo.none
     if fileInfo.isSome:
       path = fileInfo.get.path
       isFile = true.some
@@ -344,6 +363,9 @@ when implModule:
       path = infos.path
       location = infos.location
       isFile = infos.isFile
+    if diffTarget.len > 0:
+      isFile = true.some
+    self.currentDiffTarget = diffTarget
 
     if fileInfo.getSome(fileInfo) and not fileInfo.isUntracked:
       self.currentDiff = true
@@ -370,10 +392,7 @@ when implModule:
         te.targetSelection = point(0, 0).toRange
         te.centerCursor(point(0, 0), snap = true)
 
-      if self.currentDiff:
-        self.editor.getCommandComponent().get.executeCommand(&"""start-diff "" true {self.currentStaged}""")
-      else:
-        self.editor.getCommandComponent().get.executeCommand(&"""close-diff""")
+      self.startPreviewDiff()
 
       self.triggerLoadTask.pause()
 

@@ -1,4 +1,4 @@
-#use command_component layout text_editor_component command_service event_service input_handler toast treesitter session
+#use command_component layout text_editor_component command_service event_service input_handler toast treesitter session selector_popup finder file_previewer
 import std/[options, algorithm, strutils, tables, json, sugar]
 import service
 import component
@@ -22,6 +22,7 @@ when implModule:
   import misc/[render_command]
   import input_handler/input_handler
   import toast
+  import selector_popup/builder, finder, file_previewer
   import nuigi
   import custom_widgets
   import file_icons
@@ -118,6 +119,8 @@ when implModule:
   proc gitUiDiffSelected(view: GitUiView) {.raises: [], gcsafe.}
   proc gitUiPush(view: GitUiView) {.gcsafe, raises: [].}
   proc gitUiPull(view: GitUiView) {.gcsafe, raises: [].}
+  proc gitUiSyncRepo(view: GitUiView) {.gcsafe, raises: [].}
+  proc gitUiShowRevisionFiles(view: GitUiView, node: GitNode) {.gcsafe, raises: [].}
   proc gitUiFetch(view: GitUiView) {.gcsafe, raises: [].}
   proc gitUiStash(view: GitUiView) {.gcsafe, raises: [].}
   proc gitUiStashPop(view: GitUiView) {.gcsafe, raises: [].}
@@ -528,7 +531,7 @@ when implModule:
             if b.wasClicked():
               buttonClicked = true
               view.withRepo(repo):
-                view.gitUiPull()
+                view.gitUiSyncRepo()
         if b.smallIconButton("Refresh", GitRefreshIcon, "⟳", GitActionIconSize, GitActionButtonWidth, metrics.height):
           buttonClicked = true
           asyncSpawn view.refreshStatusAsync()
@@ -662,6 +665,7 @@ when implModule:
   proc renderCommitRow(view: GitUiView, b: var UiBuilder, cursor: TreeCursor, gnode: GitNode) =
     let selected = gnode.key == view.selectedKey
     let rowClicked = b.wasClicked(includeChildren = true)
+    let rowDoubleClicked = b.wasDoubleClicked(includeChildren = true)
     if selected:
       discard b.fillBackground().backgroundColor(b.themeStyle(UiStyleIndexMenuItemSelected)[].fillColor)
     b.node("git-ui-commit"):
@@ -673,6 +677,8 @@ when implModule:
           UiStyleIndexMenuItemSelectedText else: UiStyleIndexDefaultText)).text(gnode.label)
     if rowClicked:
       view.select(gnode)
+    if rowDoubleClicked:
+      view.gitUiShowRevisionFiles(gnode)
 
   proc renderBranchRow(view: GitUiView, b: var UiBuilder, cursor: TreeCursor, gnode: GitNode) =
     let selected = gnode.key == view.selectedKey
@@ -956,6 +962,19 @@ when implModule:
       asyncSpawn view.refreshStatusAsync()
       asyncSpawn view.refreshRepoAsync(repo)
 
+  proc gitUiSyncRepo(view: GitUiView) =
+    let repo = view.currentRepo()
+    if repo == nil:
+      view.setError("No git repository found")
+      return
+    let status = parseRepoStatus(repo.vcs.status)
+    if status.behind > 0:
+      view.gitUiPull()
+    elif status.ahead > 0:
+      view.gitUiPush()
+    else:
+      view.setMessage("Nothing to pull or push")
+
   proc gitUiStash(view: GitUiView) =
     if view.editCommit:
       view.setError("Finish editing first")
@@ -1172,6 +1191,35 @@ when implModule:
       discard commands.executeCommand(&"""explore-files {$(%path)} false true true 0.8""")
     else:
       view.setError("Select a file first")
+
+  proc revisionFilesAsync(repo: RepoState, revision: string): Future[ItemList] {.async: (raises: []).} =
+    let root = repo.vcs.root.encodeUrl
+    var items = newSeq[FinderItem]()
+    for path in await repo.vcs.getRevisionFiles(revision):
+      let revisionPath = &"git://{root}/{revision}/{path}"
+      let parentPath = &"git://{root}/{revision}^/{path}"
+      items.add FinderItem(displayName: path, data: $(%*{"path": revisionPath, "diffTarget": parentPath}))
+    return newItemList(items)
+
+  proc gitUiShowRevisionFiles(view: GitUiView, node: GitNode) =
+    let repo = node.repo
+    let revision = node.id
+    let root = repo.vcs.root.encodeUrl
+    let source = newAsyncCallbackDataSource () => revisionFilesAsync(repo, revision)
+
+    var builder = SelectorPopupBuilder()
+    builder.scope = "git-revision-files".some
+    builder.scaleX = 1
+    builder.scaleY = 0.9
+    builder.previewScale = 0.75
+    builder.title.add &"{revision}: {node.label}"
+    builder.finder = newFinder(source, filterAndSort = true).some
+    builder.previewer = newFilePreviewer(view.vcsService.vfs, getServices()).some
+    builder.handleItemConfirmed = proc(popup: ISelectorPopup, item: FinderItem): bool =
+      discard getServiceChecked(LayoutService).openFile(&"git://{root}/{revision}/{item.displayName}")
+      true
+
+    discard getServiceChecked(LayoutService).pushSelectorPopup(builder)
 
   proc gitUiRefresh(view: GitUiView) =
     asyncSpawn view.refreshAllAsync()
