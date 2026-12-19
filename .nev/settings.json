@@ -202,99 +202,99 @@
         },
         "nev-modules": {
             "description": "Nev modules",
-            "category": "Build.Modules",
+            "category": "Build",
             "command": "nim ./tools/nev_build.nims modules --nuigi-dir:C:/dev/nuigi",
             "group": "build-run"
         },
         "nev-modules-force": {
             "description": "Nev modules (force)",
-            "category": "Build.Modules",
+            "category": "Build",
             "command": "nim ./tools/nev_build.nims modules-f --nuigi-dir:C:/dev/nuigi",
             "group": "build-run"
         },
         "nev-modules-rebuild-dependents": {
             "description": "Nev modules (rebuild dependents)",
-            "category": "Build.Modules",
+            "category": "Build",
             "command": "./bin/build.exe --rebuild-dependents",
             "group": "build-run"
         },
         "nev-dynamic": {
             "description": "Nev dynamic",
-            "category": "Build.Nev",
+            "category": "Build",
             "command": "nim ./tools/nev_build.nims build-dynamic --nuigi-dir:C:/dev/nuigi",
             "group": "build-run"
         },
         "nev-static": {
             "description": "Nev static",
-            "category": "Build.Nev",
+            "category": "Build",
             "command": "nim ./tools/nev_build.nims build-static --nuigi-dir:C:/dev/nuigi",
             "group": "build-run"
         },
         "nev-wasm": {
             "description": "Nev for WebAssembly",
-            "category": "Build.WebAssembly",
+            "category": "Build",
             "setup": "C:/dev/emsdk/emsdk.ps1 activate",
             "command": "C:/dev/Nim_2.4.0/bin/nim.exe ./tools/nev_build.nims build-wasm --nuigi-dir:C:/dev/nuigi --nim:C:/dev/Nim_2.4.0/bin/nim.exe",
             "group": "build-run"
         },
         "nev-wasm-release": {
             "description": "Nev for WebAssembly (release, size optimized)",
-            "category": "Build.WebAssembly",
+            "category": "Build",
             "setup": "C:/dev/emsdk/emsdk.ps1 activate",
             "command": "C:/dev/Nim_2.4.0/bin/nim.exe ./tools/nev_build.nims build-wasm-release --nuigi-dir:C:/dev/nuigi --nim:C:/dev/Nim_2.4.0/bin/nim.exe",
             "group": "build-run"
         },
         "nev-dynamic-nim-2-4": {
             "description": "Nev dynamic with Nim 2.4",
-            "category": "Build.Nim 2-4",
+            "category": "Build",
             "command": "C:/dev/Nim_2.4.0/bin/nim.exe ./tools/nev_build.nims build-dynamic --nuigi-dir:C:/dev/nuigi --nim:C:/dev/Nim_2.4.0/bin/nim.exe",
             "group": "build-run"
         },
         "nev-static-nim-2-4": {
             "description": "Nev static with Nim 2.4",
-            "category": "Build.Nim 2-4",
+            "category": "Build",
             "command": "C:/dev/Nim_2.4.0/bin/nim.exe ./tools/nev_build.nims build-static --nuigi-dir:C:/dev/nuigi --nim:C:/dev/Nim_2.4.0/bin/nim.exe",
             "group": "build-run"
         },
         "nev-static-incremental-nim-2-4": {
             "description": "Nev static incrementally with Nim 2.4",
-            "category": "Build.Nim 2-4",
+            "category": "Build",
             "command": "C:/dev/Nim_2.4.0/bin/nim.exe ./tools/nev_build.nims build-static-incremental --nuigi-dir:C:/dev/nuigi --nim:C:/dev/Nim_2.4.0/bin/nim.exe",
             "group": "build-run"
         },
         "nev-modules-nim-2-4": {
             "description": "Nev modules with Nim 2.4",
-            "category": "Build.Nim 2-4",
+            "category": "Build",
             "command": "C:/dev/Nim_2.4.0/bin/nim.exe ./tools/nev_build.nims modules --nuigi-dir:C:/dev/nuigi --nim:C:/dev/Nim_2.4.0/bin/nim.exe",
             "group": "build-run"
         },
         "nev-modules-force-nim-2-4": {
             "description": "Nev modules with Nim 2.4 (force)",
-            "category": "Build.Nim 2-4",
+            "category": "Build",
             "command": "C:/dev/Nim_2.4.0/bin/nim.exe ./tools/nev_build.nims modules-f --nuigi-dir:C:/dev/nuigi --nim:C:/dev/Nim_2.4.0/bin/nim.exe",
             "group": "build-run"
         },
         "nev-perf": {
             "description": "Nev profiled",
-            "category": "Build.Nev",
+            "category": "Build",
             "command": "nim ./tools/nev_build.nims build-perf --nuigi-dir:C:/dev/nuigi",
             "group": "build-run"
         },
         "nev-perf-nim-2-4": {
             "description": "Nev profiled with Nim 2.4",
-            "category": "Build.Nim 2-4",
+            "category": "Build",
             "command": "C:/dev/Nim_2.4.0/bin/nim.exe ./tools/nev_build.nims build-perf --nuigi-dir:C:/dev/nuigi --nim:C:/dev/Nim_2.4.0/bin/nim.exe",
             "group": "build-run"
         },
         "nev-memory-profiler": {
             "description": "Nev with memory profiler",
-            "category": "Build.Nev",
+            "category": "Build",
             "command": "nim ./tools/nev_build.nims build-memory-profiler --nuigi-dir:C:/dev/nuigi",
             "group": "build-run"
         },
         "wasm-module": {
             "description": "Wasm module",
-            "category": "Build.WebAssembly",
+            "category": "Build",
             "setup": "C:/dev/emsdk/emsdk.ps1 activate",
             "command": "nimble buildCustomWasmModule",
             "group": "build-run"
@@ -307,19 +307,19 @@
         },
         "settings-generator": {
             "description": "Settings generator",
-            "category": "Tools.Generators",
+            "category": "Tools",
             "command": "nim c -o:settings_generator.exe ./tools/settings_generator.nim",
             "group": "build-run"
         },
         "settings": {
             "description": "Generate settings",
-            "category": "Tools.Generators",
+            "category": "Tools",
             "command": "./settings_generator.exe",
             "group": "build-run"
         },
         "ctags-nev": {
             "description": "Nev CTags",
-            "category": "Tools.CTags",
+            "category": "Tools",
             "command": "ntagger -f ./tags -p src patches modules",
             "group": "build-run"
         },
@@ -329,9 +329,15 @@
             "command": "nim ./tools/nev_build.nims update-nuigi --nuigi-dir:C:/dev/nuigi",
             "group": "build-run"
         },
+        "pin-dependencies": {
+            "description": "Pin Dependencies",
+            "category": "Tools",
+            "command": "nim ./tools/nev_build.nims pin --nuigi-dir:C:/dev/nuigi",
+            "group": "build-run"
+        },
         "ctags-deps": {
             "description": "Deps CTags",
-            "category": "Tools.CTags",
+            "category": "Tools",
             "command": "ntagger -f ./deps/tags -e tests -e experiments -e xio -e bearssl -e bitty -e c2nim -e crunchy -e docopt -e flatty -e graphemes -e httputils -e libssh2 -e mddoc -e nimgen -e opengl -e segmentation -e ssh2 -e supersnappy -e unicodedb -e unicodeplus -e unittest2 -e winim -e xio -e xflywind -e npeg -p deps",
             "group": "build-run"
         },
@@ -339,7 +345,6 @@
 
     "+build-categories": [
         {"category": "Tools", "icon": "tools"},
-        {"category": "Build.Nim 2-4", "icon": "folder"},
     ],
 
 }
