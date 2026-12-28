@@ -2448,7 +2448,8 @@ when implModule:
 
   proc attachmentBytes(self: ChatHistoryView): int =
     for item in self.attachments:
-      result += item.sizeBytes
+      if item.kind == PromptImage:
+        result += item.sizeBytes
 
   proc chatHistoryAddAttachment(self: ChatHistoryView, path: string): string =
     if not self.attachmentPolicy.allowImages and not self.attachmentPolicy.allowFiles:
@@ -2468,10 +2469,6 @@ when implModule:
     if self.attachments.len >= MaxPromptAttachments:
       return "At most " & $MaxPromptAttachments & " attachments are allowed."
     let name = extractFilename(absolute)
-    if size > MaxPromptFileBytes:
-      return name & " is larger than " & $(MaxPromptFileBytes div (1024 * 1024)) & " MB."
-    if self.attachmentBytes() + size > MaxPromptAttachmentBytes:
-      return "Attachments exceed " & $(MaxPromptAttachmentBytes div (1024 * 1024)) & " MB in total."
     var data: string
     try:
       data = readFile(absolute)
@@ -2479,6 +2476,10 @@ when implModule:
       return "Cannot read " & name & ": " & error.msg
     let probe = probeImage(data)
     if probe.mime.len > 0:
+      if size > MaxPromptFileBytes:
+        return name & " is larger than " & $(MaxPromptFileBytes div (1024 * 1024)) & " MB."
+      if self.attachmentBytes() + size > MaxPromptAttachmentBytes:
+        return "Attachments exceed " & $(MaxPromptAttachmentBytes div (1024 * 1024)) & " MB in total."
       if not self.attachmentPolicy.allowImages:
         return "This agent does not accept images."
       if size > MaxChatImageEncodedBytes:
