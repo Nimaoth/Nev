@@ -5,7 +5,7 @@ on:
     inputs:
       nim-version:
         description: "Nim version (used for glibc based distros)"
-        default: "2.2.6"
+        default: "2.4.4"
         required: false
       ubuntu-22-04:
         description: "Ubuntu 22.04 (apt)"
