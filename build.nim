@@ -284,7 +284,7 @@ proc buildDirtyModules(modules: Table[string, ModuleInfo]) =
           " -d:freetypeStatic --passL:" & freetypeLib.absolutePath.quoteShell
         else:
           ""
-      let cmd = &"{nimCompiler.quoteShell} c --colors:on --hints:off -o:bin/native_plugins/{name}.dll --nimcache:nimcache/{name} --app:lib -d:useDynlib -d:nevModuleName={name} -d:nevDeps={dependenciesStr} {allFeatures} --path:modules --cc:clang --passC:-Wno-incompatible-function-pointer-types --passL:-ladvapi32.lib --passL:-luser32.lib --passC:-std=gnu11 --opt:{opt} --lineDir:off -d:mallocImport -d:exposeScriptingApi=true{freetypeArgs} {m.path}"
+      let cmd = &"{nimCompiler.quoteShell} c --colors:on --hints:off -o:bin/native_plugins/{name}.dll --nimcache:nimcache/modules/{name} --app:lib -d:useDynlib -d:nevModuleName={name} -d:nevDeps={dependenciesStr} {allFeatures} --path:modules --cc:clang --passC:-Wno-incompatible-function-pointer-types --passL:-ladvapi32.lib --passL:-luser32.lib --passC:-std=gnu11 --opt:{opt} --lineDir:off -d:mallocImport -d:exposeScriptingApi=true{freetypeArgs} {m.path}"
       if parallel:
         while cmds.len >= 10:
           for i in countdown(cmds.high, 0):
