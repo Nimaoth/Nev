@@ -94,11 +94,10 @@ when implModule:
         for (name, command) in commands.commands.pairs:
           var docs = ""
           if events.commandInfos.getInfos(name).getSome(infos):
-            for i, info in infos:
-              if i > 0:
-                docs.add "\n"
-              docs.add &"[{info.context}] {info.keys} -> {info.command}"
-            docs.add "\n\n"
+            docs.add "| Context | Keys | Command |\n| --- | --- | --- |\n"
+            for info in infos:
+              docs.add &"| `{info.context}` | `{info.keys}` | `{info.command}` |\n"
+            docs.add "\n"
 
           docs.add command.description
 
@@ -106,7 +105,8 @@ when implModule:
             label: name,
             kind: CompletionKind.Function,
             detail: command.signature.some,
-            documentation: CompletionItemDocumentationVariant.init(docs).some,
+            documentation: CompletionItemDocumentationVariant.init(
+              MarkupContent(kind: MarkupKind.Markdown, value: docs)).some,
           )
 
     for h in self.commandHistory:
