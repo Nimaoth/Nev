@@ -255,7 +255,8 @@ proc selectorPopupCreateUINui*(self: SelectorPopupImpl, nui: var UiBuilder) =
         .fillBackground().backendPadding(4, 1).maskChildren()
       buildPopupContents()
   else:
-    nui.withParent(nui.overlays):
+    # nui.withParent(nui.overlays):
+    block:
       nui.node(popupKey):
         let insetX = max(0.0'f32, (1.0'f32 - self.scale.x.float32) * 0.5'f32)
         let insetY = max(0.0'f32, (1.0'f32 - self.scale.y.float32) * 0.5'f32)
