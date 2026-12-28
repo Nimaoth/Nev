@@ -63,6 +63,8 @@ This file documents most settings. Some settings are not documented yet. You mig
 | `text.add-new-file-vcs-prompt` | bool | true | If true then you will be prompted when saving a new file on whether to add it to the vcs, otherwise the file is always added. |
 | `text.auto-insert-close` | bool | true | Automatically insert closing parenthesis, braces, brackets and quotes. |
 | `text.auto-reload` | bool | false | If true then files will be automatically reloaded when the content on disk changes (except if you have unsaved changes). |
+| `text.auto-save` | bool | false | If true then documents are saved automatically a short delay after they are changed. |
+| `text.auto-save-delay` | int | 1000 | Delay in milliseconds after the last change before a document is saved automatically (only when auto-save is enabled). |
 | `text.choose-cursor-max` | int | 300 | Maximum number of locations to highlight choose cursor mode. |
 | `text.code-actions.sign` | string | "⚑" | Character to use as sign for lines where code actions are available. Empty string or null means no sign will be shown for code actions. |
 | `text.code-actions.sign-color` | string | "info" | What color the sign for code actions should be. Can be a theme color name or hex code (e.g. `#12AB34`). |

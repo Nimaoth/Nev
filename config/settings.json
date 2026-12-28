@@ -61,6 +61,8 @@
         "\\..shell-command-results$": "shell-command-results",
         "\\..selector-popup-search-bar$": "selector-popup-search-bar",
         "\\..terminal-output$": "terminal-output",
+        "\\..debugger-output$": "terminal-output",
+        "\\..git-commit-message$": "terminal-output",
         "\\..command-line$": "command-line",
         "nimble..*?\\..paths$": "nim-paths",
         "/(vector|string|thread|iostream)$": "cpp",
@@ -237,27 +239,36 @@
         "command-line": {
             "editor.save-in-session": false,
             "+text": {
+                "auto-save": false,
                 "completion-word-chars": [["a", "z"], ["A", "Z"], ["0", "9"], "_", "-"],
             }
         },
         "log": {
             "+text": {
+                "auto-save": false,
                 "treesitter.repository": "Tudyx/tree-sitter-log",
                 "scroll-to-end-on-insert": true,
             }
         },
         "selector-popup-search-bar": {
             "editor.save-in-session": false,
+            "+text": {
+                "auto-save": false,
+            },
         },
         "shell-command-results": {
             "editor.save-in-session": false,
             "+text": {
+                "auto-save": false,
                 "auto-reload": true,
                 "scroll-to-change-on-reload": "last",
             },
         },
         "terminal-output": {
             "editor.save-in-session": false,
+            "+text": {
+                "auto-save": false,
+            },
         },
         "html": {
             "+text": {

@@ -2,7 +2,7 @@ import std/[os, strutils, sequtils, sugar, options, json, strformat, tables, uri
 import pkg/[chroma, results]
 import scripting_api except DocumentEditor, TextDocumentEditor, AstDocumentEditor
 from scripting_api as api import nil
-import misc/[id, util, event, custom_logger, custom_async, custom_unicode, myjsonutils, custom_regex, array_set, timer, rope_utils, jsonex, diff]
+import misc/[id, util, event, custom_logger, custom_async, custom_unicode, myjsonutils, custom_regex, array_set, timer, rope_utils, jsonex, diff, delayed_task]
 import workspace
 import text/[syntax_map, display_map, indent]
 import document, document_editor, config_provider, service, vfs, vfs_service, language_server_list
@@ -43,6 +43,7 @@ type
     singleLine*: bool = false
 
     lastSavedTimer: Timer
+    autoSaveTask: DelayedTask
 
     onRequestRerender*: Event[void]
     onPreLoaded*: Event[TextDocument]
@@ -188,7 +189,24 @@ proc clampSelection*(self: TextDocument, selection: Selection, includeAfter: boo
 proc clampAndMergeSelections*(self: TextDocument, selections: openArray[Selection]): Selections = selections.map((s) => self.clampSelection(s)).deduplicate
 proc trimTrailingWhitespace*(self: TextDocument)
 
+proc autoSaveIfDirty(self: TextDocument) {.gcsafe, raises: [].} =
+  if not self.isInitialized or not self.config.getTextAutoSave():
+    return
+  if self.requiresLoad or self.staged or self.filename.len == 0:
+    return
+  if self.lastSavedRevision == self.revision:
+    return
+  asyncSpawn self.save()
+
+proc scheduleAutoSave(self: TextDocument) =
+  if self.autoSaveTask.isNil or not self.config.getTextAutoSave():
+    return
+  # Rescheduling an active task pushes its deadline back, so rapid typing only saves once after it stops.
+  self.autoSaveTask.interval = self.config.getTextAutoSaveDelay().int64
+  self.autoSaveTask.reschedule()
+
 proc notifyTextChanged*(self: TextDocument) =
+  self.scheduleAutoSave()
   self.textChanged.invoke self
 
 proc notifyRequestRerender*(self: TextDocument) =
@@ -762,6 +780,8 @@ proc newTextDocument*(
   assert initialSettings != nil
   self.config = self.configService.addStore("document/" & self.filename, &"settings://document/{self.filename}", settings = initialSettings)
   self.languageServerList = newLanguageServerList(self.config)
+  self.autoSaveTask = newDelayedTask(1000, false, false, proc() {.gcsafe, raises: [].} =
+    self.autoSaveIfDirty())
 
   self.languageComponent = newLanguageComponent()
   self.addComponent(self.languageComponent)
@@ -834,6 +854,8 @@ proc textDocumentDeinit(self: Document) =
   self.editors.unregisterDocument(self)
 
   self.fileWatchHandle.unwatch()
+  if not self.autoSaveTask.isNil:
+    self.autoSaveTask.pause()
 
   self.treesitterComponent.clear()
 

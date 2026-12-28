@@ -887,6 +887,16 @@ proc getTextDisableScrolling*(s: ConfigStore, def = bool.default): bool =
 proc setTextDisableScrolling*(s: ConfigStore, value: bool) =
   s.set("text.disable-scrolling", value)
 
+proc getTextAutoSave*(s: ConfigStore, def = bool.default): bool =
+  s.get("text.auto-save", def)
+proc setTextAutoSave*(s: ConfigStore, value: bool) =
+  s.set("text.auto-save", value)
+
+proc getTextAutoSaveDelay*(s: ConfigStore, def = int.default): int =
+  s.get("text.auto-save-delay", def)
+proc setTextAutoSaveDelay*(s: ConfigStore, value: int) =
+  s.set("text.auto-save-delay", value)
+
 # UnsavedSettings - unsaved
 proc getUnsavedInterval*(s: ConfigStore, def = int.default): int =
   s.get("unsaved.interval", def)

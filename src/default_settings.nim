@@ -155,6 +155,8 @@ proc fillDefaultSettings*(s: ConfigStore) =
   s.set("text.auto-insert-close", true)
   s.set("text.disable-completions", false)
   s.set("text.disable-scrolling", false)
+  s.set("text.auto-save", false)
+  s.set("text.auto-save-delay", 1000)
   s.set("unsaved.interval", 60)
   s.set("unsaved.behaviour", "none")
   s.set("debug.log-text-render-time", false)

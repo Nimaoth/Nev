@@ -580,7 +580,13 @@ is already at the end.")
       "Disable auto completion")
 
     (setting disable-scrolling "bool" false
-      "Disable scrolling"))
+      "Disable scrolling")
+
+    (setting auto-save "bool" false
+      "If true then documents are saved automatically a short delay after they are changed.")
+
+    (setting auto-save-delay "int" 1000
+      "Delay in milliseconds after the last change before a document is saved automatically (only when auto-save is enabled)."))
 
   (group UnsavedSettings "unsaved"
     (setting interval "int" 60
