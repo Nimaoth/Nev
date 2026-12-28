@@ -214,6 +214,9 @@ jobs:
       #      toolchain: stable
       #      override: true
 
+      - name: Install unzip
+        run: choco install unzip --no-progress -y
+
       - uses: iffy/install-nim@v5
         with:
           version: 2.4.4
