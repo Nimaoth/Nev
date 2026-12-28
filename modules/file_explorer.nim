@@ -37,6 +37,7 @@ when implModule:
     ExplorerRefreshIcon = smallIconSvg("M3 12 A9 9 0 0 1 18.7 5.7 L21 8 M21 3 V8 H16 M21 12 A9 9 0 0 1 5.3 18.3 L3 16 M3 21 V16 H8")
     ExplorerVfsIcon = smallIconSvg("M12 3 A9 9 0 1 0 12 21 A9 9 0 1 0 12 3 M3 12 H21 M12 3 C7 7 7 17 12 21 M12 3 C17 7 17 17 12 21")
     ExplorerLocateIcon = smallIconSvg("M12 8 A4 4 0 1 0 12 16 A4 4 0 1 0 12 8 M12 2 V6 M12 18 V22 M2 12 H6 M18 12 H22")
+    ExplorerHiddenIcon = smallIconSvg("M1 12 C4 6 8 4 12 4 C16 4 20 6 23 12 C20 18 16 20 12 20 C8 20 4 18 1 12 M12 9 A3 3 0 1 0 12 15 A3 3 0 1 0 12 9")
     FieldName = 0 ## Match field of the file name
 
   type
@@ -341,6 +342,13 @@ when implModule:
       view.ensureVfsTree()
     view.markDirty()
 
+  proc setShowHidden(view: FileExplorerView, show: bool) =
+    if view.workspace == nil or view.workspace.showHidden == show:
+      return
+    view.workspace.showHidden = show
+    view.workspace.recomputeFileCache()
+    view.markDirty()
+
   proc fileExplorerRefresh(view: FileExplorerView) {.gcsafe, raises: [].} =
     try:
       case view.root
@@ -623,6 +631,10 @@ when implModule:
       do:
         if nui.smallIconButton("Show active file", ExplorerLocateIcon, "◎"):
           self.revealActiveFile()
+        if self.workspace != nil:
+          let hiddenLabel = if self.workspace.showHidden: "Hide ignored files" else: "Show ignored files"
+          if nui.smallIconButton(hiddenLabel, ExplorerHiddenIcon, "H"):
+            self.setShowHidden(not self.workspace.showHidden)
         if nui.smallIconButton("Refresh", ExplorerRefreshIcon, "⟳"):
           self.fileExplorerRefresh()
         let rootLabel = if self.root == WorkspaceRoot:
@@ -678,6 +690,8 @@ when implModule:
   proc saveFileExplorerSession(view: FileExplorerView): JsonNode =
     result = newJObject()
     result["root"] = %($view.root)
+    if view.workspace != nil:
+      result["showHidden"] = %view.workspace.showHidden
     for root in FileExplorerRoot:
       result[$root] = view.trees[root].table.saveTreeExpansion()
 
@@ -697,6 +711,8 @@ when implModule:
       for root in FileExplorerRoot:
         view.trees[root].table.restoreExpansionState(expansions[root])
       view.selectRoot(selected)
+      if data.hasKey("showHidden") and data["showHidden"].kind == JBool:
+        view.setShowHidden(data["showHidden"].getBool())
       view.markDirty()
     except CatchableError as e:
       log lvlError, "Failed to restore file explorer session: ", e.msg

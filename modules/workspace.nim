@@ -36,6 +36,7 @@ type
     additionalPaths*: seq[string]
     id*: Id
     ignore*: Globs
+    showHidden*: bool ## Show ignored files in the file explorer tree (not in `cachedFiles`)
     cachedFiles*: Option[ItemList]
     fileTree*: Option[ItemTree[WorkspaceFileItem]]
 
@@ -324,7 +325,18 @@ when implModule:
         builder.addChild(index, subTree)
     return builder.build()
 
-  proc collectFilesThread(args: tuple[roots: seq[string], ignore: Globs]):
+  proc loadRootIgnore(root: string): Globs =
+    ## `.{appName}-ignore` of the folder if it exists, otherwise its `.gitignore`.
+    for name in [&".{appName}-ignore", ".gitignore"]:
+      try:
+        result = readFile(root / name).parseGlobs
+        break
+      except CatchableError:
+        discard
+    # todo: make this configurable
+    result.original.add ".git"
+
+  proc collectFilesThread(args: tuple[roots: seq[string], ignores: seq[Globs], showHidden: bool]):
       tuple[files: ItemList, tree: ItemTree[WorkspaceFileItem], time: float] =
     prof("collectFilesThread")
     try:
@@ -336,7 +348,15 @@ when implModule:
         prof("collectFilesThread.awaitAll")
         m.awaitAll:
           for i in 0..args.roots.high:
-            m.spawn scanDirectory(args.roots[i], args.ignore.addr) -> dirs[i]
+            m.spawn scanDirectory(args.roots[i], args.ignores[i].addr) -> dirs[i]
+
+      var treeDirs = dirs
+      if args.showHidden:
+        var noIgnore = Globs()
+        var m2 = createMaster()
+        m2.awaitAll:
+          for i in 0..args.roots.high:
+            m2.spawn scanDirectory(args.roots[i], noIgnore.addr) -> treeDirs[i]
 
       var totalFiles = 0
       for d in dirs:
@@ -348,7 +368,7 @@ when implModule:
         startIndex += d.totalFiles
 
       result.files = newItemList(files.ensureMove)
-      result.tree = buildWorkspaceTree(dirs)
+      result.tree = buildWorkspaceTree(treeDirs)
       result.time = t.elapsed.ms
     except:
       discard
@@ -361,7 +381,13 @@ when implModule:
       self.isCacheUpdateInProgress = false
 
     log lvlInfo, "[recomputeFileCacheAsync] Start"
-    let args = (@[self.path] & self.additionalPaths, self.ignore)
+    let roots = @[self.path] & self.additionalPaths
+    var ignores = newSeq[Globs](roots.len)
+    for i, root in roots:
+      ignores[i] = loadRootIgnore(root)
+    if ignores.len > 0:
+      self.ignore = ignores[0]
+    let args = (roots, ignores, self.showHidden)
     try:
       let res = spawnAsync(collectFilesThread, args).await
       log lvlInfo, fmt"[recomputeFileCacheAsync] Found {res.files.len} files in {res.time}ms"
