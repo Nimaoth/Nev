@@ -203,6 +203,8 @@ proc loadFileWrapper(args: string): string {.gcsafe.} =
       return "Failed to execute command .load-file: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()
 
 proc loadThemeWrapper(args: string): string {.gcsafe.} =
+  ## Load and apply the theme `app://themes/<name>.json`.
+  ## If `force` is false and this theme is already active, nothing happens. If `force` is true, the theme is reloaded from disk.
   {.gcsafe.}:
     try:
       let args {.used.} = args.parseJsonexArgs()
@@ -241,15 +243,18 @@ proc openRecentSessionWrapper(args: string): string {.gcsafe.} =
     except CatchableError:
       return "Failed to execute command .open-recent-session: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()
 
-proc chooseThemeWrapper(args: string): string {.gcsafe.} =
+proc changeThemeWrapper(args: string): string {.gcsafe.} =
+  ## Opens a popup listing all themes in `app://themes`. Moving the selection previews the theme.
+  ## Press <ENTER> to apply the selected theme
+  ## Press <ESCAPE> to restore the theme that was active before opening the popup
   {.gcsafe.}:
     try:
       let args {.used.} = args.parseJsonexArgs()
       let self: App = ({.gcsafe.}: gApp)
-      chooseTheme(self)
+      changeTheme(self)
       return ""
     except CatchableError:
-      return "Failed to execute command .choose-theme: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()
+      return "Failed to execute command .change-theme: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()
 
 proc crashWrapper(args: string): string {.gcsafe.} =
   ## This command will cause the editor to crash by failing an assertion.
@@ -527,6 +532,7 @@ proc reloadConfigWrapper(args: string): string {.gcsafe.} =
       return "Failed to execute command .reload-config: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()
 
 proc reloadThemeWrapper(args: string): string {.gcsafe.} =
+  ## Reloads the currently active theme from disk, even if it has not changed.
   {.gcsafe.}:
     try:
       let args {.used.} = args.parseJsonexArgs()
@@ -699,13 +705,18 @@ proc registerCommands(commands: CommandService) =
   discard commands.registerCommand(command_service.Command(
     name: "load-file", execute: loadFileWrapper, active: false,))
   discard commands.registerCommand(command_service.Command(
-    name: "load-theme", execute: loadThemeWrapper, active: false,))
+    name: "load-theme", execute: loadThemeWrapper, active: false,
+    description: """Load and apply the theme `app://themes/<name>.json`.
+    If `force` is false and this theme is already active, nothing happens. If `force` is true, the theme is reloaded from disk.""",))
   discard commands.registerCommand(command_service.Command(
     name: "open-session", execute: openSessionWrapper, active: false,))
   discard commands.registerCommand(command_service.Command(
     name: "open-recent-session", execute: openRecentSessionWrapper, active: false,))
   discard commands.registerCommand(command_service.Command(
-    name: "choose-theme", execute: chooseThemeWrapper, active: false,))
+    name: "change-theme", execute: changeThemeWrapper, active: false,
+    description: """Opens a popup listing all themes in `app://themes`. Moving the selection previews the theme.
+    Press <ENTER> to apply the selected theme
+    Press <ESCAPE> to restore the theme that was active before opening the popup""",))
   discard commands.registerCommand(command_service.Command(
     name: "crash", execute: crashWrapper, active: false,
     description: """This command will cause the editor to crash by failing an assertion.""",))
@@ -783,7 +794,8 @@ proc registerCommands(commands: CommandService) =
     name: "reload-config", execute: reloadConfigWrapper, active: false,
     description: """Reloads settings.json and keybindings.json from the app directory, home directory and workspace""",))
   discard commands.registerCommand(command_service.Command(
-    name: "reload-theme", execute: reloadThemeWrapper, active: false,))
+    name: "reload-theme", execute: reloadThemeWrapper, active: false,
+    description: """Reloads the currently active theme from disk, even if it has not changed.""",))
   discard commands.registerCommand(command_service.Command(
     name: "current-file-path", execute: currentFilePathWrapper, active: false,))
   discard commands.registerCommand(command_service.Command(

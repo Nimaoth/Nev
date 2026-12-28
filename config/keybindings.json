@@ -91,7 +91,7 @@
 
         "<C-s>": ["write-file"],
         "<LEADER><LEADER>": ["commands.command-line"],
-        "<LEADER>gt": ["choose-theme"],
+        "<LEADER>gt": ["change-theme"],
         "<LEADER>gf": ["choose-file"],
         "<LEADER>go": ["open-files"],
         "<LEADER>gd": ["choose-open-document"],
@@ -857,7 +857,7 @@
         "<A-9>": ["set-active-view-index", "", 8],
 
         "<C-g><C-t>o": ["terminal.select"],
-        "<C-g>t": ["choose-theme"],
+        "<C-g>t": ["change-theme"],
         "<C-g>f": ["choose-file"],
         "<C-g>o": ["open-files"],
         "<C-g>d": ["choose-open-document"],

@@ -1396,7 +1396,7 @@ when implModule:
 
     self.layout.pushPopup popup
 
-  proc chooseTheme*(self: App) =
+  proc changeTheme*(self: App) =
     defer:
       self.platform.requestRender()
 

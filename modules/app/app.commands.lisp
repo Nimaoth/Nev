@@ -22,10 +22,15 @@
   (command toggleConsoleLogger [] () "")
   (command writeFile [(path string "")] () "")
   (command loadFile [(path string "")] () "")
-  (command loadTheme [(name string) (force bool false)] () "")
+  (command loadTheme [(name string) (force bool false)] () "
+    Load and apply the theme `app://themes/<name>.json`.
+    If `force` is false and this theme is already active, nothing happens. If `force` is true, the theme is reloaded from disk.")
   (command openSession [(newWindow bool false) (root string "home://") (preview bool true) (scaleX float 0.9) (scaleY float 0.8) (previewScale float 0.4)] () "")
   (command openRecentSession [(preview bool true) (scaleX float 0.9) (scaleY float 0.8) (previewScale float 0.4)] () "")
-  (command chooseTheme [] () "")
+  (command changeTheme [] () "
+    Opens a popup listing all themes in `app://themes`. Moving the selection previews the theme.
+    Press <ENTER> to apply the selected theme
+    Press <ESCAPE> to restore the theme that was active before opening the popup")
   (command crash [(message string "")] () "This command will cause the editor to crash by failing an assertion.")
   (command crash2 [] () "This command will cause the editor to crash by accessing a nil reference.")
   (command createFile [(path string)] () "")
@@ -78,7 +83,8 @@
   (command exploreCurrentFileDirectory [] () "")
   (command reloadConfig [(clearOptions bool false)] () "
     Reloads settings.json and keybindings.json from the app directory, home directory and workspace")
-  (command reloadTheme [] () "")
+  (command reloadTheme [] () "
+    Reloads the currently active theme from disk, even if it has not changed.")
   (command currentFilePath [] string "")
   (command currentLocalFilePath [] string "")
   (command saveSession [(sessionFile string "")] () "
