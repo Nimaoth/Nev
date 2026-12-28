@@ -325,10 +325,6 @@ when implModule:
 
     if editor.currentDocument.getTextComponent().getSome(text):
       text.content = self.languageServerCommandLine.commandHistory[self.currentHistoryEntry]
-    if self.prefix != "":
-      if editor.getDecorationComponent().getSome(decos):
-        if self.prefixOverlayId.isSome:
-          decos.addOverlay(point(0, 0)...point(0, 0), self.prefix, self.prefixOverlayId.get, scope = "comment", bias = Bias.Left)
     self.requestRender()
 
   proc selectNextCommandInHistory*(self: CommandLineService) =
@@ -350,10 +346,6 @@ when implModule:
 
     if editor.currentDocument.getTextComponent().getSome(textComponent):
       textComponent.content = self.languageServerCommandLine.commandHistory[self.currentHistoryEntry]
-    if self.prefix != "":
-      if editor.getDecorationComponent().getSome(decos):
-        if self.prefixOverlayId.isSome:
-          decos.addOverlay(point(0, 0)...point(0, 0), self.prefix, self.prefixOverlayId.get, scope = "comment", bias = Bias.Left)
     self.requestRender()
 
   proc runProcessAndShowResultAsync(self: CommandLineService, command: string, options: RunShellCommandOptions) {.async.} =
