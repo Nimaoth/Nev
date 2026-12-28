@@ -2623,6 +2623,7 @@ proc buildTextCompletionsNui(b: var UiBuilder, nodeIdx: int, userData: int) {.ni
       const docsWidthChars = 75.0'f32
       let totalRows = self.completionMatches.len
       var docText = ""
+      var docMarkdown = ""
       if self.selectedCompletion >= 0 and self.selectedCompletion < self.completionMatches.len:
         let sel = self.completions[self.completionMatches[self.selectedCompletion].index]
         if sel.item.label.len >= maxLabelLen:
@@ -2631,12 +2632,17 @@ proc buildTextCompletionsNui(b: var UiBuilder, nodeIdx: int, userData: int) {.ni
         if sel.item.detail.getSome(detail):
           docText.add detail
         if sel.item.documentation.getSome(doc):
-          if docText.len > 0:
-            docText.add "\n\n"
           if doc.asString().getSome(docStr):
+            if docText.len > 0:
+              docText.add "\n\n"
             docText.add docStr
           elif doc.asMarkupContent().getSome(markup):
-            docText.add markup.value
+            if markup.kind == MarkupKind.Markdown:
+              docMarkdown = markup.value
+            else:
+              if docText.len > 0:
+                docText.add "\n\n"
+              docText.add markup.value
       let charW = max(storage.charWidth, 1.0'f32)
       let extent = b.nuiOverlayExtent(nodeIdx)
       let terminal = b.backendType == UiBackendType.Terminal
@@ -2647,7 +2653,7 @@ proc buildTextCompletionsNui(b: var UiBuilder, nodeIdx: int, userData: int) {.ni
       let popupH = visibleRows.float32 * completionRowHeight +
         (if terminal: 2.0'f32 else: 4.0'f32)
       var listW = 340.0'f32
-      var docsW = if docText.len > 0: docsWidthChars * charW else: 0.0'f32
+      var docsW = if docText.len > 0 or docMarkdown.len > 0: docsWidthChars * charW else: 0.0'f32
       var popupW = listW + docsW
       if terminal:
         popupW = min(extent.w, 96.0'f32)
@@ -2662,7 +2668,9 @@ proc buildTextCompletionsNui(b: var UiBuilder, nodeIdx: int, userData: int) {.ni
         lineH, popupW, popupH)
       b.withParent(b.overlays):
         b.pushId(b.frame.nodes[userData].id.uint64)
+        var overlayIdx = -1
         b.node("text-completions-popup-overlay"):
+          overlayIdx = b.currentNodeIndex
           discard b.position(placement.x, placement.y).height(placement.h)
             .fillBackground().styleIndex(UiStyleIndexMenu).maskChildren()
           if terminal:
@@ -2690,7 +2698,24 @@ proc buildTextCompletionsNui(b: var UiBuilder, nodeIdx: int, userData: int) {.ni
                 self.scrollToCompletion = none(int)
             if docsW > 0.0'f32:
               b.node("text-completions-docs"):
-                discard b.width(docsW).fillY().fillBackground().styleIndex(UiStyleIndexTooltip).backendPadding(4, 1).wrapText().maskChildren().textStyleIndex(int(UiStyleIndexDefaultText)).text(docText)
+                discard b.width(docsW).fillY().fillBackground().styleIndex(UiStyleIndexTooltip).backendPadding(4, 1).maskChildren()
+                if docMarkdown.len > 0:
+                  b.scrollBox:
+                    discard b.fillX().fitY()
+                    b.layoutVertical("text-completions-docs-content"):
+                      discard b.fillX().fitY()
+                      if docText.len > 0:
+                        b.node("text-completions-docs-header"):
+                          discard b.fillX().fitY().wrapText().textStyleIndex(int(UiStyleIndexDefaultText)).text(docText)
+                      b.node("text-completions-docs-markdown"):
+                        discard b.fillX().fitY()
+                        b.renderMarkdown(docMarkdown)
+                else:
+                  discard b.wrapText().textStyleIndex(int(UiStyleIndexDefaultText)).text(docText)
+        # Deferred overlay content is built after the root post-process ran, so
+        # custom layouts (markdown table grids) need an explicit post-process.
+        if overlayIdx >= 0:
+          discard b.postProcessChildren(overlayIdx)
         b.popId()
     except:
       discard
