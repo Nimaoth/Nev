@@ -2,7 +2,7 @@
 
 ## Requirements
 
-- Nim 2.2.6 or newer, Git, and Rust/Cargo
+- Nim 2.2.6 or 2.4.4 or newer, Git, and Rust/Cargo
 - Clang, a native C/C++ toolchain, CMake, and a CMake build tool (such as Make, Ninja, or MSBuild)
 - OpenGL 4.1 for the desktop GUI
 - Windows: LLVM with `llvm-rc` on `PATH` and a Windows SDK
