@@ -86,12 +86,6 @@ jobs:
       - run: echo "${GITHUB_WORKSPACE}/emsdk/node/22.16.0_64bit/bin" >> $GITHUB_PATH
       - run: echo "${GITHUB_WORKSPACE}/emsdk/upstream/emscripten" >> $GITHUB_PATH
 
-      # - name: Install Atlas 0.11.0
-      #   run: |
-      #     nimble install https://github.com/nim-lang/atlas@#b2b0b20feac205c75e5b6eff98a8dd8f0303ab64 -y
-      #     echo "$HOME/.nimble/bin" >> "$GITHUB_PATH"
-      #     "$HOME/.nimble/bin/atlas" --version
-
       - run: PATH=/github/home/.nimble/bin:$PATH nim ./tools/nev_build.nims deps release-linux package-linux --cache=${{steps.cache-nimble.outputs.cache-hit}}
 
       # upload artifacts
@@ -149,12 +143,6 @@ jobs:
       - if: ${{ steps.cache-nimble.outputs.cache-hit != 'true' }}
         name: Install emscripten
         run: ./emsdk/emsdk.ps1 install 4.0.10
-
-      # - name: Install Atlas 0.11.0
-      #   run: |
-      #     nimble install https://github.com/nim-lang/atlas@#b2b0b20feac205c75e5b6eff98a8dd8f0303ab64 -y
-      #     echo "$env:USERPROFILE\.nimble\bin" >> $env:GITHUB_PATH
-      #     & "$env:USERPROFILE\.nimble\bin\atlas.exe" --version
 
       - run: nim ./tools/nev_build.nims deps release-win package-win --cache=${{steps.cache-nimble.outputs.cache-hit}}
 
