@@ -23,6 +23,7 @@ when implModule:
 
   import nuigi/backend/sdl3/sdl3
   import nuigi
+  from nuigi/sdl3_app import beginInputFrame, accumulateSdlInput
   import nuigi/core/[array_view, arena]
   import nuigi/text/fonts
   import nuigi/rendering/mesh
@@ -59,26 +60,6 @@ when implModule:
   const defaultAntialiasMeshWidth = 1.0'f32
 
   type
-    SdlInputAccum = object
-      frameIndex: uint64
-      mouse: nuiMath.Vec2
-      mouseDelta: nuiMath.Vec2
-      wheel: nuiMath.Vec2
-      mouseDown: UiMouseButtons
-      mousePressed: UiMouseButtons
-      mouseClickCount: uint8
-      mouseReleased: UiMouseButtons
-      keysDown: UiKeys
-      keysPressed: UiKeys
-      keysReleased: UiKeys
-      keysRepeated: UiKeys
-      modsDown: UiModifiers
-      textInput: string
-      externalDragActive: bool
-      externalDropped: bool
-      droppedFiles: seq[string]
-      droppedTexts: seq[string]
-
     SdlSettings = object
       msaaSelected*: int
       sampleCount*: GPUSampleCount
@@ -149,8 +130,7 @@ when implModule:
       debugPanel: DebugPanel
       debugPanel2: DebugPanel
       themeEditor: ThemeEditor
-      inputAccum: SdlInputAccum
-      deferredEvents: seq[sdl3.Event]
+      inputAccum: UiInputSnapshot
       pendingDropFiles: seq[string] ## Dropped files not yet claimed by a UI drop target.
       hadInput: bool
       redrawingUi: bool
@@ -483,78 +463,6 @@ when implModule:
         return self.memoryHistory[actualIdx]
       let actualIdx = (self.plotWrite + (PlotHistoryLen - count) + i) mod PlotHistoryLen
       return self.plotHistory[userData][actualIdx]
-
-  func toUiMouseButton(button: uint8): UiMouseButton =
-    case button
-    of 1: MouseLeft
-    of 2: MouseMiddle
-    of 3: MouseRight
-    else: MouseLeft
-
-  func toUiModifiers(m: Keymod): UiModifiers =
-    let mm = m.uint32
-    result = {}
-    if (mm and KMOD_SHIFT) != 0: result.incl ModShift
-    if (mm and KMOD_CTRL) != 0: result.incl ModControl
-    if (mm and KMOD_ALT) != 0: result.incl ModAlt
-    if (mm and KMOD_GUI) != 0: result.incl ModSuper
-
-  func toUiKey(key: Keycode): tuple[found: bool, uiKey: UiKey] =
-    case key
-    of uint32(SDLK_A)..uint32(SDLK_Z):
-      (true, UiKey(ord(KeyA) + int(key - uint32(SDLK_A))))
-    of uint32(SDLK_0)..uint32(SDLK_9):
-      (true, UiKey(ord(Key0) + int(key - uint32(SDLK_0))))
-    of uint32(SDLK_SPACE): (true, KeySpace)
-    of uint32(SDLK_RETURN): (true, KeyEnter)
-    of uint32(SDLK_ESCAPE): (true, KeyEscape)
-    of uint32(SDLK_BACKSPACE): (true, KeyBackspace)
-    of uint32(SDLK_TAB): (true, KeyTab)
-    of uint32(SDLK_LEFT): (true, KeyLeft)
-    of uint32(SDLK_RIGHT): (true, KeyRight)
-    of uint32(SDLK_UP): (true, KeyUp)
-    of uint32(SDLK_DOWN): (true, KeyDown)
-    of uint32(SDLK_F1)..uint32(SDLK_F12):
-      (true, UiKey(ord(KeyF1) + int(key - uint32(SDLK_F1))))
-    of uint32(SDLK_DELETE): (true, KeyDelete)
-    of uint32(SDLK_HOME): (true, KeyHome)
-    of uint32(SDLK_END): (true, KeyEnd)
-    of uint32(SDLK_PAGEUP): (true, KeyPageUp)
-    of uint32(SDLK_PAGEDOWN): (true, KeyPageDown)
-    of uint32(SDLK_LSHIFT): (true, KeyShiftLeft)
-    of uint32(SDLK_RSHIFT): (true, KeyShiftRight)
-    of uint32(SDLK_LCTRL): (true, KeyControlLeft)
-    of uint32(SDLK_RCTRL): (true, KeyControlRight)
-    of uint32(SDLK_LALT): (true, KeyAltLeft)
-    of uint32(SDLK_RALT): (true, KeyAltRight)
-    of uint32(SDLK_LGUI): (true, KeySuperLeft)
-    of uint32(SDLK_RGUI): (true, KeySuperRight)
-    of uint32(SDLK_CAPSLOCK): (true, KeyCapsLock)
-    of uint32(SDLK_SCROLLLOCK): (true, KeyScrollLock)
-    of uint32(SDLK_NUMLOCKCLEAR): (true, KeyNumLock)
-    of uint32(SDLK_INSERT): (true, KeyInsert)
-    of uint32(SDLK_PAUSE): (true, KeyPause)
-    of uint32(SDLK_MENU): (true, KeyMenu)
-    of uint32(SDLK_SEMICOLON): (true, KeySemicolon)
-    of uint32(SDLK_APOSTROPHE): (true, KeyApostrophe)
-    of uint32(SDLK_COMMA): (true, KeyComma)
-    of uint32(SDLK_MINUS): (true, KeyMinus)
-    of uint32(SDLK_PERIOD): (true, KeyPeriod)
-    of uint32(SDLK_SLASH): (true, KeySlash)
-    of uint32(SDLK_BACKSLASH): (true, KeyBackslash)
-    of uint32(SDLK_LEFTBRACKET): (true, KeyLeftBracket)
-    of uint32(SDLK_RIGHTBRACKET): (true, KeyRightBracket)
-    of uint32(SDLK_GRAVE): (true, KeyGrave)
-    of uint32(SDLK_KP_1)..uint32(SDLK_KP_9):
-      (true, UiKey(ord(KeyKp1) + int(key - uint32(SDLK_KP_1))))
-    of uint32(SDLK_KP_0): (true, KeyKp0)
-    of uint32(SDLK_KP_DIVIDE): (true, KeyKpDivide)
-    of uint32(SDLK_KP_MULTIPLY): (true, KeyKpMultiply)
-    of uint32(SDLK_KP_MINUS): (true, KeyKpSubtract)
-    of uint32(SDLK_KP_PLUS): (true, KeyKpAdd)
-    of uint32(SDLK_KP_PERIOD): (true, KeyKpDecimal)
-    of uint32(SDLK_KP_ENTER): (true, KeyKpEnter)
-    else: (false, default(UiKey))
 
   func toPlatformModifiers(m: Keymod): Modifiers =
     let mm = m.uint32
@@ -983,154 +891,30 @@ when implModule:
   # (resetFontAtlasAfterFrame).
 
   proc beginNuiInputFrame(self: SdlPlatform) =
-    self.inputAccum.frameIndex += 1
-    self.inputAccum.mousePressed = {}
-    self.inputAccum.mouseClickCount = 0
-    self.inputAccum.mouseReleased = {}
-    self.inputAccum.mouseDelta = nuiMath.vec2(0, 0)
-    self.inputAccum.wheel = nuiMath.vec2(0, 0)
-    self.inputAccum.keysPressed = {}
-    self.inputAccum.keysReleased = {}
-    self.inputAccum.keysRepeated = {}
-    self.inputAccum.textInput.setLen(0)
-    if self.inputAccum.externalDropped:
-      self.inputAccum.externalDropped = false
-      self.inputAccum.droppedFiles.setLen(0)
-      self.inputAccum.droppedTexts.setLen(0)
+    self.inputAccum.beginInputFrame()
     self.hadInput = false
 
   proc makeInputSnapshot(self: SdlPlatform): UiInputSnapshot =
-    result = UiInputSnapshot(
-      frameIndex: self.inputAccum.frameIndex,
-      mouse: self.inputAccum.mouse,
-      mouseDelta: self.inputAccum.mouseDelta,
-      wheel: self.inputAccum.wheel,
-      mouseDown: self.inputAccum.mouseDown,
-      mousePressed: self.inputAccum.mousePressed,
-      mouseClickCount: self.inputAccum.mouseClickCount,
-      mouseReleased: self.inputAccum.mouseReleased,
-      keysDown: self.inputAccum.keysDown,
-      keysPressed: self.inputAccum.keysPressed,
-      keysReleased: self.inputAccum.keysReleased,
-      keysRepeated: self.inputAccum.keysRepeated,
-      modsDown: self.inputAccum.modsDown,
-      textInput: self.inputAccum.textInput,
-      externalDragActive: self.inputAccum.externalDragActive,
-      externalDropped: self.inputAccum.externalDropped,
-      droppedFiles: self.inputAccum.droppedFiles,
-      droppedTexts: self.inputAccum.droppedTexts,
-    )
+    self.inputAccum
 
   proc accumulateNuiInput(self: SdlPlatform, ev: var sdl3.Event) =
+    let wasDropped = self.inputAccum.externalDropped
+    self.inputAccum.accumulateSdlInput(ev)
     case ev.`type`
     of EVENT_MOUSE_MOTION:
-      self.inputAccum.mouse = nuiMath.vec2(ev.motion.x, ev.motion.y)
-      self.inputAccum.mouseDelta.x += ev.motion.xrel
-      self.inputAccum.mouseDelta.y += ev.motion.yrel
       if self.hadInput or not self.settings.renderOnDemand or self.inputAccum.mouseDown != {} or
           self.nui.mouseMoveNeedsRender(self.inputAccum.mouse):
         self.hadInput = true
-    of EVENT_MOUSE_BUTTON_DOWN:
-      let mb = toUiMouseButton(ev.button.button)
-      self.inputAccum.mouseDown.incl mb
-      self.inputAccum.mousePressed.incl mb
-      if mb == MouseLeft:
-        self.inputAccum.mouseClickCount = ev.button.clicks
-      self.inputAccum.mouse = nuiMath.vec2(ev.button.x, ev.button.y)
-      self.hadInput = true
-    of EVENT_MOUSE_BUTTON_UP:
-      let mb = toUiMouseButton(ev.button.button)
-      self.inputAccum.mouseDown.excl mb
-      self.inputAccum.mouseReleased.incl mb
-      self.inputAccum.mouse = nuiMath.vec2(ev.button.x, ev.button.y)
-      self.hadInput = true
-    of EVENT_MOUSE_WHEEL:
-      self.inputAccum.wheel.x += ev.wheel.x
-      self.inputAccum.wheel.y += ev.wheel.y
-      self.hadInput = true
-    of EVENT_KEY_DOWN:
-      let (found, uk) = ev.key.key.toUiKey()
-      if found:
-        self.inputAccum.keysDown.incl uk
-        if ev.key.repeat:
-          self.inputAccum.keysRepeated.incl uk
-        else:
-          self.inputAccum.keysPressed.incl uk
-        self.inputAccum.modsDown = toUiModifiers(ev.key.`mod`)
-        self.hadInput = true
-    of EVENT_KEY_UP:
-      let (found, uk) = ev.key.key.toUiKey()
-      if found:
-        self.inputAccum.keysDown.excl uk
-        self.inputAccum.keysReleased.incl uk
-      self.inputAccum.modsDown = toUiModifiers(ev.key.`mod`)
-      self.hadInput = true
-    of EVENT_TEXT_INPUT:
-      if ev.text.text != nil:
-        self.inputAccum.textInput.add($ev.text.text)
-        self.hadInput = true
-    of EVENT_DROP_BEGIN:
-      self.inputAccum.externalDragActive = true
-      self.inputAccum.externalDropped = false
-      self.inputAccum.droppedFiles.setLen(0)
-      self.inputAccum.droppedTexts.setLen(0)
-      self.hadInput = true
-    of EVENT_DROP_POSITION:
-      self.inputAccum.externalDragActive = true
-      let pos = nuiMath.vec2(ev.drop.x, ev.drop.y)
-      self.inputAccum.mouseDelta.x += pos.x - self.inputAccum.mouse.x
-      self.inputAccum.mouseDelta.y += pos.y - self.inputAccum.mouse.y
-      self.inputAccum.mouse = pos
-      self.hadInput = true
-    of EVENT_DROP_FILE:
-      if ev.drop.data != nil:
-        self.inputAccum.droppedFiles.add($ev.drop.data)
-      self.hadInput = true
-    of EVENT_DROP_TEXT:
-      if ev.drop.data != nil:
-        self.inputAccum.droppedTexts.add($ev.drop.data)
+    of EVENT_MOUSE_BUTTON_DOWN, EVENT_MOUSE_BUTTON_UP, EVENT_MOUSE_WHEEL, EVENT_KEY_DOWN, EVENT_KEY_UP,
+        EVENT_TEXT_INPUT, EVENT_DROP_BEGIN, EVENT_DROP_POSITION, EVENT_DROP_FILE, EVENT_DROP_TEXT,
+        sdl3.EVENT_WINDOW_FOCUS_LOST:
       self.hadInput = true
     of EVENT_DROP_COMPLETE:
-      self.inputAccum.externalDragActive = false
-      self.inputAccum.externalDropped =
-        self.inputAccum.droppedFiles.len > 0 or self.inputAccum.droppedTexts.len > 0
-      if self.inputAccum.externalDropped:
-        self.pendingDropFiles.add self.inputAccum.droppedFiles
       self.hadInput = true
+      if self.inputAccum.externalDropped and not wasDropped:
+        self.pendingDropFiles.add self.inputAccum.droppedFiles
     else:
       discard
-
-  proc conflictsWithFrame(input: SdlInputAccum, ev: sdl3.Event): bool =
-    case ev.`type`
-    of EVENT_KEY_DOWN, EVENT_KEY_UP:
-      let (found, key) = ev.key.key.toUiKey()
-      if not found: return false
-      if ev.`type` == EVENT_KEY_DOWN:
-        if ev.key.repeat:
-          return key in input.keysPressed or key in input.keysReleased
-        return key in input.keysPressed or key in input.keysReleased or key in input.keysRepeated
-      return key in input.keysPressed
-    of EVENT_MOUSE_BUTTON_DOWN, EVENT_MOUSE_BUTTON_UP:
-      if ev.button.button notin 1'u8..3'u8: return false
-      let button = case ev.button.button
-        of 1: MouseLeft
-        of 2: MouseMiddle
-        else: MouseRight
-      if ev.`type` == EVENT_MOUSE_BUTTON_DOWN:
-        return button in input.mousePressed or button in input.mouseReleased
-      return button in input.mousePressed
-    of EVENT_MOUSE_MOTION:
-      return input.mousePressed != {} or input.mouseReleased != {}
-    else:
-      return false
-
-  proc isDeferrable(ev: sdl3.Event): bool =
-    case ev.`type`
-    of EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_MOUSE_BUTTON_DOWN, EVENT_MOUSE_BUTTON_UP,
-        EVENT_MOUSE_MOTION, EVENT_MOUSE_WHEEL, sdl3.EVENT_WINDOW_FOCUS_LOST:
-      true
-    else:
-      false
 
   {.pop: raises.}
   {.pop: gcsafe.}
@@ -2135,16 +1919,7 @@ when implModule:
       # Reset per-frame input for nuigi
       self.beginNuiInputFrame()
       var ev: sdl3.Event
-      var carried = move(self.deferredEvents)
-      self.deferredEvents = @[]
-      var carriedIndex = 0
-      while true:
-        let replaying = carriedIndex < carried.len
-        if replaying:
-          ev = carried[carriedIndex]
-          inc carriedIndex
-        elif not sdl3.pollEvent(ev):
-          break
+      while sdl3.pollEvent(ev):
         if self.ignoreMouse:
           case ev.`type`
           of EVENT_MOUSE_MOTION, EVENT_MOUSE_BUTTON_DOWN, EVENT_MOUSE_BUTTON_UP, EVENT_MOUSE_WHEEL,
@@ -2153,12 +1928,6 @@ when implModule:
           else:
             discard
         inc self.eventCounter
-        if ev.isDeferrable and
-            (self.deferredEvents.len > 0 or self.inputAccum.conflictsWithFrame(ev)):
-          self.deferredEvents.add(ev)
-          # Leave later events in SDL's queue so text stays with its key and
-          # SDL-owned text/drop pointers remain valid until they are handled.
-          break
         # Feed to nuigi first (handles gamepad + ui input)
         self.accumulateNuiInput(ev)
         case ev.`type`
@@ -2278,9 +2047,7 @@ when implModule:
           discard
         else:
           discard
-      # A conflicting event may have stopped polling before this key's text.
-      if self.deferredEvents.len == 0:
-        self.dispatchPendingKeyPress()
+      self.dispatchPendingKeyPress()
       if self.eventCounter > 0:
         inc self.eventCounter
       return self.eventCounter
