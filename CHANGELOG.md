@@ -4,6 +4,8 @@
 
 - searchable file explorer, builds and agent sessions
 - autosave (disabled by default, `"text.auto-save": true` to enable)
+- support rendering documentation as markdown in completion window
+- dedicated search and replace window
 - better handling of multiple input events per frame
 
 ## [0.6.0](https://github.com/Nimaoth/Nev/compare/v0.5.1...v0.6.0) (2026-12-17)
