@@ -983,39 +983,7 @@
 
     "ui.scroll-speed": 100,
 
-    "ui.layout.default": "nev",
-    "ui.layout.vim": {
-        "slots.default": "**.*",
-        "slots.new-tab": "+",
-        "slots.scratch-terminal": "**.*<>",
-        "slots.build-run-terminal": "**.*<>",
-        "slots.debugger": "**.*<>",
-        "kind": "tab",
-    },
-    "ui.layout.vscode": {
-        "slots.default": "center.*.+",
-        "slots.scratch-terminal": "bottom.+",
-        "slots.build-run-terminal": "left.+",
-        "slots.debugger": "left.+",
-        "slots.new-tab": "**.+",
-        "kind": "center",
-        "centerTemplate": {
-            "kind": "alternating",
-            "childTemplate": {
-                "kind": "tab"
-            }
-        },
-        "bottomTemplate": {
-            "kind": "tab",
-        },
-        "leftTemplate": {
-            "kind": "tab",
-        },
-        "rightTemplate": {
-            "kind": "tab",
-        },
-    },
-    "ui.layout.nev": {
+    "ui.layout.default": {
         "slots.default": "*.center.**.*",
         "slots.new-tab": "+.center.*",
         "slots.scratch-terminal": "*.center.**.*<>",
@@ -1031,9 +999,6 @@
         "kind": "tab",
         "childTemplate": {
             "kind": "center",
-            "leftTemplate": {
-                "kind": "vertical",
-            },
             "rightTemplate": {
                 "kind": "vertical",
                 "temporary": false,
