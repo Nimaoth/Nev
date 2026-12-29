@@ -83,6 +83,7 @@ when not defined(useDynlib):
   import "../modules/text/text.nim"
   import "../modules/render_view.nim"
   import "../modules/plugin_system_wasm/plugin_system_wasm.nim"
+  import "../modules/search_view.nim"
   import "../modules/opencode_provider.nim"
   import "../modules/language_server_paths.nim"
   import "../modules/angelscript_formatter.nim"
@@ -175,6 +176,7 @@ proc initModules*() =
   when declared(init_module_text): init_module_text()
   when declared(init_module_render_view): init_module_render_view()
   when declared(init_module_plugin_system_wasm): init_module_plugin_system_wasm()
+  when declared(init_module_search_view): init_module_search_view()
   when declared(init_module_opencode_provider): init_module_opencode_provider()
   when declared(init_module_language_server_paths): init_module_language_server_paths()
   when declared(init_module_angelscript_formatter): init_module_angelscript_formatter()
@@ -197,6 +199,7 @@ proc shutdownModules*() =
   when declared(shutdown_module_angelscript_formatter): shutdown_module_angelscript_formatter()
   when declared(shutdown_module_language_server_paths): shutdown_module_language_server_paths()
   when declared(shutdown_module_opencode_provider): shutdown_module_opencode_provider()
+  when declared(shutdown_module_search_view): shutdown_module_search_view()
   when declared(shutdown_module_plugin_system_wasm): shutdown_module_plugin_system_wasm()
   when declared(shutdown_module_render_view): shutdown_module_render_view()
   when declared(shutdown_module_text): shutdown_module_text()
@@ -359,6 +362,7 @@ proc loadModulesDynamically*(loadModule: proc(name: string) {.raises: [].}) =
   loadModule("text")
   loadModule("render_view")
   loadModule("plugin_system_wasm")
+  loadModule("search_view")
   loadModule("opencode_provider")
   loadModule("language_server_paths")
   loadModule("angelscript_formatter")

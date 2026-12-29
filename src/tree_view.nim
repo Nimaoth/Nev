@@ -107,6 +107,7 @@ type
     inputHandler: EventHandler
     onSearchChanged*: proc(text: string) {.gcsafe, raises: [].}
     onViewChanged*: proc() {.gcsafe, raises: [].} ## Called when a filter job delivered a new view, e.g. to request a redraw.
+    expandAllOnTree*: bool ## Expands every node when a tree passed to `setTree` is displayed.
     onExpansionChanged*: TreeViewExpansionChanged[T]
       ## Called, on the UI thread, when a row is expanded or collapsed. `keyPath` is the key of the row split at
       ## `KeySeparator` (root first). Not called for rows whose item isn't known (never rendered while the view
@@ -127,6 +128,7 @@ type
     pendingView: ItemView[T] # Handed to `runFilter`, which moves it out
     pendingTree: ItemTree[T] # Replaces the filtered tree when set while a job is running
     pendingExpand: seq[int32] # Entries whose parents get expanded when the table is built next
+    pendingExpandAll: bool # Expands every node when the table is built next, see `expandAllOnTree`
     pendingReveal: string # Key of an entry which gets its parents expanded and scrolled into view, see `reveal`
 
 const
@@ -439,7 +441,9 @@ proc runFilter[T](self: TreeView[T]) {.async: (raises: []).} =
   if self.closed:
     return
   self.installView(move(current), jobQuery)
-  if autoExpand:
+  if autoExpand and self.expandAllOnTree:
+    self.pendingExpandAll = true
+  elif autoExpand:
     self.pendingExpand = self.model.index.get.best
   if self.onViewChanged != nil:
     self.onViewChanged()
@@ -693,6 +697,9 @@ proc buildOptionsPopup[T](b: var UiBuilder, self: TreeView[T], anchorX, anchorY,
 proc build*[T](b: var UiBuilder, self: TreeView[T]) =
   self.model.beginFrame()
   self.applyPendingExpand()
+  if self.pendingExpandAll:
+    self.pendingExpandAll = false
+    self.expandAll()
   self.applyPendingReveal()
   b.layoutVertical(self.id):
     discard b.fillX().fillY()

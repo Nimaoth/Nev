@@ -217,6 +217,8 @@ when implModule:
       iconSvg("M4 20 L14 10 M12 4 L16 2 L22 8 L18 12 Z M3 3 L21 21 M3 3 L4 8 L8 4 Z"))
     self.addEntry("⎌", "Undo Tree", "undotree.toggle", viewKind = "undotree", svg =
       iconSvg("M5 3 V14 Q5 18 9 18 H18 M5 7 H11 Q15 7 15 11 V13 M15 15 L18 18 L15 21"))
+    self.addEntry("⌕", "Search", "search-view.toggle", viewKind = "search-view", svg =
+      iconSvg("M3 4 H12 M3 8 H9 M3 12 H7 M13 13 A4 4 0 1 0 13 21 A4 4 0 1 0 13 13 M16 16 L21 21"))
     self.addEntry("💬", "Agent Chat", "agent-chat.open", newGroup = true, svg =
       iconSvg("M3 3 H21 V17 H10 L5 21 V17 H3 Z M7 7 H17 M7 11 H14"))
     self.addEntry("🖳", "Platform Settings", "open-platform-settings", newGroup = true, svg =
