@@ -439,6 +439,8 @@ proc renderLiveTerminalNui(self: TerminalView, nui: var UiBuilder,
       let charW = if arr != nil and arr.size.x > 0: arr.size.x else: 8.0'f32
       let charH = if arr != nil and arr.size.y > 0: arr.size.y else: 16.0'f32
       let previousCellHeight = storage.cellHeight
+      # Same wheel speed as the text editor's list (see anchored_virtuallist.nim defaults).
+      let wheelScrollSpeed = if nui.backendType == UiBackendType.Terminal: 2.0'f32 else: 80.0'f32
       storage.cellWidth = charW
       storage.cellHeight = charH
       storage.fontId = style.fontId
@@ -466,7 +468,7 @@ proc renderLiveTerminalNui(self: TerminalView, nui: var UiBuilder,
         if terminal.pendingScrollRows != 0:
           previousList.scrollByY(terminal.pendingScrollRows.float32 * charH)
           terminal.pendingScrollRows = 0
-        previousList.scrollSpeed = if terminal.mouseTracking or terminal.alternateScreen: 0 else: charH
+        previousList.scrollSpeed = if terminal.mouseTracking or terminal.alternateScreen: 0 else: wheelScrollSpeed
       storage.historyLength = terminal.historyLength
       storage.historyStart = terminal.historyStart
       storage.alternateScreen = terminal.alternateScreen
@@ -479,7 +481,7 @@ proc renderLiveTerminalNui(self: TerminalView, nui: var UiBuilder,
       if terminal.mouseTracking or terminal.alternateScreen:
         storage.list.scrollSpeed = 0
       else:
-        storage.list.scrollSpeed = charH
+        storage.list.scrollSpeed = wheelScrollSpeed
       discard nui.deferBuild(handleTerminalInputNui)
       discard nui.deferBuild(requestTerminalViewportNui)
 
