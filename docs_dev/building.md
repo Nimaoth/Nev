@@ -87,6 +87,21 @@ necessarily static. On Windows Nuigi also updates `build/SDL3.lib` and
 `build/freetype.lib`; rebuild shared dependencies before using those paths for a
 dynamic build.
 
+## Installing with Nimble
+
+```
+nimble install https://github.com/Nimaoth/Nev
+```
+
+`nev.nimble` declares no dependencies, so Nimble installs nothing besides Nev. A
+`before install` hook runs `nim tools/nev_build.nims build`, which restores the
+dependencies from `atlas.lock` into `deps/` and builds `bin/nev` (needs `git`, clang,
+Rust/`cargo`, and `cmake` on Linux). Nimble then copies `bin/nev` and the data
+directories (`config`, `fonts`, `themes`, ...) into its package directory, and an
+`after install` hook adds a `nev` launcher to `<nimbleDir>/bin` (`nev.cmd` on Windows,
+a symlink elsewhere). `nimble uninstall nev` does not remove the launcher.
+Update the `version` in `nev.nimble` together with `version` in `tools/nev_build.nims`.
+
 ## Dependency maintenance
 
 Restore exact revisions from `atlas.lock` without Atlas:

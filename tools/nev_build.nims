@@ -296,11 +296,8 @@ proc updateNuigiPin() =
   if commit.len != 40 or commit.toLowerAscii.strip(chars = {'0'..'9', 'a'..'f'}).len != 0:
     dependencyError("Expected a full Git commit hash from " & nuigiPinDir)
   try:
-    let nimbleFile = "nev.nimble"
-    let nimble = readFile(nimbleFile)
     let lock = readFile(lockFile)
     let urlPrefix = "https://github.com/Nimaoth/nuigi#"
-    let newNimble = replaceCommit(nimble, urlPrefix, "\"", commit, "nuigi requirement in " & nimbleFile)
     var newLock = replaceCommit(lock, urlPrefix, "\\\"", commit, "nuigi requirement in " & lockFile)
     let entryPrefix = "\"nuigi.Nimaoth.github.com\": {"
     let entryStart = newLock.find(entryPrefix)
@@ -312,8 +309,6 @@ proc updateNuigiPin() =
     let entry = newLock[entryStart .. entryEnd]
     let updatedEntry = replaceCommit(entry, "\"commit\": \"", "\"", commit, "nuigi commit in " & lockFile)
     newLock = newLock[0 ..< entryStart] & updatedEntry & newLock[entryEnd + 1 .. ^1]
-    if newNimble != nimble:
-      writeFile(nimbleFile, newNimble)
     if newLock != lock:
       writeFile(lockFile, newLock)
     echo "Nuigi pinned to ", commit, " from ", nuigiPinDir
@@ -339,11 +334,8 @@ proc pinRequirements(text, url, commit: string): string =
     pos = hashEnd
 
 proc pinDependencies() =
-  ## Updates atlas.lock and nev.nimble to the commits currently checked out in the dependencies.
-  let nimbleFile = "nev.nimble"
-  let nimble = readFile(nimbleFile)
+  ## Updates atlas.lock to the commits currently checked out in the dependencies.
   let lock = readFile(lockFile)
-  var newNimble = nimble
   var newLock = lock
   var pinned, unchanged, skipped = 0
   try:
@@ -390,14 +382,11 @@ proc pinDependencies() =
 
       let url = item["url"].getStr
       newLock = pinRequirements(newLock, url, commit)
-      newNimble = pinRequirements(newNimble, url, commit)
       echo name, ": ", oldCommit[0 ..< 7], " -> ", commit[0 ..< 7]
       inc pinned
   except CatchableError as e:
     dependencyError("Failed to pin dependencies: " & e.msg)
 
-  if newNimble != nimble:
-    writeFile(nimbleFile, newNimble)
   if newLock != lock:
     writeFile(lockFile, newLock)
   echo "Pinned ", pinned, " dependencies (", unchanged, " unchanged, ", skipped, " skipped)"
@@ -958,7 +947,7 @@ for kind, key, val in optParser.getopt():
   nuigi-deps-wasm    Build Nuigi's SDL3 for WASM with pthread support.
   libgit2-wasm       Clone libgit2 if absent and build a local-only WASM static library.
   test-libgit2-wasm  Build libgit2 and test reading the embedded example repository.
-  update-nuigi       Pin Nuigi to the local checkout's HEAD in nev.nimble and atlas.lock.
+  update-nuigi       Pin Nuigi to the local checkout's HEAD in atlas.lock.
   build              Build static Nuigi dependencies and the static Nev executable.
   build-static      Build nev-static using those archives, without HarfBuzz/FriBidi.
   build-static-incremental  Build static Nev with Nim's experimental incremental compiler.
@@ -979,7 +968,7 @@ for kind, key, val in optParser.getopt():
   build-memory-profiler  Build Nev recording allocations to a .memprof file for the Memory Profiler app.
   wasmtime          Build Wasmtime and copy its DLL into bin (Windows).
   deps              Clone/check out dependencies at the commits in atlas.lock.
-  pin               Pin atlas.lock and nev.nimble to the commits currently checked out in deps.
+  pin               Pin atlas.lock to the commits currently checked out in deps.
   --deps-dir:PATH    Dependency destination (default: deps).
   --lock-file:PATH   Dependency lock file (default: atlas.lock).
   --nim:PATH         Nim compiler executable (default: nim on PATH).
