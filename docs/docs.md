@@ -757,3 +757,7 @@ Changes are picked up while Nev is running: providers that were added, removed, 
 `name`, `command` or `args` changed are re-registered. If the configuration is invalid
 (for example a missing `name` or `command`, or `args` that is not an array of strings), the error is
 written to the log and the previous providers stay in place.
+
+## Copilot usage
+
+The status bar shows your Copilot AI credit usage when you click its icon. It needs the GitHub CLI (`gh`) to be logged in with the `user` scope. See [Copilot usage](copilot_usage.md).

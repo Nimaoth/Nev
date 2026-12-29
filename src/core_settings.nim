@@ -463,6 +463,12 @@ proc getAgentChatAcpProviders*(s: ConfigStore, def = JsonNodeEx.default): JsonNo
 proc setAgentChatAcpProviders*(s: ConfigStore, value: JsonNodeEx) =
   s.set("agent-chat.acp.providers", value)
 
+# CopilotUsageSettings - copilot-usage
+proc getCopilotUsageUsername*(s: ConfigStore, def = string.default): string =
+  s.get("copilot-usage.username", def)
+proc setCopilotUsageUsername*(s: ConfigStore, value: string) =
+  s.set("copilot-usage.username", value)
+
 # TreesitterSettings - text.treesitter
 proc getTextTreesitterEnable*(s: ConfigStore, def = bool.default): bool =
   s.get("text.treesitter.enable", def)

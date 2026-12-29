@@ -16,10 +16,11 @@ when not defined(useDynlib):
   import "../modules/theme.nim"
   import "../modules/status_line.nim"
   import "../modules/sdl_platform/sdl_platform.nim"
+  import "../modules/input_handler/input_handler.nim"
+  import "../modules/copilot_usage.nim"
   import "../modules/finder.nim"
   import "../modules/workspace.nim"
   import "../modules/vcs_libgit2/vcs_libgit2.nim"
-  import "../modules/input_handler/input_handler.nim"
   import "../modules/wasm_engine.nim"
   import "../modules/treesitter/treesitter.nim"
   import "../modules/text_component.nim"
@@ -109,10 +110,11 @@ proc initModules*() =
   when declared(init_module_theme): init_module_theme()
   when declared(init_module_status_line): init_module_status_line()
   when declared(init_module_sdl_platform): init_module_sdl_platform()
+  when declared(init_module_input_handler): init_module_input_handler()
+  when declared(init_module_copilot_usage): init_module_copilot_usage()
   when declared(init_module_finder): init_module_finder()
   when declared(init_module_workspace): init_module_workspace()
   when declared(init_module_vcs_libgit2): init_module_vcs_libgit2()
-  when declared(init_module_input_handler): init_module_input_handler()
   when declared(init_module_wasm_engine): init_module_wasm_engine()
   when declared(init_module_treesitter): init_module_treesitter()
   when declared(init_module_text_component): init_module_text_component()
@@ -263,10 +265,11 @@ proc shutdownModules*() =
   when declared(shutdown_module_text_component): shutdown_module_text_component()
   when declared(shutdown_module_treesitter): shutdown_module_treesitter()
   when declared(shutdown_module_wasm_engine): shutdown_module_wasm_engine()
-  when declared(shutdown_module_input_handler): shutdown_module_input_handler()
   when declared(shutdown_module_vcs_libgit2): shutdown_module_vcs_libgit2()
   when declared(shutdown_module_workspace): shutdown_module_workspace()
   when declared(shutdown_module_finder): shutdown_module_finder()
+  when declared(shutdown_module_copilot_usage): shutdown_module_copilot_usage()
+  when declared(shutdown_module_input_handler): shutdown_module_input_handler()
   when declared(shutdown_module_sdl_platform): shutdown_module_sdl_platform()
   when declared(shutdown_module_status_line): shutdown_module_status_line()
   when declared(shutdown_module_theme): shutdown_module_theme()
@@ -295,10 +298,11 @@ proc loadModulesDynamically*(loadModule: proc(name: string) {.raises: [].}) =
   loadModule("theme")
   loadModule("status_line")
   loadModule("sdl_platform")
+  loadModule("input_handler")
+  loadModule("copilot_usage")
   loadModule("finder")
   loadModule("workspace")
   loadModule("vcs_libgit2")
-  loadModule("input_handler")
   loadModule("wasm_engine")
   loadModule("treesitter")
   loadModule("text_component")

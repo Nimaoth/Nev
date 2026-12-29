@@ -300,6 +300,10 @@ which enables features like opening a recent session or opening the last session
     (setting providers "JsonNodeEx" nil
       "ACP agent server definitions keyed by stable provider ID. Each entry requires name and command; args defaults to an empty list and autoStart defaults to false."))
 
+  (group CopilotUsageSettings "copilot-usage"
+    (setting username "string" ""
+      "GitHub username used to query Copilot usage. If empty it is looked up with gh on every refresh."))
+
   (group TreesitterSettings "text.treesitter"
     (setting enable "bool" true
       "Enable parsing code into ASTs using treesitter. Also requires a treesitter parser for a specific language.")

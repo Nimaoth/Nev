@@ -20,6 +20,7 @@ This file documents most settings. Some settings are not documented yet. You mig
 | `context-lines.show-functions` | bool | true |  |
 | `context-lines.show-modules` | bool | true |  |
 | `context-lines.style` | string | "breadcrumb" |  |
+| `copilot-usage.username` | string | "" | GitHub username used to query Copilot usage. If empty it is looked up with gh on every refresh. |
 | `debug.draw-text-chunks` | bool | false | GUI only: Highlight text chunks |
 | `debug.log-text-render-time` | bool | false | Log how long it takes to generate the render commands for a text editor. |
 | `debug.log-to-internal-document` | bool | false | Write logs to an internal document which can be opened using the `logs` command. |

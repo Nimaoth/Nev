@@ -89,6 +89,7 @@ proc fillDefaultSettings*(s: ConfigStore) =
   s.set("editor.command-line-result-mode-high", "command-line-result-high")
   s.set("editor.command-line-result-mode-low", "command-line-result-low")
   s.set("editor.treesitter-wasm-download-url", "https://github.com/Nimaoth/tree-sitter-wasm-binaries/releases/download/v0.3/{language}.tar.gz")
+  s.set("copilot-usage.username", "")
   s.set("text.treesitter.enable", true)
   s.set("text.signs.show", "number")
   s.set("text.signs.max-width", 2)
