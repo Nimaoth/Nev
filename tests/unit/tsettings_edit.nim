@@ -20,6 +20,15 @@ suite "settings_edit text":
     let r = setSettingText("{\"a\": [1]}", "a", newJexArray(@[newJexInt(1)]), KeyMode.Extend)
     check r.get == "{\"+a\": [1]}"
 
+  test "switching the mode only rewrites the key prefix":
+    let text = "{\n  // keep\n  \"a\": [1, /* x */ 2],\n  \"x.y\": {\"b\": 1}\n}\n"
+    let extended = setKeyModeText(text, "a", KeyMode.Extend).get
+    check extended == text.replace("\"a\"", "\"+a\"")
+    check setKeyModeText(extended, "a", KeyMode.Override).get == text
+    check setKeyModeText(extended, "a", KeyMode.Extend).get == extended
+    check setKeyModeText(text, "x.y", KeyMode.Extend).get == text.replace("\"x.y\"", "\"x.+y\"")
+    check setKeyModeText(text, "missing", KeyMode.Extend).get == text
+
   test "remove keeps the rest of the file":
     let text = "{\n  // c\n  \"a\": 1,\n  \"b.c\": 2\n}\n"
     check removeSettingText(text, "b.c").get == "{\n  // c\n  \"a\": 1\n}\n"

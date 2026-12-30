@@ -1,4 +1,4 @@
-#use layout command_service vfs_service session toast
+#use layout command_service vfs_service session toast setting_renderers
 import std/[json, tables, strutils, options, sequtils, algorithm, math, sets]
 import service, view
 
@@ -15,13 +15,13 @@ include module_base
 ##   place, so comments and formatting are kept. The tree is rebuilt when the config changed.
 
 when implModule:
-  import misc/[custom_async, custom_logger, jsonex, item_tree, item_tree_filter, event, myjsonutils, id]
+  import misc/[custom_async, custom_logger, jsonex, jsonex_edit, item_tree, item_tree_filter, event, myjsonutils, id, rope_utils]
   import results
-  import nimsumtree/arc
+  import nimsumtree/[arc, rope]
   import layout/layout, command_service, vfs, vfs_service, platform, view_panel, config_provider, custom_widgets,
-    document, document_editor, toast, session
+    document, document_editor, text_editor_component, toast, session, setting_renderers
   import nuigi
-  from nuigi/widgets import tableColumnFill, tableColumnFixed, checkbox, dropdown, TableColumn
+  from nuigi/widgets import tableColumnFill, tableColumnFixed, checkbox, dropdown, button, TableColumn
   import nuigi/debug/profiler
   import nuigi/widgets/[tree_table, textfield]
   import tree_view, setting_layers, settings_edit
@@ -31,13 +31,18 @@ when implModule:
 
   const
     ResetIcon = smallIconSvg("M3 7 V13 H9 M3 13 A9 9 0 1 0 6 6")
+    ExtendIcon = smallIconSvg("M12 5 V19 M5 12 H19")
+    OverrideIcon = smallIconSvg("M5 9 H19 M5 15 H19")
+    OpenIcon = smallIconSvg("M9 5 H5 V19 H19 V15 M12 12 L20 4 M14 4 H20 V10")
+    DeleteIcon = smallIconSvg("M5 7 H19 M9 7 V4 H15 V7 M7 7 L8 20 H16 L17 7")
     HomeConfigFile = "config://" & "/settings.json"
     AppConfigFile = "app://config" & "/settings.json"
     WorkspaceConfigFile = "ws0://.nev" & "/settings.json"
     FieldName = 0
     FieldKey = 1
     FieldDocs = 2
-    ValueFieldWidth = 250.0'f32 ## Width of the text fields, fits the fixed value column
+    FieldExtra = 3
+    NameColumnWidth = 380.0'f32
 
   type
     SettingItemKind = enum Group, Setting, LayerValue
@@ -47,10 +52,17 @@ when implModule:
       matchKey: string ## Full key of a setting, searched. Empty for other items.
       key: string ## Key of the setting (also for its layers).
       desc: SettingDescription
+      rendererId: SettingRendererHandle ## Setting: the renderer of the value. Looked up by handle, not stored, since removed renderers must not be kept alive from other threads.
+      extraText: string ## Setting: text from the renderer which is searched in addition to the name, key and docs.
       displayValue: string ## Setting: text of the effective value (of the default if no store sets it).
       source: string ## Setting: store the value comes from.
       inScope: bool ## Setting: the selected scope sets it. Layer: the store is the selected scope.
       layerText: string ## Layer: value as JSON.
+      ownText: string ## Setting: value as JSON in the selected scope, empty if it doesn't set it.
+      ownExtend: bool ## Setting: the value in the selected scope extends the lower layers.
+      ownCollection: bool ## Setting: the value in the selected scope is an array or object, so extend/override matters.
+      sourceFile: string ## Setting: file of the store the effective value comes from, empty if it isn't a file.
+      deletable: bool ## Setting: an entry shown by a subtree renderer (e.g. one provider), removed with the delete button.
       layerNote: string
       filename: string ## Layer: file of the store, empty if it isn't backed by a file.
       count: int ## Group: number of settings below it.
@@ -75,8 +87,9 @@ when implModule:
       rebuildRequested: bool
       hasBuilt: bool
       terminalColumns: bool
-      buffers: Table[string, string] ## Text of the edit fields by setting key
-      synced: Table[string, string] ## Value the buffer was initialized from
+      renderers: SettingRenderers
+      actions: SettingActions
+      editState: SettingEditState
       optimistic: Table[string, JsonNodeEx] ## Values just written, shown until the config reloaded
       pendingScope: string ## Filename of the scope to select once scopes are known (from the session)
 
@@ -167,9 +180,11 @@ when implModule:
     else: ""
 
   proc buildSettingItem(view: SettingsView, desc: SettingDescription, scope: SettingScope,
-      layerItems: var seq[SettingItem]): SettingItem =
+      layerItems: var seq[SettingItem], rendererId = -1, deletable = false): SettingItem =
     let layers = view.config.runtime.settingLayers(desc.key)
-    var data = SettingData(matchKey: desc.key, key: desc.key, desc: desc, source: "default")
+    let rendererId = if rendererId >= 0: rendererId else: view.renderers.resolveSettingRenderer(desc.key, desc.kind)
+    var data = SettingData(matchKey: desc.key, key: desc.key, desc: desc, source: "default", rendererId: rendererId,
+      extraText: view.renderers.settingSearchText(rendererId, desc), deletable: deletable)
     data.displayValue = if layers.effective != nil: layers.effective.displayText
       else: desc.default.fromJsonText.displayText
     for layer in layers.layers:
@@ -186,8 +201,12 @@ when implModule:
         layerText: $layer.value, layerNote: layer.layerNote, filename: filename, inScope: filename == scope.filename)))
       if layer.winning:
         data.source = label
+        data.sourceFile = filename
       if filename == scope.filename:
         data.inScope = true
+        data.ownText = $layer.value
+        data.ownExtend = layer.extend
+        data.ownCollection = layer.value.kind in {JsonexNodeKind.JObject, JsonexNodeKind.JArray}
     return SettingItem(kind: Setting, name: desc.name, data: Arc.new(data))
 
   proc insertDescription(root: TrieNode, desc: SettingDescription) =
@@ -198,19 +217,43 @@ when implModule:
       node = node.children[part]
     node.desc = desc.some
 
-  proc buildNode(view: SettingsView, node: TrieNode, scope: SettingScope, count: var int): ItemTree[SettingItem] =
+  proc hasDescription(root: TrieNode, key: string): bool =
+    var node = root
+    for part in key.split('.'):
+      if part notin node.children:
+        return false
+      node = node.children[part]
+    return node.desc.isSome
+
+  proc buildNode(view: SettingsView, node: TrieNode, path: string, scope: SettingScope, count: var int): ItemTree[SettingItem] =
     var builder = TreeBuilder[SettingItem]()
     for child in node.children.values:
-      if child.desc.isSome:
+      let key = if path.len > 0: path & "." & child.name else: child.name
+      let subtreeRenderer = view.renderers.findSettingSubtreeRenderer(key)
+      if child.desc.isSome or subtreeRenderer != FallbackSettingRenderer:
+        # A renderer which takes over a subtree edits the whole value, the settings below it aren't listed.
+        let desc = if child.desc.isSome: child.desc.get
+          else: SettingDescription(key: key, group: path, name: child.name, kind: SettingKind.Json,
+            typeName: "any", default: "null")
         var layerItems: seq[SettingItem]
-        let index = builder.add view.buildSettingItem(child.desc.get, scope, layerItems)
+        let index = builder.add view.buildSettingItem(desc, scope, layerItems,
+          if subtreeRenderer != FallbackSettingRenderer: subtreeRenderer else: -1,
+          deletable = subtreeRenderer != FallbackSettingRenderer)
         if layerItems.len > 0:
           builder.addChild(index, newTree(layerItems))
         inc count
-      if child.children.len > 0:
+      if child.children.len > 0 and subtreeRenderer == FallbackSettingRenderer:
         var below = 0
-        let sub = view.buildNode(child, scope, below)
-        let index = builder.add SettingItem(kind: Group, name: child.name, data: Arc.new(SettingData(count: below)))
+        let sub = view.buildNode(child, key, scope, below)
+        var groupData = SettingData(count: below)
+        let groupRenderer = view.renderers.findSettingGroupRenderer(key)
+        if groupRenderer != FallbackSettingRenderer:
+          # The group row shows a renderer for the object it represents, e.g. to add entries.
+          var ignored: seq[SettingItem]
+          groupData = view.buildSettingItem(SettingDescription(key: key, group: path, name: child.name,
+            kind: SettingKind.Json, typeName: "any", default: "null"), scope, ignored, groupRenderer).data.get
+          groupData.count = below
+        let index = builder.add SettingItem(kind: Group, name: child.name, data: Arc.new(groupData))
         builder.addChild(index, sub)
         count += below
     return builder.build()
@@ -228,9 +271,13 @@ when implModule:
     let root = TrieNode()
     for desc in view.collectDescriptions():
       root.insertDescription(desc)
+    for key in view.renderers.settingSubtreeKeys():
+      if not root.hasDescription(key):
+        root.insertDescription(SettingDescription(key: key, group: key.rsplit('.', 1)[0], name: key.rsplit('.', 1)[^1],
+          kind: SettingKind.Json, typeName: "any", default: "null"))
     var count = 0
     let scope = view.currentScope()
-    view.tree.setTree(view.buildNode(root, scope, count), autoExpand = not view.hasBuilt)
+    view.tree.setTree(view.buildNode(root, "", scope, count), autoExpand = not view.hasBuilt)
     view.hasBuilt = true
 
   proc requestRebuild(view: SettingsView) =
@@ -285,33 +332,44 @@ when implModule:
       showError(&"Failed to remove '{key}' from '{filename}': {r.error}")
     view.requestRebuild()
 
-  proc parseInput(desc: SettingDescription, text: string, outValue: var JsonNodeEx, error: var string): bool =
-    case desc.kind
-    of SettingKind.Int:
-      try:
-        outValue = newJexInt(parseBiggestInt(text.strip()))
-        return true
-      except ValueError:
-        error = "Expected an integer"
-    of SettingKind.Float:
-      try:
-        outValue = newJexFloat(parseFloat(text.strip()))
-        return true
-      except ValueError:
-        error = "Expected a number"
-    of SettingKind.String:
-      outValue = newJexString(text)
-      return true
-    else:
-      try:
-        outValue = text.parseJsonex()
-        return true
-      except CatchableError as e:
-        if desc.kind == SettingKind.Regex:
-          outValue = newJexString(text)
-          return true
-        error = "Invalid JSON: " & e.msg
-    return false
+  proc setKeyMode(view: SettingsView, key: string, extend: bool) {.async: (raises: []).} =
+    ## Switches the setting in the selected scope between extending and overriding the lower layers.
+    let filename = view.currentScope().filename
+    if not filename.isFileStore:
+      showError("The extend mode can only be changed in config files")
+      return
+    if filename.hasUnsavedChanges():
+      showError(&"'{filename}' has unsaved changes, save or close it first")
+      return
+    let store = view.config.stores.getOrDefault(filename)
+    let r = await setKeyModeInFile(view.vfs, filename, store, key, if extend: KeyMode.Extend else: KeyMode.Override)
+    if r.isErr:
+      showError(&"Failed to change '{key}': {r.error}")
+    view.requestRebuild()
+
+  proc openAtKey(view: SettingsView, filename: string, key: string) {.async: (raises: []).} =
+    ## Opens the config file and moves the cursor to the key of the setting.
+    var position = point(0, 0)
+    try:
+      let text = await view.vfs.read(filename)
+      let located = locateSetting(text, key.split('.'))
+      if located.isOk and located.get.isSome:
+        let at = located.get.get.keySpan.a
+        var line = 0
+        var lineStart = 0
+        for i in 0 ..< min(at, text.len):
+          if text[i] == '\n':
+            inc line
+            lineStart = i + 1
+        position = point(line, at - lineStart)
+    except CatchableError as e:
+      log lvlWarn, &"Failed to find '{key}' in '{filename}': {e.msg}"
+    let editor = getServiceChecked(LayoutService).openFile(filename)
+    if editor.isSome:
+      let te = editor.get.getTextEditorComponent()
+      if te.isSome:
+        te.get.targetSelection = position.toRange
+        te.get.centerCursor(position)
 
   proc currentText(view: SettingsView, item: SettingItem): string =
     if item.data.get.key in view.optimistic:
@@ -320,39 +378,31 @@ when implModule:
 
   proc renderSettingValue(b: var UiBuilder, view: SettingsView, item: SettingItem) {.gcsafe, raises: [].} =
     prof("renderSettingValue")
-    let desc = item.data.get.desc
-    let text = view.currentText(item)
-    if desc.kind == SettingKind.Bool and not desc.list:
-      var value = text == "true"
-      if b.checkbox("", value):
-        asyncSpawn view.commitSetting(item.data.get.key, newJexBool(value))
-    elif desc.kind == SettingKind.Enum and not desc.list:
-      var selected = desc.enumValues.find(text)
-      if b.dropdown(desc.enumValues, selected, "Select"):
-        if selected in 0 ..< desc.enumValues.len:
-          asyncSpawn view.commitSetting(item.data.get.key, newJexString(desc.enumValues[selected]))
-    else:
-      if item.data.get.key notin view.buffers or view.synced.getOrDefault(item.data.get.key) != text:
-        view.buffers[item.data.get.key] = text
-        view.synced[item.data.get.key] = text
-      var buffer = view.buffers[item.data.get.key]
-      let terminal = b.backendType == UiBackendType.Terminal
-      let submitted = b.textField(buffer, item.name, minWidth = if terminal: 0.0'f32 else: ValueFieldWidth,
-        maxWidth = if terminal: 28.0'f32 else: ValueFieldWidth)
-      view.buffers[item.data.get.key] = buffer
-      if submitted:
-        if buffer.len == 0 and desc.optional:
-          asyncSpawn view.resetSetting(item.data.get.key, view.currentScope().filename)
-        else:
-          var parsed: JsonNodeEx
-          var error = ""
-          if desc.parseInput(buffer, parsed, error):
-            asyncSpawn view.commitSetting(item.data.get.key, parsed)
-          else:
-            showError("'" & item.data.get.key & "': " & error)
+    let renderer = view.renderers.getSettingRenderer(item.data.get.rendererId)
+    renderer(b, SettingRenderContext(
+      key: item.data.get.key,
+      name: item.name,
+      desc: cast[ptr SettingDescription](unsafeAddr item.data.get.desc),
+      text: view.currentText(item),
+      ownText: item.data.get.ownText,
+      isSet: item.data.get.inScope,
+      actions: view.actions,
+      state: view.editState,
+    ))
 
-  proc renderRowLabel(b: var UiBuilder, name: string, row: TreeViewRow, suffix = "", style = UiStyleIndexDefaultText) =
-    ## `suffix` is shown after the name in muted text.
+  proc renderRowLabelLine(b: var UiBuilder, name: string, row: TreeViewRow, suffix: string, style: UiTextStyleIndex) {.gcsafe, raises: [].}
+
+  proc renderRowLabel(b: var UiBuilder, name: string, row: TreeViewRow, suffix = "", style = UiStyleIndexDefaultText, docs = "") =
+    ## `suffix` is shown after the name in muted text, `docs` below it in wrapping muted text.
+    b.layoutVertical:
+      discard b.fillX().fitY()
+      b.renderRowLabelLine(name, row, suffix, style)
+      if docs.len > 0:
+        b.node:
+          discard b.width(max(120.0'f32, NameColumnWidth - 30 - 17 * row.depth.float32)).fitY().wrapText().textStyleIndex(int(UiStyleIndexMutedText))
+          discard b.text(docs)
+
+  proc renderRowLabelLine(b: var UiBuilder, name: string, row: TreeViewRow, suffix: string, style: UiTextStyleIndex) =
     b.layoutHorizontal:
       discard b.fillX().fitY().backendGap(8)
       b.node:
@@ -377,24 +427,44 @@ when implModule:
       of Group:
         prof("group")
         b.renderRowLabel(item.name, row, $item.data.get.count)
+        if item.data.get.rendererId != FallbackSettingRenderer:
+          b.layoutHorizontal("group-value"):
+            discard b.fit().backendGap(4)
+            b.renderSettingValue(view, item)
       of Setting:
         prof("setting")
-        b.renderRowLabel(item.name, row, item.data.get.source)
+        b.renderRowLabel(item.name, row, item.data.get.source, docs = item.data.get.desc.docs)
         b.layoutHorizontal("value-and-reset"):
           discard b.fit().backendGap(4)
           b.renderSettingValue(view, item)
+          if item.data.get.ownCollection and view.currentScope().filename.isFileStore:
+            let extends = item.data.get.ownExtend
+            if b.smallIconButton(if extends: "Extends the lower layers, click to override" else: "Overrides the lower layers, click to extend",
+                if extends: ExtendIcon else: OverrideIcon, if extends: "+" else: "=", active = extends):
+              asyncSpawn view.setKeyMode(item.data.get.key, not extends)
+          if item.data.get.sourceFile.isFileStore:
+            if b.smallIconButton("Open " & item.data.get.sourceFile, OpenIcon, ">"):
+              asyncSpawn view.openAtKey(item.data.get.sourceFile, item.data.get.key)
           if item.data.get.inScope:
-            if b.smallIconButton("Reset", ResetIcon, "↺"):
+            if item.data.get.deletable:
+              if b.smallIconButton("Delete from " & view.currentScope().label, DeleteIcon, "x"):
+                asyncSpawn view.resetSetting(item.data.get.key, view.currentScope().filename)
+            elif b.smallIconButton("Reset to the value of the lower layers", ResetIcon, "↺"):
               asyncSpawn view.resetSetting(item.data.get.key, view.currentScope().filename)
       of LayerValue:
         prof("layer-value")
         let note = if item.data.get.layerNote.len > 0: " (" & item.data.get.layerNote & ")" else: ""
         b.node:
-          discard b.fillX().fitY().textStyleIndex(int(UiStyleIndexMutedText))
+          discard b.fillX().fitY().maskChildren().textStyleIndex(int(UiStyleIndexMutedText))
           discard b.text(item.name & note & "  " & item.data.get.layerText)
-        if item.data.get.filename.len > 0 and item.data.get.filename != AppConfigFile:
-          if b.smallIconButton("Remove from " & item.name, ResetIcon, "↺"):
-            asyncSpawn view.resetSetting(item.data.get.key, item.data.get.filename)
+        b.layoutHorizontal("layer-buttons"):
+          discard b.fit().backendGap(4)
+          if item.data.get.filename.isFileStore:
+            if b.smallIconButton("Open " & item.data.get.filename, OpenIcon, ">"):
+              asyncSpawn view.openAtKey(item.data.get.filename, item.data.get.key)
+          if item.data.get.filename.len > 0 and item.data.get.filename != AppConfigFile:
+            if b.smallIconButton("Remove from " & item.name, ResetIcon, "↺"):
+              asyncSpawn view.resetSetting(item.data.get.key, item.data.get.filename)
       discard b.popId()
     except CatchableError as e:
       log lvlError, "Failed to render settings row: ", e.msg
@@ -402,9 +472,9 @@ when implModule:
   proc settingColumns(terminal: bool): seq[TableColumn] =
     ## Fixed widths, so scrolling and editing never changes the layout. Name and scope | value and reset.
     if terminal:
-      @[tableColumnFill(), tableColumnFixed(34)]
+      @[tableColumnFixed(48), tableColumnFill()]
     else:
-      @[tableColumnFill(), tableColumnFixed(ValueFieldWidth + 40)]
+      @[tableColumnFixed(NameColumnWidth), tableColumnFill()]
 
   proc newSettingsTree(view: SettingsView): TreeView[SettingItem] =
     let tree = newTreeView[SettingItem]("settings-tree",
@@ -416,6 +486,7 @@ when implModule:
       FuzzyField[SettingItem](id: FieldName, text: proc(item: SettingItem): string = item.name, weight: 1.0),
       FuzzyField[SettingItem](id: FieldKey, text: proc(item: SettingItem): string = item.data.get.matchKey, weight: 0.8),
       FuzzyField[SettingItem](id: FieldDocs, text: proc(item: SettingItem): string = item.data.get.desc.docs, weight: 0.3),
+      FuzzyField[SettingItem](id: FieldExtra, text: proc(item: SettingItem): string = item.data.get.extraText, weight: 0.5),
     ]))
     tree.searchHint = "Search settings..."
     tree.options.columns = settingColumns(false)
@@ -456,9 +527,14 @@ when implModule:
             if nui.dropdown(labels, selected, "Save to"):
               self.scopeIndex = selected
               self.requestRebuild()
-            nui.node:
-              discard nui.fillX().fitY().textStyleIndex(int(UiStyleIndexSmallText))
-              discard nui.text(self.currentScope().filename)
+            let scope = self.currentScope()
+            if scope.filename.isFileStore:
+              if nui.button(scope.filename):
+                discard getServiceChecked(LayoutService).openFile(scope.filename)
+            else:
+              nui.node:
+                discard nui.fillX().fitY().textStyleIndex(int(UiStyleIndexSmallText))
+                discard nui.text("Not saved to a file")
           nui.layoutVertical("settings-tree-container"):
             discard nui.fillX().fillY()
             nui.build(self.tree)
@@ -477,8 +553,16 @@ when implModule:
     result["kind"] = "settings".toJson
 
   proc newSettingsView(config: ConfigService, vfs: VFS): SettingsView =
-    let view = SettingsView(config: config, vfs: vfs, rebuildRequested: true)
+    let view = SettingsView(config: config, vfs: vfs, rebuildRequested: true,
+      renderers: getServiceChecked(SettingRenderers), editState: SettingEditState())
     result = view
+    view.actions = SettingActions()
+    view.actions.commit = proc(key: string, value: JsonNodeEx) {.gcsafe, raises: [].} =
+      asyncSpawn view.commitSetting(key, value)
+    view.actions.reset = proc(key: string) {.gcsafe, raises: [].} =
+      asyncSpawn view.resetSetting(key, view.currentScope().filename)
+    view.actions.fail = proc(key: string, message: string) {.gcsafe, raises: [].} =
+      showError("'" & key & "': " & message)
     view.tree = view.newSettingsTree()
     view.renderNuiImpl = proc(view: View, nui: var UiBuilder) {.gcsafe, raises: [].} =
       renderSettingsNui(view.SettingsView, nui)

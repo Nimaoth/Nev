@@ -80,6 +80,27 @@ proc setSettingText*(text: string, key: string, value: JsonNodeEx, mode = KeyMod
     return err("Failed to check the edit: " & e.msg)
   ok(newText)
 
+proc setKeyModeText*(text: string, key: string, mode: KeyMode): Result[string, string] =
+  ## Switches `key` (dotted path) in the config file `text` between extending and overriding the parent layer.
+  let path = key.split('.')
+  let newText = ?setKeyMode(text, path, mode)
+  if newText == text:
+    return ok(text)
+  try:
+    let before = evaluate(text)
+    let after = evaluate(newText)
+    if not onlyChanged(before, after, path, 0):
+      return err(&"Refusing to edit '{key}': the edit would change other settings")
+    let old = before.lookup(path)
+    let written = after.lookup(path)
+    if old.isNil or written.isNil or not sameValue(old, written, compareExtend = false):
+      return err(&"Refusing to edit '{key}': the value changed")
+    if written.extend != (mode == KeyMode.Extend):
+      return err(&"Refusing to edit '{key}': the extend mode didn't change")
+  except CatchableError as e:
+    return err("Failed to check the edit: " & e.msg)
+  ok(newText)
+
 proc removeSettingText*(text: string, key: string): Result[string, string] =
   ## Removes `key` (dotted path) from the config file `text`.
   let path = key.split('.')
@@ -154,6 +175,15 @@ proc writeSettingToFile*(vfs: VFS, filename: string, store: ConfigStore, key: st
     setSettingText(text, key, value, mode))
   if r.isErr:
     log lvlError, &"Failed to write setting '{key}': {r.error}"
+  return r
+
+proc setKeyModeInFile*(vfs: VFS, filename: string, store: ConfigStore, key: string, mode: KeyMode): Future[Result[void, string]] {.async: (raises: []).} =
+  ## Switches `key` in the config file `filename` between extending and overriding the parent layer, the value
+  ## stays as it is. `store` is the store loaded from that file, if there is one, and is updated.
+  let r = await editSettingsFile(vfs, filename, store, proc(text: string): Result[string, string] =
+    setKeyModeText(text, key, mode))
+  if r.isErr:
+    log lvlError, &"Failed to change the mode of setting '{key}': {r.error}"
   return r
 
 proc removeSettingFromFile*(vfs: VFS, filename: string, store: ConfigStore, key: string): Future[Result[void, string]] {.async: (raises: []).} =

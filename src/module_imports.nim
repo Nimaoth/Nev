@@ -72,6 +72,7 @@ when not defined(useDynlib):
   import "../modules/unsaved_saver.nim"
   import "../modules/toolbar.nim"
   import "../modules/app/app.nim"
+  import "../modules/setting_renderers.nim"
   import "../modules/settings_editor.nim"
   import "../modules/image.nim"
   import "../modules/terminal_platform/terminal_platform.nim"
@@ -93,6 +94,7 @@ when not defined(useDynlib):
   import "../modules/vcs_git.nim"
   import "../modules/vim.nim"
   import "../modules/chat_demo_provider.nim"
+  import "../modules/setting_collection_renderers.nim"
   import "../modules/vcs_commands.nim"
   import "../modules/builds.nim"
   import "../modules/git_ui.nim"
@@ -167,6 +169,7 @@ proc initModules*() =
   when declared(init_module_unsaved_saver): init_module_unsaved_saver()
   when declared(init_module_toolbar): init_module_toolbar()
   when declared(init_module_app): init_module_app()
+  when declared(init_module_setting_renderers): init_module_setting_renderers()
   when declared(init_module_settings_editor): init_module_settings_editor()
   when declared(init_module_image): init_module_image()
   when declared(init_module_terminal_platform): init_module_terminal_platform()
@@ -188,6 +191,7 @@ proc initModules*() =
   when declared(init_module_vcs_git): init_module_vcs_git()
   when declared(init_module_vim): init_module_vim()
   when declared(init_module_chat_demo_provider): init_module_chat_demo_provider()
+  when declared(init_module_setting_collection_renderers): init_module_setting_collection_renderers()
   when declared(init_module_vcs_commands): init_module_vcs_commands()
   when declared(init_module_builds): init_module_builds()
   when declared(init_module_git_ui): init_module_git_ui()
@@ -196,6 +200,7 @@ proc shutdownModules*() =
   when declared(shutdown_module_git_ui): shutdown_module_git_ui()
   when declared(shutdown_module_builds): shutdown_module_builds()
   when declared(shutdown_module_vcs_commands): shutdown_module_vcs_commands()
+  when declared(shutdown_module_setting_collection_renderers): shutdown_module_setting_collection_renderers()
   when declared(shutdown_module_chat_demo_provider): shutdown_module_chat_demo_provider()
   when declared(shutdown_module_vim): shutdown_module_vim()
   when declared(shutdown_module_vcs_git): shutdown_module_vcs_git()
@@ -217,6 +222,7 @@ proc shutdownModules*() =
   when declared(shutdown_module_terminal_platform): shutdown_module_terminal_platform()
   when declared(shutdown_module_image): shutdown_module_image()
   when declared(shutdown_module_settings_editor): shutdown_module_settings_editor()
+  when declared(shutdown_module_setting_renderers): shutdown_module_setting_renderers()
   when declared(shutdown_module_app): shutdown_module_app()
   when declared(shutdown_module_toolbar): shutdown_module_toolbar()
   when declared(shutdown_module_unsaved_saver): shutdown_module_unsaved_saver()
@@ -357,6 +363,7 @@ proc loadModulesDynamically*(loadModule: proc(name: string) {.raises: [].}) =
   loadModule("unsaved_saver")
   loadModule("toolbar")
   loadModule("app")
+  loadModule("setting_renderers")
   loadModule("settings_editor")
   loadModule("image")
   loadModule("terminal_platform")
@@ -378,6 +385,7 @@ proc loadModulesDynamically*(loadModule: proc(name: string) {.raises: [].}) =
   loadModule("vcs_git")
   loadModule("vim")
   loadModule("chat_demo_provider")
+  loadModule("setting_collection_renderers")
   loadModule("vcs_commands")
   loadModule("builds")
   loadModule("git_ui")

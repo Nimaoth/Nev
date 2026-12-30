@@ -374,6 +374,40 @@ proc setSetting*(text: string, path: seq[string], value: JsonNodeEx, mode: KeyMo
     return err("Edit produced invalid text: " & e.msg)
   ok(newText)
 
+proc setKeyMode*(text: string, path: seq[string], mode: KeyMode): Result[string, string] =
+  ## Switches the effective entry of a setting between extending (`+` key) and overriding (plain key) the parent
+  ## layer. Only the prefix of the key changes, not the value. `ok(text)` unchanged if the setting isn't in the
+  ## text or already has the wanted mode.
+  if path.len == 0:
+    return err("Empty setting path")
+  if mode == Unchanged:
+    return ok(text)
+  let root = try:
+    scanJsonex(text)
+  except CatchableError as e:
+    return err("Failed to parse: " & e.msg)
+  if root.kind != JsonexNodeKind.JObject:
+    return err("Top level value is not an object")
+
+  var found: seq[Found]
+  text.findExact(root, path, 0, found)
+  if found.len == 0:
+    return ok(text)
+  let e = found[^1].host.entries[found[^1].index]
+  if text.find('\\', e.keySpan.a, e.keySpan.b - 1) >= 0:
+    return err("The key contains escapes")
+  let last = splitKey(e.key)[^1]
+  if (last.prefix == '+') == (mode == Extend):
+    return ok(text)
+  let at = e.keySpan.a + 1 + last.a
+  let current = if last.prefix != '\0': 1 else: 0
+  let newText = text.applyEdits(@[(at, at + current, if mode == Extend: "+" else: "")])
+  try:
+    discard scanJsonex(newText)
+  except CatchableError as e:
+    return err("Edit produced invalid text: " & e.msg)
+  ok(newText)
+
 proc removeSetting*(text: string, path: seq[string]): Result[string, string] =
   ## Removes the effective entry of a setting. `ok(text)` unchanged if the setting isn't in the text.
   if path.len == 0:

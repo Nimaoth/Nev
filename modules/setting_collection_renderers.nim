@@ -1,0 +1,321 @@
+#use setting_renderers config_store
+import std/[tables, strutils]
+import misc/jsonex
+import nuigi
+import config_store, setting_renderers
+
+const currentSourcePath2 = currentSourcePath()
+include module_base
+
+## Settings renderers for lists of strings and for maps / objects (key -> value rows).
+##
+## They only edit what the scope selected in the editor sets (`ctx.ownText`) and always write that whole value
+## back, so a new entry in a layer extends the value of the lower layers instead of copying it. Entries which
+## only come from other layers are listed too, a change to one of them adds an override to the selected scope.
+## Entries can only be removed from the layer which sets them.
+
+{.push gcsafe.}
+{.push raises: [].}
+
+when implModule:
+  import results
+  import misc/[custom_async, custom_logger]
+  import custom_widgets, service, platform
+  from nuigi/widgets import checkbox
+  import nuigi/widgets/textfield
+
+  logCategory "setting-collection-renderers"
+
+  const
+    RemoveIcon = smallIconSvg("M5 5 L19 19 M19 5 L5 19")
+    AddIcon = smallIconSvg("M12 5 V19 M5 12 H19")
+    MaxInheritedRows = 12 ## Larger collections only list the entries of the selected scope.
+    KeyFieldWidth = 150.0'f32
+    ValueFieldWidth = 230.0'f32
+    ListFieldWidth = 230.0'f32
+    ProviderFieldWidth = 220.0'f32
+    LabelWidth = 130.0'f32
+
+  var registered: seq[SettingRendererHandle]
+
+  proc parseOr(text: string, default: JsonNodeEx): JsonNodeEx =
+    if text.len == 0:
+      return default
+    try:
+      return text.parseJsonex()
+    except CatchableError:
+      return default
+
+  proc valueText(value: JsonNodeEx): string =
+    if value.kind == JsonexNodeKind.JString: value.str else: $value
+
+  proc parseValue(text: string, previous: JsonNodeEx): JsonNodeEx =
+    ## Text of an entry which is a string, or the text of any other JSON value.
+    if previous != nil and previous.kind == JsonexNodeKind.JString:
+      return newJexString(text)
+    let trimmed = text.strip()
+    if trimmed in ["true", "false", "null"] or (trimmed.len > 0 and (trimmed[0] in {'[', '{', '"', '-'} or trimmed[0].isDigit)):
+      try:
+        return trimmed.parseJsonex()
+      except CatchableError:
+        discard
+    return newJexString(text)
+
+  proc field(b: var UiBuilder, ctx: SettingRenderContext, id: string, current: string, width: float32,
+      submitted: var bool): string =
+    ## Text field whose text is kept in the edit state, reset to `current` when that changes.
+    let key = ctx.key & "#" & id
+    if key notin ctx.state.buffers or ctx.state.synced.getOrDefault(key) != current:
+      ctx.state.buffers[key] = current
+      ctx.state.synced[key] = current
+    var buffer = ctx.state.buffers[key]
+    let terminal = b.backendType == UiBackendType.Terminal
+    submitted = b.textField(buffer, id, minWidth = if terminal: 0.0'f32 else: width,
+      maxWidth = if terminal: width / 8 else: width)
+    ctx.state.buffers[key] = buffer
+    return buffer
+
+  proc clearField(ctx: SettingRenderContext, id: string) =
+    let key = ctx.key & "#" & id
+    ctx.state.buffers[key] = ""
+    ctx.state.synced[key] = ""
+
+  proc mutedText(b: var UiBuilder, text: string) =
+    b.node:
+      discard b.fit().textStyleIndex(int(UiStyleIndexMutedText))
+      discard b.text(text)
+
+  proc commitOwn(ctx: SettingRenderContext, own: JsonNodeEx, empty: bool) =
+    if empty:
+      ctx.reset()
+    else:
+      ctx.commit(own)
+
+  proc mapRenderer(b: var UiBuilder, ctx: SettingRenderContext) {.gcsafe, raises: [].} =
+    let effective = ctx.text.parseOr(newJexObject())
+    if effective.kind != JsonexNodeKind.JObject:
+      ctx.fail("Expected an object")
+      return
+    var own = ctx.ownText.parseOr(newJexObject())
+    if own.kind != JsonexNodeKind.JObject:
+      own = newJexObject()
+    let showInherited = effective.fields.len <= MaxInheritedRows
+    var inherited = 0
+
+    b.layoutVertical:
+      discard b.fit().backendGap(2)
+      var index = 0
+      for name, current in effective.fields.pairs:
+        inc index
+        let isOwn = name in own.fields
+        if not isOwn and not showInherited:
+          inc inherited
+          continue
+        discard b.pushId($index)
+        b.layoutHorizontal:
+          discard b.fit().backendGap(4)
+          var keySubmitted = false
+          var valueSubmitted = false
+          var newName = name
+          if isOwn:
+            newName = b.field(ctx, $index & "k", name, KeyFieldWidth, keySubmitted)
+          else:
+            b.node:
+              discard b.width(KeyFieldWidth).fitY().maskChildren().textStyleIndex(int(UiStyleIndexDefaultText))
+              discard b.text(name)
+          let newText = b.field(ctx, $index & "v", current.valueText, ValueFieldWidth, valueSubmitted)
+          if (keySubmitted or valueSubmitted) and newName.len > 0:
+            var updated = newJexObject()
+            for k, v in own.fields.pairs:
+              if isOwn and k == name:
+                updated.fields[newName] = parseValue(newText, current)
+              else:
+                updated.fields[k] = v
+            if not isOwn:
+              updated.fields[name] = parseValue(newText, current)
+            ctx.commit(updated)
+          if isOwn:
+            if b.smallIconButton("Remove entry", RemoveIcon, "x"):
+              own.fields.del(name)
+              ctx.commitOwn(own, own.fields.len == 0)
+        discard b.popId()
+
+      if inherited > 0:
+        b.mutedText($inherited & " more entries from other layers")
+
+      b.layoutHorizontal:
+        discard b.fit().backendGap(4)
+        var keySubmitted = false
+        var valueSubmitted = false
+        let newName = b.field(ctx, "add-k", "", KeyFieldWidth, keySubmitted)
+        let newText = b.field(ctx, "add-v", "", ValueFieldWidth, valueSubmitted)
+        if (b.smallIconButton("Add entry", AddIcon, "+") or keySubmitted or valueSubmitted) and newName.len > 0:
+          own.fields[newName] = parseValue(newText, nil)
+          ctx.commit(own)
+          ctx.clearField("add-k")
+          ctx.clearField("add-v")
+
+  proc listRenderer(b: var UiBuilder, ctx: SettingRenderContext) {.gcsafe, raises: [].} =
+    let effective = ctx.text.parseOr(newJexArray())
+    if effective.kind != JsonexNodeKind.JArray:
+      ctx.fail("Expected a list")
+      return
+    var own = ctx.ownText.parseOr(newJexArray())
+    if own.kind != JsonexNodeKind.JArray:
+      own = newJexArray()
+    let showInherited = effective.elems.len <= MaxInheritedRows
+    let inherited = max(0, effective.elems.len - own.elems.len)
+
+    b.layoutVertical:
+      discard b.fit().backendGap(2)
+      if showInherited:
+        for item in effective.elems:
+          var isOwn = false
+          for o in own.elems:
+            if $o == $item:
+              isOwn = true
+          if not isOwn:
+            b.mutedText(item.valueText)
+      elif inherited > 0:
+        b.mutedText($inherited & " more items from other layers")
+
+      for i in 0 ..< own.elems.len:
+        discard b.pushId($i)
+        b.layoutHorizontal:
+          discard b.fit().backendGap(4)
+          var submitted = false
+          let text = b.field(ctx, $i, own.elems[i].valueText, ListFieldWidth, submitted)
+          if submitted:
+            own.elems[i] = parseValue(text, own.elems[i])
+            ctx.commit(own)
+          if b.smallIconButton("Remove item", RemoveIcon, "x"):
+            own.elems.delete(i)
+            ctx.commitOwn(own, own.elems.len == 0)
+        discard b.popId()
+
+      b.layoutHorizontal:
+        discard b.fit().backendGap(4)
+        var submitted = false
+        let text = b.field(ctx, "add", "", ListFieldWidth, submitted)
+        if (b.smallIconButton("Add item", AddIcon, "+") or submitted) and text.len > 0:
+          own.elems.add parseValue(text, newJexString(""))
+          ctx.commit(own)
+          ctx.clearField("add")
+
+  template labeled(b: var UiBuilder, caption: string, body: untyped) =
+    b.layoutHorizontal:
+      discard b.fit().backendGap(6)
+      b.node:
+        discard b.width(LabelWidth).fitY().textStyleIndex(int(UiStyleIndexMutedText))
+        discard b.text(caption)
+      body
+
+  proc stringOf(obj: JsonNodeEx, name: string): string =
+    let node = obj.fields.getOrDefault(name)
+    if node != nil and node.kind == JsonexNodeKind.JString: node.str else: ""
+
+  proc providerRenderer(b: var UiBuilder, ctx: SettingRenderContext) {.gcsafe, raises: [].} =
+    ## An agent chat ACP provider: `name`, `command`, `args` and `autoStart`.
+    let effective = ctx.text.parseOr(newJexObject())
+    if effective.kind != JsonexNodeKind.JObject:
+      ctx.fail("Expected an object")
+      return
+    var own = ctx.ownText.parseOr(newJexObject())
+    if own.kind != JsonexNodeKind.JObject:
+      own = newJexObject()
+
+    b.layoutVertical:
+      discard b.fit().backendGap(2)
+      for (id, label) in [("name", "Name"), ("command", "Command")]:
+        b.labeled(label):
+          var submitted = false
+          let text = b.field(ctx, id, effective.stringOf(id), ProviderFieldWidth, submitted)
+          if submitted:
+            if text.strip().len == 0:
+              ctx.fail(label & " must not be empty")
+            else:
+              own.fields[id] = newJexString(text)
+              ctx.commit(own)
+      b.labeled("Arguments"):
+        var submitted = false
+        let current = effective.fields.getOrDefault("args")
+        let text = b.field(ctx, "args", if current == nil: "[]" else: $current, ProviderFieldWidth, submitted)
+        if submitted:
+          let parsed = text.parseOr(nil)
+          var valid = parsed != nil and parsed.kind == JsonexNodeKind.JArray
+          if valid:
+            for item in parsed.elems:
+              valid = valid and item.kind == JsonexNodeKind.JString
+          if valid:
+            own.fields["args"] = parsed
+            ctx.commit(own)
+          else:
+            ctx.fail("Arguments must be a list of strings, e.g. [\"--acp\"]")
+      b.labeled("Start automatically"):
+        let current = effective.fields.getOrDefault("autoStart")
+        var checked = current != nil and current.kind == JsonexNodeKind.JBool and current.getBool
+        if b.checkbox("", checked):
+          own.fields["autoStart"] = newJexBool(checked)
+          ctx.commit(own)
+
+  proc addProviderRenderer(b: var UiBuilder, ctx: SettingRenderContext) {.gcsafe, raises: [].} =
+    ## Row of `agent-chat.acp.providers`: adds a provider, which needs an id, a name and a command.
+    let effective = ctx.text.parseOr(newJexObject())
+    var own = ctx.ownText.parseOr(newJexObject())
+    if own.kind != JsonexNodeKind.JObject:
+      own = newJexObject()
+    b.layoutVertical:
+      discard b.fit().backendGap(2)
+      var texts: array[3, string]
+      var submitted = false
+      for i, (id, label) in [("new-id", "Id"), ("new-name", "Name"), ("new-command", "Command")]:
+        b.labeled(label):
+          var s = false
+          texts[i] = b.field(ctx, id, "", ProviderFieldWidth, s)
+          submitted = submitted or s
+      b.labeled(""):
+        if (b.smallIconButton("Add provider", AddIcon, "+") or submitted):
+          if texts[0].strip().len == 0 or texts[1].strip().len == 0 or texts[2].strip().len == 0:
+            ctx.fail("A provider needs an id, a name and a command")
+          elif texts[0] in effective.fields:
+            ctx.fail("Provider '" & texts[0] & "' already exists")
+          else:
+            var provider = newJexObject()
+            provider.fields["name"] = newJexString(texts[1])
+            provider.fields["command"] = newJexString(texts[2])
+            provider.fields["args"] = newJexArray()
+            provider.fields["autoStart"] = newJexBool(false)
+            own.fields[texts[0]] = provider
+            ctx.commit(own)
+            for id in ["new-id", "new-name", "new-command"]:
+              ctx.clearField(id)
+
+  var fallbackRenderer: SettingRenderer
+
+  proc stringKindRenderer(b: var UiBuilder, ctx: SettingRenderContext) {.gcsafe, raises: [].} =
+    ## Lists of strings get the list editor, single strings the text field.
+    if ctx.desc.list:
+      listRenderer(b, ctx)
+    else:
+      {.cast(gcsafe).}:
+        fallbackRenderer(b, ctx)
+
+  proc init_module_setting_collection_renderers*() {.cdecl, exportc, dynlib.} =
+    let renderers = getServiceChecked(SettingRenderers)
+    {.cast(gcsafe).}:
+      fallbackRenderer = renderers.getSettingRenderer(FallbackSettingRenderer)
+      registered.add renderers.registerSettingKindRenderer(SettingKind.String, stringKindRenderer)
+      registered.add renderers.registerSettingRenderer("extra-settings", listRenderer)
+      registered.add renderers.registerSettingSubtreeRenderer("alias", mapRenderer)
+      registered.add renderers.registerSettingSubtreeRenderer("language-mappings", mapRenderer)
+      registered.add renderers.registerSettingSubtreeRenderer("editor.shells.*", mapRenderer)
+      registered.add renderers.registerSettingSubtreeRenderer("editor.open-session.*", mapRenderer)
+      registered.add renderers.registerSettingSubtreeRenderer("agent-chat.acp.providers.*", providerRenderer)
+      registered.add renderers.registerSettingGroupRenderer("agent-chat.acp.providers", addProviderRenderer)
+
+  proc shutdown_module_setting_collection_renderers*() {.cdecl, exportc, dynlib.} =
+    let renderers = getServiceChecked(SettingRenderers)
+    {.cast(gcsafe).}:
+      for handle in registered:
+        renderers.unregisterSettingRenderer(handle)
+      registered.setLen(0)
