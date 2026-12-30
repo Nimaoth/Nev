@@ -516,7 +516,6 @@ when implModule:
       return idNone()
     else:
       let local = cast[ptr VFSLocal2](self.getMutUnsafe.impl)
-      log lvlInfo, &"Register watcher for local file system at '{path}'"
       try:
         proc cbWrapper(events: seq[PathEvent]) {.gcsafe, raises: [].} = cb(events.deduplicate(isSorted = true))
         register(local.watcher, path, cbWrapper)

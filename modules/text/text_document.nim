@@ -752,7 +752,6 @@ proc newTextDocument*(
     id = Id.none,
     initialSettings: JsonNodeEx = newJexObject()): TextDocument =
 
-  log lvlInfo, &"Creating new text document '{filename}', (lang: {language})"
   new(result)
 
   var self = result
