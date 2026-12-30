@@ -91,7 +91,10 @@ dynamic build.
 
 ```
 nimble install https://github.com/Nimaoth/Nev
+nimble install "https://github.com/Nimaoth/Nev@#<commit-or-branch>"
 ```
+
+Use the `@#` form to pick a commit, branch or tag; a plain `url#hash` makes nimble probe for a Mercurial repo and fail.
 
 `nev.nimble` declares no dependencies, so Nimble installs nothing besides Nev. A
 `before install` hook runs `nim tools/nev_build.nims build`, which restores the
