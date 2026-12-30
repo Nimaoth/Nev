@@ -291,7 +291,7 @@ when implModule:
               ctx.clearField(id)
 
   type
-    FormFieldKind = enum Text, Number, StringList, Choice
+    FormFieldKind = enum Text, Number, StringList, Choice, Bool, Command
     FormField = object
       name, label: string
       kind: FormFieldKind
@@ -308,6 +308,18 @@ when implModule:
     LaunchFields = [
       FormField(name: "type", label: "Adapter type", kind: Text),
       FormField(name: "request", label: "Request", kind: Choice, choices: @["launch", "attach"]),
+    ]
+    BuildFields = [
+      FormField(name: "description", label: "Description", kind: Text),
+      FormField(name: "kind", label: "Kind", kind: Text),
+      FormField(name: "category", label: "Category", kind: Text),
+      FormField(name: "command", label: "Command", kind: Command),
+      FormField(name: "setup", label: "Setup", kind: Command),
+      FormField(name: "shell", label: "Shell", kind: Text),
+      FormField(name: "group", label: "Group", kind: Text),
+      FormField(name: "slot", label: "Slot", kind: Text),
+      FormField(name: "mode", label: "Terminal mode", kind: Text),
+      FormField(name: "focus", label: "Focus terminal", kind: Bool),
     ]
 
   proc formRenderer(b: var UiBuilder, ctx: SettingRenderContext, fields: openArray[FormField]) =
@@ -330,6 +342,11 @@ when implModule:
             if b.dropdown(f.choices, selected, "Select") and selected in 0 ..< f.choices.len:
               own.fields[f.name] = newJexString(f.choices[selected])
               ctx.commit(own)
+          elif f.kind == Bool:
+            var checked = current != nil and current.kind == JsonexNodeKind.JBool and current.getBool
+            if b.checkbox("", checked):
+              own.fields[f.name] = newJexBool(checked)
+              ctx.commit(own)
           else:
             var submitted = false
             let text = b.field(ctx, f.name, if current == nil: "" else: current.valueText, ProviderFieldWidth,
@@ -351,18 +368,22 @@ when implModule:
                     ctx.commit(own)
                   except ValueError:
                     ctx.fail(f.label & " must be a number")
-                of StringList:
-                  let parsed = text.parseOr(nil)
-                  var valid = parsed != nil and parsed.kind == JsonexNodeKind.JArray
-                  if valid:
-                    for item in parsed.elems:
-                      valid = valid and item.kind == JsonexNodeKind.JString
-                  if valid:
-                    own.fields[f.name] = parsed
+                of StringList, Command:
+                  if f.kind == Command and not text.strip().startsWith("["):
+                    own.fields[f.name] = newJexString(text)
                     ctx.commit(own)
                   else:
-                    ctx.fail(f.label & " must be a list of strings, e.g. [\"--port\"]")
-                of Choice:
+                    let parsed = text.parseOr(nil)
+                    var valid = parsed != nil and parsed.kind == JsonexNodeKind.JArray
+                    if valid:
+                      for item in parsed.elems:
+                        valid = valid and item.kind == JsonexNodeKind.JString
+                    if valid:
+                      own.fields[f.name] = parsed
+                      ctx.commit(own)
+                    else:
+                      ctx.fail(f.label & " must be a list of strings, e.g. [\"--port\"]")
+                of Choice, Bool:
                   discard
 
       var other = newJexObject()
@@ -436,6 +457,67 @@ when implModule:
     base.fields["request"] = newJexString("launch")
     addEntryRenderer(b, ctx, "configuration", "type", base)
 
+  proc buildRenderer(b: var UiBuilder, ctx: SettingRenderContext) {.gcsafe, raises: [].} =
+    formRenderer(b, ctx, BuildFields)
+
+  proc addBuildRenderer(b: var UiBuilder, ctx: SettingRenderContext) {.gcsafe, raises: [].} =
+    addEntryRenderer(b, ctx, "build", "command", newJexObject())
+
+  proc categoriesRenderer(b: var UiBuilder, ctx: SettingRenderContext) {.gcsafe, raises: [].} =
+    ## `build-categories`: a list of `{"category": "Nim.Release", "icon": "run"}`. Only the entries of the
+    ## selected scope are edited, entries of other layers are listed read-only.
+    let effective = ctx.text.parseOr(newJexArray())
+    if effective.kind != JsonexNodeKind.JArray:
+      ctx.fail("Expected a list")
+      return
+    var own = ctx.ownText.parseOr(newJexArray())
+    if own.kind != JsonexNodeKind.JArray:
+      own = newJexArray()
+
+    b.layoutVertical:
+      discard b.fit().backendGap(2)
+      for item in effective.elems:
+        var isOwn = false
+        for o in own.elems:
+          isOwn = isOwn or $o == $item
+        if not isOwn and item.kind == JsonexNodeKind.JObject:
+          b.mutedText(item.stringOf("category") & "  " & item.stringOf("icon"))
+
+      for i in 0 ..< own.elems.len:
+        if own.elems[i].kind != JsonexNodeKind.JObject:
+          continue
+        discard b.pushId($i)
+        b.layoutHorizontal:
+          discard b.fit().backendGap(4)
+          var categorySubmitted = false
+          var iconSubmitted = false
+          let category = b.field(ctx, $i & "c", own.elems[i].stringOf("category"), KeyFieldWidth, categorySubmitted)
+          let icon = b.field(ctx, $i & "i", own.elems[i].stringOf("icon"), ValueFieldWidth, iconSubmitted)
+          if (categorySubmitted or iconSubmitted) and category.strip().len > 0:
+            own.elems[i].fields["category"] = newJexString(category)
+            own.elems[i].fields["icon"] = newJexString(icon)
+            ctx.commit(own)
+          if b.smallIconButton("Remove category", RemoveIcon, "x"):
+            own.elems.delete(i)
+            ctx.commitOwn(own, own.elems.len == 0)
+        discard b.popId()
+
+      b.layoutHorizontal:
+        discard b.fit().backendGap(4)
+        var categorySubmitted = false
+        var iconSubmitted = false
+        let category = b.field(ctx, "add-c", "", KeyFieldWidth, categorySubmitted)
+        let icon = b.field(ctx, "add-i", "", ValueFieldWidth, iconSubmitted)
+        if (b.smallIconButton("Add category", AddIcon, "+") or categorySubmitted or iconSubmitted) and
+            category.strip().len > 0:
+          var entry = newJexObject()
+          entry.fields["category"] = newJexString(category)
+          entry.fields["icon"] = newJexString(icon)
+          own.elems.add entry
+          ctx.commit(own)
+          ctx.clearField("add-c")
+          ctx.clearField("add-i")
+
   var fallbackRenderer: SettingRenderer
 
   proc stringKindRenderer(b: var UiBuilder, ctx: SettingRenderContext) {.gcsafe, raises: [].} =
@@ -451,6 +533,7 @@ when implModule:
     {.cast(gcsafe).}:
       fallbackRenderer = renderers.getSettingRenderer(FallbackSettingRenderer)
       registered.add renderers.registerSettingKindRenderer(SettingKind.String, stringKindRenderer)
+      registered.add renderers.registerSettingKindRenderer(SettingKind.Json, stringKindRenderer)
       registered.add renderers.registerSettingRenderer("extra-settings", listRenderer)
       registered.add renderers.registerSettingSubtreeRenderer("alias", mapRenderer)
       registered.add renderers.registerSettingSubtreeRenderer("language-mappings", mapRenderer)
@@ -462,6 +545,9 @@ when implModule:
       registered.add renderers.registerSettingSubtreeRenderer("debugger.configuration.*", launchRenderer)
       registered.add renderers.registerSettingGroupRenderer("debugger.type", addAdapterRenderer)
       registered.add renderers.registerSettingGroupRenderer("debugger.configuration", addLaunchRenderer)
+      registered.add renderers.registerSettingSubtreeRenderer("builds.*", buildRenderer)
+      registered.add renderers.registerSettingGroupRenderer("builds", addBuildRenderer)
+      registered.add renderers.registerSettingRenderer("build-categories", categoriesRenderer)
 
   proc shutdown_module_setting_collection_renderers*() {.cdecl, exportc, dynlib.} =
     let renderers = getServiceChecked(SettingRenderers)

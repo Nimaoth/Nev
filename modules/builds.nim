@@ -899,6 +899,13 @@ when implModule:
       return
 
     let layout = services.getServiceChecked(LayoutService)
+    let configService = services.getServiceChecked(ConfigService)
+    configService.registerSetting(SettingDescription(key: "builds", name: "builds", kind: SettingKind.Other,
+      typeName: "object", default: "{}",
+      docs: "Builds which can be run from the builds view, by name."))
+    configService.registerSetting(SettingDescription(key: "build-categories", name: "build-categories",
+      kind: SettingKind.Json, typeName: "seq[object]", list: true, default: "[]",
+      docs: "Icons for build categories, e.g. {\"category\": \"Nim.Release\", \"icon\": \"run\"}."))
 
     let view = newBuildsView()
     {.gcsafe.}:
