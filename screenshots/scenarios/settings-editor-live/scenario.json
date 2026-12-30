@@ -1,0 +1,39 @@
+{
+  "description": "Settings editor creating the workspace settings file, which appears in the git ui and is shown next to the settings editor",
+  "size": "1600x900",
+  "file": "README.md",
+  "setup": [
+    ["git", "init", "--quiet", "--initial-branch=main"],
+    ["git", "add", "."],
+    ["git", "-c", "user.name=Documentation", "-c", "user.email=docs@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "Initial commit"]
+  ],
+  "steps": [
+    "settings-editor.toggle",
+    "gitui.toggle",
+    {"wait-idle": 600},
+    {"start-recording": "settings-editor-live"},
+    ["settings-editor.set-scope", "Workspace"],
+    {"wait": 1000},
+    {"mouse": "click", "x": 900, "y": 80},
+    {"wait": 500},
+    {"text": "font", "interval": 150},
+    {"wait": 1000},
+    // proportional-font checkbox; creates .nev/settings.json in the workspace
+    {"mouse": "click", "x": 725, "y": 587},
+    {"wait": 1500},
+    // split the settings editor first so the file opens next to it
+    ["wrap-layout", {"kind": "horizontal", "temporary": true, "max-children": 2}],
+    // the new file shows up as a working change in the git ui
+    {"mouse": "click", "x": 110, "y": 152},
+    {"wait": 1500},
+    {"mouse": "click", "x": 725, "y": 587},
+    {"wait": 1000},
+    {"mouse": "triple-click", "x": 830, "y": 172},
+    {"wait": 500},
+    {"text": "20", "interval": 200},
+    {"wait": 500},
+    {"ui-key": "enter"},
+    {"wait": 1500},
+    {"stop-recording": true}
+  ]
+}
