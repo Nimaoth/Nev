@@ -22,6 +22,7 @@ type
     stores*: Table[string, ConfigStore]
     storesByName*: Table[string, ConfigStore]
     groups*: seq[string]
+    settingDescriptions*: OrderedTable[string, SettingDescription]
 
   Setting*[T] = ref object
     store*: ConfigStore
@@ -32,16 +33,6 @@ type
 
   SettingGroupDescription* = object
     settings*: seq[int]
-
-  SettingDescription* = object
-    fullName*: string
-    prefix*: string
-    name*: string
-    typ*: string
-    typeName*: string
-    default*: string
-    docs*: string
-    noInit*: bool
 
   DiagnosticsLocation* = enum LineEnd = "line-end", Below = "below", LineEndOrBelow = "line-end-or-below"
 
@@ -82,6 +73,8 @@ proc configServiceGetStoreForPath(self: ConfigService, path: string): (ConfigSto
 proc configReconnectGroups(self: ConfigService)
 proc configGetStoreForId(self: ConfigService, id: int): ConfigStore
 proc configGetSettingDescription(self: ConfigService, key: string): Option[SettingDescription]
+proc configGetSettingDescriptions(self: ConfigService): seq[SettingDescription]
+proc configRegisterSetting(self: ConfigService, desc: SettingDescription)
 {.pop.}
 
 proc getLanguageStore*(self: ConfigService, languageId: string): ConfigStore = configServiceGetLanguageStore(self, languageId)
@@ -92,6 +85,10 @@ proc getStoreForPath*(self: ConfigService, path: string): (ConfigStore, string) 
 proc reconnectGroups*(self: ConfigService) = configReconnectGroups(self)
 proc getStoreForId*(self: ConfigService, id: int): ConfigStore = configGetStoreForId(self, id)
 proc getSettingDescription*(self: ConfigService, key: string): Option[SettingDescription] = configGetSettingDescription(self, key)
+proc getSettingDescriptions*(self: ConfigService): seq[SettingDescription] = configGetSettingDescriptions(self)
+proc registerSetting*(self: ConfigService, desc: SettingDescription) =
+  ## Makes a setting known to the settings editor. Registering a key again replaces the description.
+  configRegisterSetting(self, desc)
 
 proc get*[T](self: Setting[T], default: T): lent T =
   if self.cache.isSome and self.revision == self.store.revision:
@@ -133,7 +130,7 @@ proc getRegex*(self: Setting[Option[RegexSetting]], default: string): string =
 when implModule:
   import std/[algorithm, macrocache]
   import platform
-  import default_settings
+  import default_settings, core_setting_descriptions
 
   {.push gcsafe.}
   {.push raises: [].}
@@ -142,9 +139,8 @@ when implModule:
 
   method init*(self: ConfigService): Future[Result[void, ref CatchableError]] {.async: (raises: []).} =
     log lvlInfo, &"ConfigService.init"
-    # {.gcsafe.}:
-      # for desc in getSettingDescriptions():
-      #   self.settingDescriptions.add desc
+    for desc in coreSettingDescriptions():
+      self.settingDescriptions[desc.key] = desc
 
     self.base = ConfigStore.new("base", "settings://base")
     fillDefaultSettings(self.base)
@@ -153,7 +149,16 @@ when implModule:
     return ok()
 
   proc configGetSettingDescription(self: ConfigService, key: string): Option[SettingDescription] =
+    if key in self.settingDescriptions:
+      return self.settingDescriptions[key].some
     return SettingDescription.none
+
+  proc configGetSettingDescriptions(self: ConfigService): seq[SettingDescription] =
+    for desc in self.settingDescriptions.values:
+      result.add desc
+
+  proc configRegisterSetting(self: ConfigService, desc: SettingDescription) =
+    self.settingDescriptions[desc.key] = desc
 
   proc configServiceRemoveStore(self: ConfigService, store: ConfigStore) =
     store.setParent(nil)

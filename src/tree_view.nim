@@ -522,13 +522,16 @@ proc setFilterOptions*[T](self: TreeView[T], options: FilterOptions) =
     self.filterOptions = options
     self.refilter()
 
-proc setTree*[T](self: TreeView[T], tree: ItemTree[T]) =
+proc setTree*[T](self: TreeView[T], tree: ItemTree[T], autoExpand = true) =
   ## Displays `tree`, filtered by the current search text. The previous rows stay visible until the
   ## background thread is done, so nothing linear happens on the calling thread. The tree is shared, not
   ## owned: it can be mutated in place through `requestTreeMutation`, the widget refilters then.
+  ## With `autoExpand` the parents of the best matches are expanded and everything else collapsed, pass false
+  ## when only the contents of the same tree changed, so the expansion state is kept while searching.
   if self.closed:
     return
-  self.needsAutoExpand = true
+  if autoExpand:
+    self.needsAutoExpand = true
   if self.filtering:
     self.pendingTree = tree
     self.refilterRequested = true
@@ -675,6 +678,10 @@ proc buildOptionsPopup[T](b: var UiBuilder, self: TreeView[T], anchorX, anchorY,
           discard b.fit().textStyleIndex(int(UiStyleIndexMutedText)).text("Auto expand best:")
         if b.button(if options.trackBest > 0: "[On]" else: "[Off]"):
           options.trackBest = if options.trackBest > 0: 0 else: AutoExpandBestCount
+        b.node:
+          discard b.fit().textStyleIndex(int(UiStyleIndexMutedText)).text("Expand matches:")
+        if b.button(if options.expandMatches: "[On]" else: "[Off]"):
+          options.expandMatches = not options.expandMatches
 
       b.layoutHorizontal:
         discard b.fit().popupGap(4)

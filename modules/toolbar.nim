@@ -207,7 +207,7 @@ when implModule:
       iconSvg("M16 10 A6 6 0 1 1 4 10 A6 6 0 1 1 16 10 M15 15 L21 21"))
     self.addEntry("🗐", "Open Files", "open-files",
       iconSvg("M8 3 H20 V17 H8 Z M4 7 V21 H16 M11 7 H17 M11 11 H17"))
-    self.addEntry("⚙", "Settings", "browse-settings", svg =
+    self.addEntry("⚙", "Settings", "settings-editor.toggle", viewKind = "settings", svg =
       iconSvg("M3 6 H8 M12 6 H21 M3 12 H14 M18 12 H21 M3 18 H5 M9 18 H21 M8 3 V9 H12 V3 Z M14 9 V15 H18 V9 Z M5 15 V21 H9 V15 Z"))
     self.addEntry("🖿", "File Explorer", "file-explorer.toggle", viewKind = "file-explorer", newGroup = true, svg =
       iconSvg("M3 4 H10 L12 7 H21 V20 H3 Z M7 11 V17 M11 11 H17 M11 15 H17"))

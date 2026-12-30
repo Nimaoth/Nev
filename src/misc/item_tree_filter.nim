@@ -44,6 +44,7 @@ type
     display*: FilterDisplay = MatchesOnly
     sort*: SortMode = GlobalSort
     minScore*: float32 = 0.5 ## Matches with a lower (normalized, see `ItemScorer`) score are dropped.
+    expandMatches*: bool = true ## Also show all descendants of matched nodes (collapsed), even if they don't match, so matches can be expanded fully.
     trackBest*: int = 0 ## Number of best matches to record in `ViewIndex.best`, e.g. to expand their parents.
 
   ItemScorer*[T] = proc(item: T, query: string): float32 {.gcsafe, raises: [].}
@@ -201,8 +202,9 @@ proc normalized[T](c: Collector[T], score: float32): float32 =
   else:
     score
 
-proc collect[T](c: var Collector[T], tree: ItemTree[T]): float32 =
+proc collect[T](c: var Collector[T], tree: ItemTree[T], force = false): float32 =
   ## Appends the entries for `tree` in tree order. Returns the best score of the appended entries.
+  ## With `force` all items are appended, even if they don't match (descendants of matches, see `expandMatches`).
   result = NoMatch
   let node = tree.node
   var childPos = 0
@@ -230,20 +232,22 @@ proc collect[T](c: var Collector[T], tree: ItemTree[T]): float32 =
         if isMatch:
           c.trackBest(tree.refAt(i), score)
 
+    let shown = matched or force
     let start = c.entries.len
     let withParents = c.options.display == WithParents
-    if matched or withParents:
+    if shown or withParents:
       var r = tree.refAt(i)
       r.score = score
       c.entries.add r
 
     var best = if matched: score else: NoMatch
     if isBranch:
-      best = max(best, c.collect(child))
+      let childForce = force or (matched and c.options.expandMatches and c.query.len > 0)
+      best = max(best, c.collect(child, childForce))
       if c.cancelled:
         return
 
-    if not matched and withParents:
+    if not shown and withParents:
       if c.entries.len == start + 1:
         c.entries.setLen(start) # nothing below this item matched
       else:

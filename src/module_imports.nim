@@ -72,6 +72,7 @@ when not defined(useDynlib):
   import "../modules/unsaved_saver.nim"
   import "../modules/toolbar.nim"
   import "../modules/app/app.nim"
+  import "../modules/settings_editor.nim"
   import "../modules/image.nim"
   import "../modules/terminal_platform/terminal_platform.nim"
   import "../modules/command_server.nim"
@@ -166,6 +167,7 @@ proc initModules*() =
   when declared(init_module_unsaved_saver): init_module_unsaved_saver()
   when declared(init_module_toolbar): init_module_toolbar()
   when declared(init_module_app): init_module_app()
+  when declared(init_module_settings_editor): init_module_settings_editor()
   when declared(init_module_image): init_module_image()
   when declared(init_module_terminal_platform): init_module_terminal_platform()
   when declared(init_module_command_server): init_module_command_server()
@@ -214,6 +216,7 @@ proc shutdownModules*() =
   when declared(shutdown_module_command_server): shutdown_module_command_server()
   when declared(shutdown_module_terminal_platform): shutdown_module_terminal_platform()
   when declared(shutdown_module_image): shutdown_module_image()
+  when declared(shutdown_module_settings_editor): shutdown_module_settings_editor()
   when declared(shutdown_module_app): shutdown_module_app()
   when declared(shutdown_module_toolbar): shutdown_module_toolbar()
   when declared(shutdown_module_unsaved_saver): shutdown_module_unsaved_saver()
@@ -354,6 +357,7 @@ proc loadModulesDynamically*(loadModule: proc(name: string) {.raises: [].}) =
   loadModule("unsaved_saver")
   loadModule("toolbar")
   loadModule("app")
+  loadModule("settings_editor")
   loadModule("image")
   loadModule("terminal_platform")
   loadModule("command_server")

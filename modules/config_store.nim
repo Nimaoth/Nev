@@ -25,6 +25,26 @@ type
 
   RuneSetSetting* = distinct HashSet[Rune]
 
+  SettingKind* = enum
+    ## Decides which editor widget is used for a setting.
+    Bool, Int, Float, String, Enum, Regex
+    Json ## Any JSON value.
+    Other ## Not editable with a simple widget, e.g. tables or lists of objects.
+
+  SettingDescription* = object
+    ## Metadata about a setting. Core settings come from `core_settings.lisp`, other modules can register
+    ## their own with `ConfigService.registerSetting`.
+    key*: string ## Full dotted key, e.g. `ui.toast.style`.
+    group*: string ## Dotted prefix shared by the settings of one group, e.g. `ui.toast`.
+    name*: string ## Last part of the key.
+    kind*: SettingKind ## Kind of the value (of the list items if `list` is set).
+    typeName*: string ## Readable type, e.g. `bool` or `seq[string]`.
+    optional*: bool ## The value may be null/unset.
+    list*: bool ## The value is an array of `kind`.
+    enumValues*: seq[string] ## Allowed values if `kind` is `Enum`.
+    default*: string ## Default value as JSON text, `null` if there is none.
+    docs*: string
+
 proc `$`*(self: RuneSetSetting): string {.borrow.}
 
 const defaultToJsonOptions = ToJsonOptions(enumMode: joptEnumString, jsonNodeMode: joptJsonNodeAsRef)
