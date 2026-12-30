@@ -3,6 +3,7 @@ import std/[tables, strutils]
 import misc/jsonex
 import service
 import nuigi
+import nuigi/widgets/textfield
 import config_store
 
 const currentSourcePath2 = currentSourcePath()
@@ -42,6 +43,7 @@ type
     ## State of the edit fields, owned by the editor and passed to every renderer.
     buffers*: Table[string, string] ## Text of the edit fields by setting key
     synced*: Table[string, string] ## Value the buffer was initialized from
+    inputNodes*: seq[UiNodeId] ## Text fields made with `settingTextField`, they get all input while focused.
 
   SettingRenderContext* = object
     key*: string
@@ -103,6 +105,17 @@ proc findSettingGroupRenderer*(self: SettingRenderers, key: string): SettingRend
 proc getSettingRenderer*(self: SettingRenderers, handle: SettingRendererHandle): SettingRenderer
 proc settingSearchText*(self: SettingRenderers, handle: SettingRendererHandle, desc: SettingDescription): string
 {.pop.}
+
+proc settingTextField*(b: var UiBuilder, state: SettingEditState, text: var string, hint: string,
+    minWidth, maxWidth: float32): bool =
+  ## Text field which the editor knows about, so it can route all input to it while it has focus.
+  ## Renderers must use this instead of `textField`.
+  let index = b.nodes.len
+  result = b.textField(text, hint, minWidth = minWidth, maxWidth = maxWidth)
+  if index < b.nodes.len:
+    let id = b.nodes[index].id
+    if id notin state.inputNodes:
+      state.inputNodes.add id
 
 proc registerSettingRenderer*(self: SettingRenderers, pattern: string, renderer: SettingRenderer): SettingRendererHandle =
   self.registerSettingRenderer(pattern, renderer, nil)
@@ -248,7 +261,7 @@ when implModule:
       ctx.state.synced[key] = ctx.text
     var buffer = ctx.state.buffers[key]
     let terminal = b.backendType == UiBackendType.Terminal
-    let submitted = b.textField(buffer, ctx.name, minWidth = if terminal: 0.0'f32 else: SettingValueFieldWidth,
+    let submitted = b.settingTextField(ctx.state, buffer, ctx.name, minWidth = if terminal: 0.0'f32 else: SettingValueFieldWidth,
       maxWidth = if terminal: 28.0'f32 else: SettingValueFieldWidth)
     ctx.state.buffers[key] = buffer
     if not submitted:

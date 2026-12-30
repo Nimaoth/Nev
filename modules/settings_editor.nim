@@ -1,4 +1,4 @@
-#use layout command_service vfs_service session toast setting_renderers
+#use layout command_service vfs_service session toast setting_renderers event_service input_handler
 import std/[json, tables, strutils, options, sequtils, algorithm, math, sets]
 import service, view
 
@@ -19,7 +19,7 @@ when implModule:
   import results
   import nimsumtree/[arc, rope]
   import layout/layout, command_service, vfs, vfs_service, platform, view_panel, config_provider, custom_widgets,
-    document, document_editor, text_editor_component, toast, session, setting_renderers
+    document, document_editor, text_editor_component, toast, session, setting_renderers, event_service
   import nuigi
   from nuigi/widgets import tableColumnFill, tableColumnFixed, checkbox, dropdown, button, TableColumn
   import nuigi/debug/profiler
@@ -90,6 +90,7 @@ when implModule:
       renderers: SettingRenderers
       actions: SettingActions
       editState: SettingEditState
+      inputHandler: EventHandler
       optimistic: Table[string, JsonNodeEx] ## Values just written, shown until the config reloaded
       pendingScope: string ## Filename of the scope to select once scopes are known (from the session)
 
@@ -266,6 +267,7 @@ when implModule:
       inc stores
     view.lastStoreCount = stores
     view.optimistic.clear()
+    view.editState.inputNodes.setLen(0)
     view.computeScopes()
 
     let root = TrieNode()
@@ -595,6 +597,15 @@ when implModule:
     view.getEventHandlersImpl = proc(self: View, inject: Table[string, EventHandler]): seq[EventHandler] =
       let settings = self.SettingsView
       let focused = getServiceChecked(PlatformService).platform.nui.focusedNode
+      # While a text field has focus it receives all regular input instead of the keybindings.
+      if focused != noneNodeId() and focused in settings.editState.inputNodes:
+        if settings.inputHandler == nil:
+          let store = ConfigStore.new("settings-editor-input", "", settings = %%*{
+            "input.settings-editor.input.consume-all-input": true})
+          let config = EventHandlerConfig(context: "settings-editor.input", settings: store)
+          assignEventHandler(settings.inputHandler, config):
+            discard
+        return @[settings.inputHandler]
       settings.tree.getEventHandlers(focused)
     view.kindImpl = proc(self: View): string = kind(self.SettingsView)
     view.descImpl = proc(self: View): string = desc(self.SettingsView)

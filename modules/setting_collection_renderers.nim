@@ -70,7 +70,7 @@ when implModule:
       ctx.state.synced[key] = current
     var buffer = ctx.state.buffers[key]
     let terminal = b.backendType == UiBackendType.Terminal
-    submitted = b.textField(buffer, id, minWidth = if terminal: 0.0'f32 else: width,
+    submitted = b.settingTextField(ctx.state, buffer, id, minWidth = if terminal: 0.0'f32 else: width,
       maxWidth = if terminal: width / 8 else: width)
     ctx.state.buffers[key] = buffer
     return buffer
