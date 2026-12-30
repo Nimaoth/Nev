@@ -2838,21 +2838,24 @@ proc buildTextSignatureHelpNui(b: var UiBuilder, nodeIdx: int, userData: int) {.
         lineH, popupW, desiredH)
       b.withParent(b.overlays):
         b.pushId(userData.uint64)
-        b.node("text-signature-popup-overlay"):
+        b.node:
+          b.debugName("text-signature-popup-overlay")
           discard b.position(placement.x, placement.y).width(placement.w).fitY()
             .maskChildren().fillBackground()
             .styleIndex(UiStyleIndexPanel).backgroundColor(bgUi)
             .borderColor(borderUi).backendBorderWidth(1.0'f32).backendPadding(6, 1)
           if terminal:
             discard b.maxHeight(placement.h)
-          b.layoutVertical("text-signature-rows"):
+          b.layoutVertical:
+            b.debugName("text-signature-rows")
             discard b.fillX().fitY().backendGap(2)
             var shown = 0
             for k, sig in self.signatures:
               if k == self.currentSignature:
                 continue
               let activeParam = sig.activeParameter.get(self.currentSignatureParam)
-              b.layoutHorizontal("signature-row"):
+              b.layoutHorizontal:
+                b.debugName("signature-row")
                 discard b.fillX().fitY()
                 b.node:
                   discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).textColor(inactiveSigUi).text("(")
@@ -2876,7 +2879,8 @@ proc buildTextSignatureHelpNui(b: var UiBuilder, nodeIdx: int, userData: int) {.
             if self.currentSignature in 0..self.signatures.high:
               let sig = self.signatures[self.currentSignature]
               let activeParam = sig.activeParameter.get(self.currentSignatureParam)
-              b.layoutHorizontal("signature-active-row"):
+              b.layoutHorizontal:
+                b.debugName("signature-active-row")
                 discard b.fillX().fitY()
                 b.node:
                   discard b.fit().textStyleIndex(int(UiStyleIndexDefaultText)).textColor(activeSigUi).text("(")
