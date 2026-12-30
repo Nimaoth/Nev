@@ -1,5 +1,5 @@
 #use setting_renderers config_store
-import std/[tables, strutils]
+import std/[tables, strutils, sequtils]
 import misc/jsonex
 import nuigi
 import config_store, setting_renderers
@@ -21,7 +21,7 @@ when implModule:
   import results
   import misc/[custom_async, custom_logger]
   import custom_widgets, service, platform
-  from nuigi/widgets import checkbox
+  from nuigi/widgets import checkbox, dropdown
   import nuigi/widgets/textfield
 
   logCategory "setting-collection-renderers"
@@ -290,6 +290,152 @@ when implModule:
             for id in ["new-id", "new-name", "new-command"]:
               ctx.clearField(id)
 
+  type
+    FormFieldKind = enum Text, Number, StringList, Choice
+    FormField = object
+      name, label: string
+      kind: FormFieldKind
+      choices: seq[string]
+
+  const
+    AdapterFields = [
+      FormField(name: "connection", label: "Connection", kind: Choice, choices: @["stdio", "tcp", "websocket"]),
+      FormField(name: "path", label: "Path", kind: Text),
+      FormField(name: "args", label: "Arguments", kind: StringList),
+      FormField(name: "host", label: "Host", kind: Text),
+      FormField(name: "port", label: "Port", kind: Number),
+    ]
+    LaunchFields = [
+      FormField(name: "type", label: "Adapter type", kind: Text),
+      FormField(name: "request", label: "Request", kind: Choice, choices: @["launch", "attach"]),
+    ]
+
+  proc formRenderer(b: var UiBuilder, ctx: SettingRenderContext, fields: openArray[FormField]) =
+    ## Object with known fields, every other field is edited as one JSON object so nothing is lost.
+    let effective = ctx.text.parseOr(newJexObject())
+    if effective.kind != JsonexNodeKind.JObject:
+      ctx.fail("Expected an object")
+      return
+    var own = ctx.ownText.parseOr(newJexObject())
+    if own.kind != JsonexNodeKind.JObject:
+      own = newJexObject()
+
+    b.layoutVertical:
+      discard b.fit().backendGap(2)
+      for f in fields:
+        let current = effective.fields.getOrDefault(f.name)
+        b.labeled(f.label):
+          if f.kind == Choice:
+            var selected = if current != nil: f.choices.find(current.valueText) else: -1
+            if b.dropdown(f.choices, selected, "Select") and selected in 0 ..< f.choices.len:
+              own.fields[f.name] = newJexString(f.choices[selected])
+              ctx.commit(own)
+          else:
+            var submitted = false
+            let text = b.field(ctx, f.name, if current == nil: "" else: current.valueText, ProviderFieldWidth,
+              submitted)
+            if submitted:
+              if text.strip().len == 0:
+                own.fields.del(f.name)
+                ctx.commitOwn(own, own.fields.len == 0)
+              else:
+                case f.kind
+                of Text:
+                  own.fields[f.name] = newJexString(text)
+                  ctx.commit(own)
+                of Number:
+                  var n = 0
+                  try:
+                    n = parseInt(text.strip())
+                    own.fields[f.name] = newJexInt(n)
+                    ctx.commit(own)
+                  except ValueError:
+                    ctx.fail(f.label & " must be a number")
+                of StringList:
+                  let parsed = text.parseOr(nil)
+                  var valid = parsed != nil and parsed.kind == JsonexNodeKind.JArray
+                  if valid:
+                    for item in parsed.elems:
+                      valid = valid and item.kind == JsonexNodeKind.JString
+                  if valid:
+                    own.fields[f.name] = parsed
+                    ctx.commit(own)
+                  else:
+                    ctx.fail(f.label & " must be a list of strings, e.g. [\"--port\"]")
+                of Choice:
+                  discard
+
+      var other = newJexObject()
+      for name, value in effective.fields.pairs:
+        var known = false
+        for f in fields:
+          known = known or f.name == name
+        if not known:
+          other.fields[name] = value
+      b.labeled("Other fields"):
+        var submitted = false
+        let text = b.field(ctx, "other", if other.fields.len == 0: "{}" else: $other, ProviderFieldWidth, submitted)
+        if submitted:
+          let parsed = text.parseOr(nil)
+          if parsed == nil or parsed.kind != JsonexNodeKind.JObject:
+            ctx.fail("Other fields must be a JSON object")
+          else:
+            for name in other.fields.keys.toSeq:
+              if name in own.fields and name notin parsed.fields:
+                own.fields.del(name)
+            for name, value in parsed.fields.pairs:
+              own.fields[name] = value
+            ctx.commit(own)
+
+  proc adapterRenderer(b: var UiBuilder, ctx: SettingRenderContext) {.gcsafe, raises: [].} =
+    formRenderer(b, ctx, AdapterFields)
+
+  proc launchRenderer(b: var UiBuilder, ctx: SettingRenderContext) {.gcsafe, raises: [].} =
+    formRenderer(b, ctx, LaunchFields)
+
+  proc addEntryRenderer(b: var UiBuilder, ctx: SettingRenderContext, noun, second: string,
+      base: JsonNodeEx) =
+    ## Adds an entry named by the first field, `second` (if not empty) is stored in the template's field of that name.
+    let effective = ctx.text.parseOr(newJexObject())
+    var own = ctx.ownText.parseOr(newJexObject())
+    if own.kind != JsonexNodeKind.JObject:
+      own = newJexObject()
+    b.layoutVertical:
+      discard b.fit().backendGap(2)
+      var name, extra: string
+      var submitted = false
+      b.labeled("Name"):
+        name = b.field(ctx, "new-name", "", ProviderFieldWidth, submitted)
+      if second.len > 0:
+        b.labeled(second.capitalizeAscii):
+          var s = false
+          extra = b.field(ctx, "new-extra", "", ProviderFieldWidth, s)
+          submitted = submitted or s
+      b.labeled(""):
+        if b.smallIconButton("Add " & noun, AddIcon, "+") or submitted:
+          if name.strip().len == 0 or (second.len > 0 and extra.strip().len == 0):
+            ctx.fail("A " & noun & " needs a name" & (if second.len > 0: " and a " & second else: ""))
+          elif name in effective.fields:
+            ctx.fail(noun.capitalizeAscii & " '" & name & "' already exists")
+          else:
+            let entry = base.copy()
+            if second.len > 0:
+              entry.fields[second] = newJexString(extra)
+            own.fields[name] = entry
+            ctx.commit(own)
+            ctx.clearField("new-name")
+            ctx.clearField("new-extra")
+
+  proc addAdapterRenderer(b: var UiBuilder, ctx: SettingRenderContext) {.gcsafe, raises: [].} =
+    var base = newJexObject()
+    base.fields["connection"] = newJexString("stdio")
+    addEntryRenderer(b, ctx, "adapter", "path", base)
+
+  proc addLaunchRenderer(b: var UiBuilder, ctx: SettingRenderContext) {.gcsafe, raises: [].} =
+    var base = newJexObject()
+    base.fields["request"] = newJexString("launch")
+    addEntryRenderer(b, ctx, "configuration", "type", base)
+
   var fallbackRenderer: SettingRenderer
 
   proc stringKindRenderer(b: var UiBuilder, ctx: SettingRenderContext) {.gcsafe, raises: [].} =
@@ -312,6 +458,10 @@ when implModule:
       registered.add renderers.registerSettingSubtreeRenderer("editor.open-session.*", mapRenderer)
       registered.add renderers.registerSettingSubtreeRenderer("agent-chat.acp.providers.*", providerRenderer)
       registered.add renderers.registerSettingGroupRenderer("agent-chat.acp.providers", addProviderRenderer)
+      registered.add renderers.registerSettingSubtreeRenderer("debugger.type.*", adapterRenderer)
+      registered.add renderers.registerSettingSubtreeRenderer("debugger.configuration.*", launchRenderer)
+      registered.add renderers.registerSettingGroupRenderer("debugger.type", addAdapterRenderer)
+      registered.add renderers.registerSettingGroupRenderer("debugger.configuration", addLaunchRenderer)
 
   proc shutdown_module_setting_collection_renderers*() {.cdecl, exportc, dynlib.} =
     let renderers = getServiceChecked(SettingRenderers)

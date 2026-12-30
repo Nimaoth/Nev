@@ -623,6 +623,7 @@ const
   OptionsGearIcon = smallIconSvg(
     "M12 9 A3 3 0 1 0 12 15 A3 3 0 1 0 12 9 M12 5 A7 7 0 1 0 12 19 A7 7 0 1 0 12 5 " &
     "M12 2 V5 M12 19 V22 M2 12 H5 M19 12 H22 M4.9 4.9 L7 7 M17 17 L19.1 19.1 M4.9 19.1 L7 17 M17 7 L19.1 4.9")
+  ClearSearchIcon = smallIconSvg("M6 6 L18 18 M18 6 L6 18")
 
 func popupSpacing(b: UiBuilder, graphical, terminal: float32): float32 =
   if b.backendType == UiBackendType.Terminal: terminal else: graphical
@@ -722,6 +723,19 @@ proc build*[T](b: var UiBuilder, self: TreeView[T]) =
         # textField is sized to its content, so let it take the space left of the gear instead
         b.withParent(fieldIndex):
           discard b.fitX(false).flex(1, 1, 0).minWidth(0).maskChildren()
+        if self.search.len > 0 and b.wasHovered(fieldIndex, includeChildren = true):
+          let terminal = b.backendType == UiBackendType.Terminal
+          let clearWidth = if terminal: 2.0'f32 else: 22.0'f32
+          let clearHeight = if terminal: 1.0'f32 else: 18.0'f32
+          let clearPad = if terminal: 0.0'f32 else: 3.0'f32
+          b.withParent(fieldIndex):
+            b.node:
+              b.debugName("search-clear")
+              discard b.anchors(1, 0.5'f32, 1, 0.5'f32).offsets(-clearWidth - clearPad, -clearHeight * 0.5'f32,
+                -clearPad, clearHeight * 0.5'f32).finishAnchors()
+              if b.smallIconButton("Clear search", ClearSearchIcon, "x"):
+                self.search = ""
+                discard b.requestFocus(self.searchNodeId)
         if self.showOptions:
           gearIndex = b.nodes.len
           if b.smallIconButton("Filter options", OptionsGearIcon, "⚙", active = self.optionsOpen):

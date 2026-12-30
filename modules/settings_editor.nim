@@ -390,19 +390,21 @@ when implModule:
       state: view.editState,
     ))
 
-  proc renderRowLabelLine(b: var UiBuilder, name: string, row: TreeViewRow, suffix: string, style: UiTextStyleIndex) {.gcsafe, raises: [].}
+  proc renderRowLabelLine(b: var UiBuilder, name: string, row: TreeViewRow, suffix: string, style: UiTextStyleIndex, suffixClickable: bool): bool {.gcsafe, raises: [].}
 
-  proc renderRowLabel(b: var UiBuilder, name: string, row: TreeViewRow, suffix = "", style = UiStyleIndexDefaultText, docs = "") =
-    ## `suffix` is shown after the name in muted text, `docs` below it in wrapping muted text.
+  proc renderRowLabel(b: var UiBuilder, name: string, row: TreeViewRow, suffix = "", style = UiStyleIndexDefaultText, docs = "", suffixClickable = false): bool {.discardable.} =
+    ## `suffix` is shown after the name in muted text (returns true if it was clicked and `suffixClickable`), `docs` below it in wrapping muted text.
     b.layoutVertical:
       discard b.fillX().fitY()
-      b.renderRowLabelLine(name, row, suffix, style)
+      if b.wasClicked():
+        discard b.requestTreeTableToggle(row.cursor)
+      result = b.renderRowLabelLine(name, row, suffix, style, suffixClickable)
       if docs.len > 0:
         b.node:
           discard b.width(max(120.0'f32, NameColumnWidth - 30 - 17 * row.depth.float32)).fitY().wrapText().textStyleIndex(int(UiStyleIndexMutedText))
           discard b.text(docs)
 
-  proc renderRowLabelLine(b: var UiBuilder, name: string, row: TreeViewRow, suffix: string, style: UiTextStyleIndex) =
+  proc renderRowLabelLine(b: var UiBuilder, name: string, row: TreeViewRow, suffix: string, style: UiTextStyleIndex, suffixClickable: bool): bool =
     b.layoutHorizontal:
       discard b.fillX().fitY().backendGap(8)
       b.node:
@@ -417,25 +419,41 @@ when implModule:
         b.node:
           discard b.fit().alignCenter().textStyleIndex(int(UiStyleIndexMutedText))
           discard b.text(suffix)
+          if suffixClickable and b.wasClicked():
+            result = true
 
   proc renderSettingRow(b: var UiBuilder, view: SettingsView, item: SettingItem, row: TreeViewRow) {.gcsafe, raises: [].} =
     ## Every top level node is a cell of the table: name | source | value | reset.
     try:
       prof("renderSettingRow")
       discard b.pushId(item.itemKey & ":" & item.data.get.key)
+      if b.wasClicked():
+        discard b.requestTreeTableToggle(row.cursor)
       case item.kind
       of Group:
         prof("group")
         b.renderRowLabel(item.name, row, $item.data.get.count)
         if item.data.get.rendererId != FallbackSettingRenderer:
           b.layoutHorizontal("group-value"):
-            discard b.fit().backendGap(4)
+            discard b.fillX().fitY().backendGap(4)
+            if b.wasClicked():
+              discard b.requestTreeTableToggle(row.cursor)
             b.renderSettingValue(view, item)
       of Setting:
         prof("setting")
-        b.renderRowLabel(item.name, row, item.data.get.source, docs = item.data.get.desc.docs)
+        let source = item.data.get.source
+        var scopeIdx = -1
+        for i, s in view.scopes:
+          if s.label == source:
+            scopeIdx = i
+        if b.renderRowLabel(item.name, row, source, docs = item.data.get.desc.docs,
+            suffixClickable = scopeIdx >= 0 and scopeIdx != view.scopeIndex):
+          view.scopeIndex = scopeIdx
+          view.requestRebuild()
         b.layoutHorizontal("value-and-reset"):
-          discard b.fit().backendGap(4)
+          discard b.fillX().fitY().backendGap(4)
+          if b.wasClicked():
+            discard b.requestTreeTableToggle(row.cursor)
           b.renderSettingValue(view, item)
           if item.data.get.ownCollection and view.currentScope().filename.isFileStore:
             let extends = item.data.get.ownExtend
@@ -457,8 +475,16 @@ when implModule:
         b.node:
           discard b.fillX().fitY().maskChildren().textStyleIndex(int(UiStyleIndexMutedText))
           discard b.text(item.name & note & "  " & item.data.get.layerText)
+          if b.wasClicked() and item.data.get.filename.len > 0:
+            for i, s in view.scopes:
+              if s.filename == item.data.get.filename and i != view.scopeIndex:
+                view.scopeIndex = i
+                view.requestRebuild()
+                break
         b.layoutHorizontal("layer-buttons"):
-          discard b.fit().backendGap(4)
+          discard b.fillX().fitY().backendGap(4)
+          if b.wasClicked():
+            discard b.requestTreeTableToggle(row.cursor)
           if item.data.get.filename.isFileStore:
             if b.smallIconButton("Open " & item.data.get.filename, OpenIcon, ">"):
               asyncSpawn view.openAtKey(item.data.get.filename, item.data.get.key)
