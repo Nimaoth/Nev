@@ -312,6 +312,14 @@ when implModule:
       FormField(name: "type", label: "Adapter type", kind: Text),
       FormField(name: "request", label: "Request", kind: Choice, choices: @["launch", "attach"]),
     ]
+    LspFields = [
+      FormField(name: "command", label: "Command", kind: StringList),
+      FormField(name: "languages", label: "Languages", kind: StringList),
+      FormField(name: "enabled", label: "Enabled", kind: Bool),
+      FormField(name: "kill-on-exit", label: "Kill on exit", kind: Bool),
+      FormField(name: "initialization-options-name", label: "Init options key", kind: Text),
+      FormField(name: "workspace-configuration-name", label: "Workspace config key", kind: Text),
+    ]
     BuildFields = [
       FormField(name: "description", label: "Description", kind: Text),
       FormField(name: "kind", label: "Kind", kind: Text),
@@ -418,8 +426,9 @@ when implModule:
     formRenderer(b, ctx, LaunchFields)
 
   proc addEntryRenderer(b: var UiBuilder, ctx: SettingRenderContext, noun, second: string,
-      base: JsonNodeEx) =
-    ## Adds an entry named by the first field, `second` (if not empty) is stored in the template's field of that name.
+      base: JsonNodeEx, splitSecond = false) =
+    ## Adds an entry named by the first field, `second` (if not empty) is stored in the field of that name.
+    ## With `splitSecond` it is stored as a list of strings, split at whitespace.
     let effective = ctx.text.parseOr(newJexObject())
     var own = ctx.ownText.parseOr(newJexObject())
     if own.kind != JsonexNodeKind.JObject:
@@ -444,7 +453,13 @@ when implModule:
           else:
             let entry = base.copy()
             if second.len > 0:
-              entry.fields[second] = newJexString(extra)
+              if splitSecond:
+                var parts = newJexArray()
+                for part in extra.splitWhitespace():
+                  parts.elems.add newJexString(part)
+                entry.fields[second] = parts
+              else:
+                entry.fields[second] = newJexString(extra)
             own.fields[name] = entry
             ctx.commit(own)
             ctx.clearField("new-name")
@@ -462,6 +477,16 @@ when implModule:
 
   proc buildRenderer(b: var UiBuilder, ctx: SettingRenderContext) {.gcsafe, raises: [].} =
     formRenderer(b, ctx, BuildFields)
+
+  proc lspRenderer(b: var UiBuilder, ctx: SettingRenderContext) {.gcsafe, raises: [].} =
+    ## A language server. `settings` (or the key named by `initialization-options-name`) and any other field are
+    ## edited in the "Other fields" JSON box.
+    formRenderer(b, ctx, LspFields)
+
+  proc addLspRenderer(b: var UiBuilder, ctx: SettingRenderContext) {.gcsafe, raises: [].} =
+    var base = newJexObject()
+    base.fields["languages"] = newJexArray()
+    addEntryRenderer(b, ctx, "language server", "command", base, splitSecond = true)
 
   proc addBuildRenderer(b: var UiBuilder, ctx: SettingRenderContext) {.gcsafe, raises: [].} =
     addEntryRenderer(b, ctx, "build", "command", newJexObject())
@@ -549,6 +574,8 @@ when implModule:
       registered.add renderers.registerSettingGroupRenderer("debugger.type", addAdapterRenderer)
       registered.add renderers.registerSettingGroupRenderer("debugger.configuration", addLaunchRenderer)
       registered.add renderers.registerSettingSubtreeRenderer("builds.*", buildRenderer)
+      registered.add renderers.registerSettingSubtreeRenderer("lsp.*", lspRenderer)
+      registered.add renderers.registerSettingGroupRenderer("lsp", addLspRenderer)
       registered.add renderers.registerSettingGroupRenderer("builds", addBuildRenderer)
       registered.add renderers.registerSettingRenderer("build-categories", categoriesRenderer)
 

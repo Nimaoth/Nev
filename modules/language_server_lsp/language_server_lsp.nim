@@ -1025,6 +1025,9 @@ Server Capabilities: {lsp.serverCapabilities.toJson.pretty}"""
     lspService.documents = services.getServiceChecked(DocumentEditorService)
     lspService.workspace = services.getServiceChecked(Workspace)
     lspService.config = services.getServiceChecked(ConfigService)
+    lspService.config.registerSetting(SettingDescription(key: "lsp", name: "lsp", kind: SettingKind.Other,
+      typeName: "object", default: "{}",
+      docs: "Language servers by name. Each has a command, the languages it handles and optional settings."))
 
     services.addService(lspService)
 
