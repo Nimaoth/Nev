@@ -3743,9 +3743,10 @@ when implModule:
       ((not self.showSessions and b.focusedNode == self.promptNodeId) or
         (self.showSessions == self.interactionInputSessionList and
           b.focusedNode in self.interactionInputNodes))
-    let dirty = self.dirty or (textInputFocused and
-      (input.textInput.len > 0 or input.keysPressed != {} or
-        input.keysRepeated != {} or input.keysReleased != {})) or
+    let keyInput = input.textInput.len > 0 or input.keysPressed != {} or
+      input.keysRepeated != {} or input.keysReleased != {}
+    let dirty = self.dirty or (textInputFocused and keyInput) or
+      (markdownOwnsFocus(b.focusedNode) and keyInput) or
       (self.showSessions and b.focusedNode != noneNodeId() and
         (input.textInput.len > 0 or input.keysPressed != {} or
           input.keysRepeated != {} or input.keysReleased != {}))

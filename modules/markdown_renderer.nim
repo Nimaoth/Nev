@@ -2,7 +2,7 @@
 import std/[options]
 import service
 import text/syntax_map
-from nuigi import UiBuilder
+from nuigi import UiBuilder, UiNodeId
 
 const currentSourcePath2 = currentSourcePath()
 include module_base
@@ -29,6 +29,10 @@ proc clearMarkdownStreams*(owner: int32, messageId = "", blockId = "")
   ## Releases retained streaming revisions for a view, message, or block.
 
 proc clearMarkdownCache*()
+
+proc markdownOwnsFocus*(focusedNode: UiNodeId): bool
+  ## Whether the node is the selectable root of a markdown block, which handles keyboard input
+  ## (e.g. copying the selection) while focused.
 {.pop.}
 
 # Implementation
@@ -113,6 +117,47 @@ when implModule:
       path: string
       image: CachedImage
 
+    InlineRun = object
+      text: string
+      flags: uint8
+
+    SelUnitKind = enum
+      SelInline, SelCode
+
+    SelUnit = object
+      ## A piece of text that can be selected: the lines of a paragraph, heading, list item or code block.
+      kind: SelUnitKind
+      text: string
+      runs: seq[InlineRun]
+      scale: float32
+      lead: string ## List marker, only copied when the selection starts at the beginning of the unit.
+      separator: string ## Text between this unit and the previous one when copying.
+
+    SelPoint = object
+      unit: int
+      offset: int ## Byte offset into the unit's text.
+
+    SelUnitHit = object
+      ## A unit that was built in the last frame.
+      unit: int
+      nodeId: UiNodeId
+      nodeIndex: int
+      width: float32
+
+    SelectMode = enum
+      SelectChars, SelectWords, SelectBlocks
+
+    SelectionState = ref object
+      entryId: int
+      revision: int
+      anchor, head: SelPoint
+      mode: SelectMode ## Granularity of dragging, chosen by the number of clicks.
+      origin: tuple[first, last: SelPoint] ## Range selected by the initial double or triple click.
+      selecting: bool ## The pointer is held down.
+      shown: bool ## Set by the root each frame: the selection is non-empty and the root is focused.
+      lastUsed: int
+      last, current: seq[SelUnitHit]
+
     Entry = ref object
       text: string
       syntaxMap: SyntaxMap
@@ -129,6 +174,7 @@ when implModule:
       blocks: seq[MdBlock] ## Cached result of `splitBlocks`, valid while `blocksValid`.
       blocksValid: bool
       revision: int ## Incremented whenever `blocks` is rebuilt.
+      units: seq[SelUnit] ## Selectable text of `blocks`, in document order.
 
     StreamKey = tuple[owner: int32, message, content: string]
 
@@ -152,6 +198,7 @@ when implModule:
       rows: seq[seq[seq[Word]]]
       code: MarkdownCode
       children: seq[MdBlock]
+      unit: int = -1 ## Index into `Entry.units`, -1 if the block can't be selected.
 
     Geometry = ref object
       ## Block layout measured in a frame where every block was built.
@@ -171,6 +218,7 @@ when implModule:
       geometries: Table[uint64, Geometry] ## Keyed by the id of the markdown root node.
       externalEntries: Table[int, Entry] ## Keyed by the address of the caller's syntax map.
       streams: Table[StreamKey, StreamEntry]
+      selections: Table[uint64, SelectionState] ## Keyed by the id of the node wrapping the markdown.
       tick: int
       languageLoading: bool
       languageReady: bool
@@ -661,17 +709,26 @@ when implModule:
         result.add word
         word = @[]
 
-    template space() =
+    template space(spaceStyle: uint8) =
+      # A space outside of an inline code span must not become part of the code run.
       if runText.len > 0:
-        runText.add ' '
+        if (runFlags and FlagCode) != 0 and (spaceStyle and FlagCode) == 0:
+          endRun()
+          word.add Run(text: " ", flags: spaceStyle)
+        else:
+          runText.add ' '
         endWord()
       elif word.len > 0:
-        word[^1].text.add ' '
+        if (word[^1].flags and FlagCode) != 0 and (spaceStyle and FlagCode) == 0:
+          word.add Run(text: " ", flags: spaceStyle)
+        else:
+          word[^1].text.add ' '
         endWord()
       elif result.len > 0 and result[^1].len > 0 and result[^1][^1].imagePath.len > 0:
         result[^1][^1].text.add ' '
 
     var imageEnd = first
+    var lastStyle = 0'u8
     for i in first ..< last:
       if i < imageEnd:
         continue
@@ -688,14 +745,15 @@ when implModule:
       if unescapePipes and c == '\\' and i + 1 < last and text[i + 1] == '|':
         continue
       if c in {' ', '\t', '\r'}:
-        space()
+        space(flags and StyleMask)
         continue
       let style = flags and StyleMask
       if style != runFlags:
         endRun()
         runFlags = style
       runText.add c
-    space()
+      lastStyle = style
+    space(lastStyle and not FlagCode)
 
   proc splitBlocks(text: string, styles: seq[uint8], lines: Table[int, LineInfo],
       tables: Table[int, MarkdownTable],
@@ -872,10 +930,6 @@ when implModule:
             b.renderRun(run, codeBackground, scale, bold)
 
   type
-    InlineRun = object
-      text: string
-      flags: uint8
-
     InlineStyle = object
       fontId: UiFontId
       fontSize: float32
@@ -932,14 +986,13 @@ when implModule:
       result.color = b.themeStyle(UiStyleIndexAccent)[].fillColor
       result.colored = true
 
-  proc renderInline(b: var UiBuilder, runs: seq[InlineRun], scale, width: float32,
-      codeBackground: UiColor): float32 =
-    ## Lays out the runs as one wrapped paragraph in the current node, which must be `width` wide.
-    ## Every run is a node covering the whole paragraph whose text starts where the previous run
-    ## ended (`firstLineOffset`), so the text backend does all the wrapping. All runs share one
-    ## line grid. Returns the paragraph height, or a negative value if nothing was built.
-    prof("markdown.renderInline")
-    var styles = newSeqOfCap[InlineStyle](runs.len)
+  type
+    InlineMetrics = object
+      styles: seq[InlineStyle]
+      lineHeight, ascent: float32
+
+  proc inlineMetrics(b: var UiBuilder, runs: seq[InlineRun], scale: float32): InlineMetrics =
+    result.styles = newSeqOfCap[InlineStyle](runs.len)
     var ascent = 0.0'f32
     var descent = 0.0'f32
     var fontSize = 0.0'f32
@@ -949,18 +1002,122 @@ when implModule:
       ascent = max(ascent, metrics.ascent)
       descent = min(descent, metrics.descent)
       fontSize = max(fontSize, style.fontSize)
-      styles.add style
+      result.styles.add style
     var lineHeight = ascent - descent
     if lineHeight <= 0:
       # No font metrics available.
-      ascent = styles[0].fontSize
+      ascent = result.styles[0].fontSize
       lineHeight = ascent * 1.25'f32
     let spacedHeight = max(lineHeight, fontSize * 1.4'f32)
     ascent += (spacedHeight - lineHeight) * 0.5'f32
     lineHeight = spacedHeight
     # Integer metrics so every line snaps to the pixel grid at the same scroll offsets.
-    lineHeight = max(1.0'f32, round(lineHeight))
-    ascent = round(ascent)
+    result.lineHeight = max(1.0'f32, round(lineHeight))
+    result.ascent = round(ascent)
+
+  proc selectionColor(b: var UiBuilder): UiColor =
+    let c = b.themeStyle(UiStyleIndexAccent)[].fillColor
+    rgba(c.r, c.g, c.b, 0.4'f32)
+
+  proc selectedRange(sel: SelectionState, unit, length: int): tuple[first, last: int] =
+    ## Selected byte range of a unit, empty if the selection isn't shown or doesn't cover it.
+    if sel == nil or not sel.shown or unit < 0:
+      return (0, 0)
+    var a = sel.anchor
+    var z = sel.head
+    if (z.unit, z.offset) < (a.unit, a.offset):
+      swap(a, z)
+    if unit < a.unit or unit > z.unit:
+      return (0, 0)
+    let first = if unit == a.unit: a.offset else: 0
+    let last = if unit == z.unit: z.offset else: length
+    (first, last)
+
+  proc caretAt(b: var UiBuilder, run: InlineRun, style: InlineStyle, width: float32,
+      layout: UiTextLayoutOptions, emptyFirst: bool, offset: int): tuple[line: int, x: float32] =
+    ## Line and x position of the caret at a byte offset of a run laid out with `layout`.
+    if offset <= 0:
+      return if emptyFirst: (1, 0.0'f32) else: (0, layout.firstLineOffset)
+    let arrangement = b.getTextArrangement(run.text.toOpenArray(0, offset - 1), style.fontId,
+      style.fontSize, width, style.flags, layout)
+    (max(0, int(arrangement.numLines) - 1), arrangement.lastLineWidth)
+
+  proc runOffsetAt(b: var UiBuilder, run: InlineRun, style: InlineStyle, width: float32,
+      layout: UiTextLayoutOptions, emptyFirst: bool, line: int, x: float32): int =
+    ## Byte offset in a run closest to position `x` of line `line` of the run.
+    var bounds = @[0]
+    for i in 1 .. run.text.len:
+      if i == run.text.len or (run.text[i].uint8 and 0xC0'u8) != 0x80'u8:
+        bounds.add i
+    var lo = 0
+    var hi = bounds.high
+    while lo < hi:
+      let mid = (lo + hi + 1) div 2
+      let caret = b.caretAt(run, style, width, layout, emptyFirst, bounds[mid])
+      if caret.line < line or (caret.line == line and caret.x <= x):
+        lo = mid
+      else:
+        hi = mid - 1
+    if lo < bounds.high:
+      let before = b.caretAt(run, style, width, layout, emptyFirst, bounds[lo])
+      let after = b.caretAt(run, style, width, layout, emptyFirst, bounds[lo + 1])
+      let beforeX = if before.line == line: before.x else: 0.0'f32
+      if after.line == line and x > (beforeX + after.x) * 0.5'f32:
+        inc lo
+    bounds[lo]
+
+  proc inlineOffsetAt(b: var UiBuilder, runs: seq[InlineRun], scale, width, x, y: float32): int =
+    ## Byte offset into the concatenated text of `runs` closest to a point in a paragraph laid
+    ## out by `renderInline`.
+    let metrics = b.inlineMetrics(runs, scale)
+    let target = max(0, int(floor(y / metrics.lineHeight)))
+    var line = 0
+    var lineX = 0.0'f32
+    var start = 0
+    for i, run in runs:
+      let style = metrics.styles[i]
+      let layout = UiTextLayoutOptions(firstLineOffset: lineX, lineHeight: metrics.lineHeight,
+        baseline: metrics.ascent)
+      let arrangement = b.getTextArrangement(run.text, style.fontId, style.fontSize, width,
+        style.flags, layout)
+      let numLines = max(1, int(arrangement.numLines))
+      let endX = arrangement.lastLineWidth
+      let emptyFirst = numLines > 1 and arrangement.glyphs.len > 0 and
+        arrangement.glyphs[0].pos.y > metrics.ascent + 0.5'f32
+      let last = line + numLines - 1
+      # A run that ends on the target line is continued by the next run, so only pointers up to
+      # its end belong to it.
+      if target < last or (target == last and (x <= endX or i == runs.high)):
+        return start + b.runOffsetAt(run, style, width, layout, emptyFirst, max(0, target - line), x)
+      line = last
+      lineX = endX
+      start += run.text.len
+    start
+
+  proc renderInline(b: var UiBuilder, runs: seq[InlineRun], scale, width: float32,
+      codeBackground: UiColor, sel: SelectionState = nil, unit = -1): float32 =
+    ## Lays out the runs as one wrapped paragraph in the current node, which must be `width` wide.
+    ## Every run is a node covering the whole paragraph whose text starts where the previous run
+    ## ended (`firstLineOffset`), so the text backend does all the wrapping. All runs share one
+    ## line grid. Returns the paragraph height, or a negative value if nothing was built.
+    ## If `unit` is set the paragraph is registered as selectable text of `sel`.
+    prof("markdown.renderInline")
+    let metrics = b.inlineMetrics(runs, scale)
+    let styles = metrics.styles
+    let lineHeight = metrics.lineHeight
+    let ascent = metrics.ascent
+
+    var unitLength = 0
+    var selected = (first: 0, last: 0)
+    if sel != nil and unit >= 0:
+      sel.current.add SelUnitHit(unit: unit, nodeId: b.currentNode.id,
+        nodeIndex: b.currentNodeIndex, width: width)
+      if sel.shown:
+        for run in runs:
+          unitLength += run.text.len
+        selected = sel.selectedRange(unit, unitLength)
+    let highlight = selectionColor(b)
+    var runStart = 0
 
     var line = 0
     var x = 0.0'f32
@@ -988,6 +1145,24 @@ when implModule:
               b.debugName("markdown-inline-code")
               discard b.position(x0, top + l.float32 * lineHeight).size(x1 - x0, lineHeight)
                 .noHover().backgroundColor(codeBackground).cornerRadius(4)
+
+      let selFirst = clamp(selected.first - runStart, 0, run.text.len)
+      let selLast = clamp(selected.last - runStart, 0, run.text.len)
+      runStart += run.text.len
+      if selLast > selFirst:
+        let lineEnds = arrangement.lineEnds
+        let start = b.caretAt(run, style, width, layout, emptyFirst, selFirst)
+        let finish = b.caretAt(run, style, width, layout, emptyFirst, selLast)
+        for l in start.line .. finish.line:
+          let x0 = if l == start.line: start.x else: 0.0'f32
+          let x1 = if l == finish.line: finish.x
+            elif l < lineEnds.len: lineEnds[l]
+            else: width
+          if x1 > x0:
+            b.node:
+              b.debugName("markdown-selection")
+              discard b.position(x0, top + l.float32 * lineHeight).size(x1 - x0, lineHeight)
+                .noHover().backgroundColor(highlight)
 
       if (run.flags and FlagLink) != 0:
         # The text node overlaps other runs, so links get one hit node per line below the text.
@@ -1118,8 +1293,61 @@ when implModule:
     if result.len == 0:
       result.add CellRange(first: first, last: first)
 
+  proc expandTabs(line: string): string =
+    ## Replaces tabs with spaces the same way the code block renders them.
+    var column = 0
+    for ch in line:
+      if ch == '\t':
+        let spaces = 4 - column mod 4
+        result.add ' '.repeat(spaces)
+        column += spaces
+      else:
+        result.add ch
+        if (ch.uint8 and 0xC0'u8) != 0x80'u8:
+          inc column
+
+  proc runeCount(text: string, first, last: int): int =
+    for i in first ..< last:
+      if (text[i].uint8 and 0xC0'u8) != 0x80'u8:
+        inc result
+
+  proc codeLineHeightOf(b: var UiBuilder): float32 =
+    let mono = b.themeTextStyle(UiStyleIndexDefaultMono)[]
+    result = round(mono.fontSize)
+    if b.backendType != UiBackendType.Terminal:
+      let metrics = b.getTextArrangement("M", mono.fontId, mono.fontSize, -1.0'f32, {})
+      result = max(result, ceil(metrics.ascent - metrics.descent))
+
+  proc codeCharWidth(b: var UiBuilder): float32 =
+    let mono = b.themeTextStyle(UiStyleIndexDefaultMono)[]
+    max(1.0'f32, b.getTextArrangement("M", mono.fontId, mono.fontSize, -1.0'f32, {}).size.x)
+
+  proc codeOffsetAt(b: var UiBuilder, text: string, x, y: float32): int =
+    ## Byte offset into the text of a code unit closest to a point in the code block's node.
+    let padding = b.pixelPadding(6.0'f32 / 18.0'f32)
+    let row = max(0, int(floor((y - padding) / b.codeLineHeightOf())))
+    let column = max(0, int(round((x - padding) / b.codeCharWidth())))
+    var start = 0
+    var current = 0
+    while true:
+      let newline = text.find('\n', start)
+      if current == row or newline < 0:
+        let stop = if newline < 0: text.len else: newline
+        var position = start
+        var columns = 0
+        let target = if current == row: column else: int.high
+        while position < stop and columns < target:
+          inc position
+          while position < stop and (text[position].uint8 and 0xC0'u8) == 0x80'u8:
+            inc position
+          inc columns
+        return position
+      start = newline + 1
+      inc current
+
   proc renderCode(b: var UiBuilder, text: string, code: MarkdownCode,
-      syntaxMap: SyntaxMap, syntaxTheme: Theme, styles: seq[uint8]) =
+      syntaxMap: SyntaxMap, syntaxTheme: Theme, styles: seq[uint8],
+      sel: SelectionState = nil, unit = -1) =
     prof("markdown.renderCode")
     var arena = initArena(128 * 1024)
     var highlighter = Highlighter.none
@@ -1133,58 +1361,133 @@ when implModule:
     iter.setThemeColors(defaultColor, defaultColor, defaultColor, defaultColor, defaultColor, @[])
     iter.seek(content.offsetToPoint(code.content.first))
     var chunk = iter.next()
-    var codeLineHeight = round(mono.fontSize)
-    if b.backendType != UiBackendType.Terminal:
-      let metrics = b.getTextArrangement("M", mono.fontId, mono.fontSize, -1.0'f32, {})
-      codeLineHeight = max(codeLineHeight, ceil(metrics.ascent - metrics.descent))
+    let codeLineHeight = b.codeLineHeightOf()
     b.layoutVertical:
       b.debugName("markdown-code")
       discard b.fillX().fitY().styleIndex(UiStyleIndexHeader).fillBackground()
         .padding(b.pixelPadding(6.0'f32 / 18.0'f32)).gap(0).maskChildren().snapRect()
       discard b.backgroundColor(b.codeBackground(syntaxTheme))
+      if sel != nil and unit >= 0:
+        sel.current.add SelUnitHit(unit: unit, nodeId: b.currentNode.id,
+          nodeIndex: b.currentNodeIndex, width: b.currentNode.size.x)
+      var selected = (first: 0, last: 0)
+      if sel != nil and sel.shown and unit >= 0:
+        selected = sel.selectedRange(unit, int.high)
+      let tracking = selected.last > selected.first
+      let charWidth = if tracking: b.codeCharWidth() else: 0.0'f32
+      let highlight = selectionColor(b)
+      var unitOffset = 0
       for line in codeLines(text, code, styles):
         let start = content.offsetToPoint(line.first)
         let finish = content.offsetToPoint(line.last)
-        b.layoutHorizontal:
-          b.debugName("markdown-code-line")
-          discard b.fillX().height(codeLineHeight).gap(0)
-          var column = 0
-          while chunk.isSome:
-            let styled = chunk.get
-            if styled.point.row > start.row or styled.point >= finish:
+        var selectedColumns = (first: 0, last: 0)
+        if tracking:
+          let lineText = expandTabs(text[line.first ..< line.last])
+          let a = clamp(selected.first - unitOffset, 0, lineText.len)
+          let z = clamp(selected.last - unitOffset, 0, lineText.len)
+          if z > a:
+            selectedColumns = (runeCount(lineText, 0, a), runeCount(lineText, 0, z))
+          unitOffset += lineText.len + 1
+
+        template buildLine() =
+          b.layoutHorizontal:
+            b.debugName("markdown-code-line")
+            discard b.fillX().height(codeLineHeight).gap(0)
+            var column = 0
+            while chunk.isSome:
+              let styled = chunk.get
+              if styled.point.row > start.row or styled.point >= finish:
+                break
+              if styled.endPoint > start:
+                let a = max(start.column.int - styled.point.column.int, 0)
+                let z = min(finish.column.int - styled.point.column.int, styled.len)
+                if z > a:
+                  var value = ""
+                  for ch in styled.toOpenArray.toOpenArray(a, z - 1):
+                    if ch == '\t':
+                      let spaces = 4 - column mod 4
+                      value.add ' '.repeat(spaces)
+                      column += spaces
+                    else:
+                      value.add ch
+                      if (ch.uint8 and 0xC0'u8) != 0x80'u8:
+                        inc column
+                  var flags: UiTextFlags
+                  if theme.Bold in styled.fontStyle:
+                    flags.incl UiTextFlag.Bold
+                  if theme.Italic in styled.fontStyle:
+                    flags.incl UiTextFlag.Italic
+                  if theme.Underline in styled.fontStyle:
+                    flags.incl UiTextFlag.Underline
+                  let c = styled.color
+                  b.node:
+                    discard b.fit().textStyleIndex(int(UiStyleIndexDefaultMono))
+                      .textFlags(flags).textColor(rgba(c.r, c.g, c.b, c.a)).text(value)
+              chunk = iter.next()
+
+        if selectedColumns.last > selectedColumns.first:
+          b.node:
+            b.debugName("markdown-code-selected-line")
+            discard b.fillX().height(codeLineHeight)
+            b.node:
+              b.debugName("markdown-selection")
+              discard b.position(selectedColumns.first.float32 * charWidth, 0)
+                .size((selectedColumns.last - selectedColumns.first).float32 * charWidth,
+                  codeLineHeight).noHover().backgroundColor(highlight)
+            buildLine()
+        else:
+          buildLine()
+
+  proc assignUnits(blocks: var seq[MdBlock], units: var seq[SelUnit], text: string,
+      styles: seq[uint8], previousWasList: var bool) =
+    ## Numbers the selectable blocks in document order and records their text.
+    for blk in blocks.mitems:
+      case blk.info.kind
+      of Paragraph, Heading, ListItem:
+        let isList = blk.info.kind == ListItem
+        var unit = SelUnit(kind: SelInline, scale: 1.0'f32,
+          separator: if isList and previousWasList: "\n" else: "\n\n")
+        if blk.info.kind == Heading:
+          unit.scale = HeadingScales[clamp(blk.info.level, 1, 6) - 1]
+        var runs: seq[InlineRun]
+        if inlineRuns(blk.words, blk.info.kind == Heading, runs):
+          while runs.len > 0:
+            runs[^1].text.removeSuffix(' ')
+            if runs[^1].text.len > 0:
               break
-            if styled.endPoint > start:
-              let a = max(start.column.int - styled.point.column.int, 0)
-              let z = min(finish.column.int - styled.point.column.int, styled.len)
-              if z > a:
-                var value = ""
-                for ch in styled.toOpenArray.toOpenArray(a, z - 1):
-                  if ch == '\t':
-                    let spaces = 4 - column mod 4
-                    value.add ' '.repeat(spaces)
-                    column += spaces
-                  else:
-                    value.add ch
-                    if (ch.uint8 and 0xC0'u8) != 0x80'u8:
-                      inc column
-                var flags: UiTextFlags
-                if theme.Bold in styled.fontStyle:
-                  flags.incl UiTextFlag.Bold
-                if theme.Italic in styled.fontStyle:
-                  flags.incl UiTextFlag.Italic
-                if theme.Underline in styled.fontStyle:
-                  flags.incl UiTextFlag.Underline
-                let c = styled.color
-                b.node:
-                  discard b.fit().textStyleIndex(int(UiStyleIndexDefaultMono))
-                    .textFlags(flags).textColor(rgba(c.r, c.g, c.b, c.a)).text(value)
-            chunk = iter.next()
+            runs.setLen(runs.len - 1)
+        if runs.len > 0:
+          for run in runs:
+            unit.text.add run.text
+          unit.runs = runs
+          if isList:
+            unit.lead = if blk.info.marker.len > 0: blk.info.marker & " "
+              elif blk.info.checkbox == 0: "• "
+              else: ""
+            if blk.info.checkbox != 0:
+              unit.lead.add(if blk.info.checkbox == 2: "[x] " else: "[ ] ")
+          blk.unit = units.len
+          units.add unit
+        previousWasList = isList
+      of CodeBlock:
+        var lines: seq[string]
+        for line in codeLines(text, blk.code, styles):
+          lines.add expandTabs(text[line.first ..< line.last])
+        blk.unit = units.len
+        units.add SelUnit(kind: SelCode, text: lines.join("\n"), separator: "\n\n")
+        previousWasList = false
+      of QuoteBlock:
+        assignUnits(blk.children, units, text, styles, previousWasList)
+      of TableBlock, RuleBlock:
+        previousWasList = false
 
   proc renderBlocks(b: var UiBuilder, blocks: seq[MdBlock], text: string,
-      syntaxMap: SyntaxMap, syntaxTheme: Theme, styles: seq[uint8]) {.gcsafe, raises: [].}
+      syntaxMap: SyntaxMap, syntaxTheme: Theme, styles: seq[uint8],
+      sel: SelectionState) {.gcsafe, raises: [].}
 
   proc renderBlock(b: var UiBuilder, blk: MdBlock, text: string,
-      syntaxMap: SyntaxMap, syntaxTheme: Theme, styles: seq[uint8]) {.gcsafe, raises: [].} =
+      syntaxMap: SyntaxMap, syntaxTheme: Theme, styles: seq[uint8],
+      sel: SelectionState) {.gcsafe, raises: [].} =
     ## Always creates exactly one top-level node, which the geometry cache relies on.
     let info = blk.info
     let codeBackground = b.codeBackground(syntaxTheme)
@@ -1202,9 +1505,9 @@ when implModule:
           .padding(b.pixelPadding(6.0'f32 / 18.0'f32)).snapRect()
           .borderWidths(if b.backendType == UiBackendType.Terminal: 1.0'f32 else: 3.0'f32,
             0, 0, 0).borderColor(b.themeStyle(UiStyleIndexAccent)[].fillColor)
-        b.renderBlocks(blk.children, text, syntaxMap, syntaxTheme, styles)
+        b.renderBlocks(blk.children, text, syntaxMap, syntaxTheme, styles, sel)
     of CodeBlock:
-      b.renderCode(text, blk.code, syntaxMap, syntaxTheme, styles)
+      b.renderCode(text, blk.code, syntaxMap, syntaxTheme, styles, sel, blk.unit)
     of TableBlock:
       b.renderTable(blk, codeBackground)
     of Paragraph, Heading:
@@ -1220,7 +1523,7 @@ when implModule:
           var height = -1.0'f32
           if b.canLayoutInline(width) and inlineRuns(blk.words, info.kind == Heading, runs):
             let scale = if info.kind == Heading: HeadingScales[clamp(info.level, 1, 6) - 1] else: 1.0'f32
-            height = b.renderInline(runs, scale, width, codeBackground)
+            height = b.renderInline(runs, scale, width, codeBackground, sel, blk.unit)
           if height >= 0:
             discard b.height(height)
           else:
@@ -1268,7 +1571,7 @@ when implModule:
             var contentHeight = -1.0'f32
             b.node:
               discard b.position(contentX, 0).width(contentWidth)
-              contentHeight = b.renderInline(runs, 1.0'f32, contentWidth, codeBackground)
+              contentHeight = b.renderInline(runs, 1.0'f32, contentWidth, codeBackground, sel, blk.unit)
               if contentHeight >= 0:
                 discard b.height(contentHeight)
             if contentHeight >= 0:
@@ -1288,12 +1591,13 @@ when implModule:
             b.renderWords(blk.words, codeBackground)
 
   proc renderBlocks(b: var UiBuilder, blocks: seq[MdBlock], text: string,
-      syntaxMap: SyntaxMap, syntaxTheme: Theme, styles: seq[uint8]) {.gcsafe, raises: [].} =
+      syntaxMap: SyntaxMap, syntaxTheme: Theme, styles: seq[uint8],
+      sel: SelectionState) {.gcsafe, raises: [].} =
     prof("markdown.renderBlocks")
     b.layoutVertical("markdown"):
       discard b.fillX().fitY().backendGap(8, 0)
       for blk in blocks:
-        b.renderBlock(blk, text, syntaxMap, syntaxTheme, styles)
+        b.renderBlock(blk, text, syntaxMap, syntaxTheme, styles, sel)
 
   proc visibleRangeY(b: var UiBuilder, nodeId: UiNodeId, nodeIndex: int): Option[tuple[first, last: float32]] {.raises: [].} =
     ## Visible y-range in the local space of last frame's node, after intersecting the masks of
@@ -1335,14 +1639,14 @@ when implModule:
     return !$h
 
   proc renderRoot(self: MarkdownRenderer, b: var UiBuilder, entry: Entry,
-      syntaxTheme: Theme) {.gcsafe, raises: [].} =
+      syntaxTheme: Theme, sel: SelectionState) {.gcsafe, raises: [].} =
     ## Renders the top level blocks. Once the geometry of a fully built frame is known, later
     ## frames with the same width reserve the final height and only build the blocks that
     ## intersect the viewport (positions come from the previous frame, with some overscan).
     prof("markdown.renderRoot")
     let blocks {.cursor.} = entry.blocks
     if blocks.len < MinCulledBlocks:
-      b.renderBlocks(blocks, entry.text, entry.syntaxMap, syntaxTheme, entry.styles)
+      b.renderBlocks(blocks, entry.text, entry.syntaxMap, syntaxTheme, entry.styles, sel)
       return
 
     let signature = b.layoutSignature(entry)
@@ -1405,11 +1709,11 @@ when implModule:
               continue
             b.node(uint64(i)):
               discard b.position(0, geometry.tops[i]).fillX().fitY()
-              b.renderBlock(blk, entry.text, entry.syntaxMap, syntaxTheme, entry.styles)
+              b.renderBlock(blk, entry.text, entry.syntaxMap, syntaxTheme, entry.styles, sel)
       else:
         discard b.fitY().layout(LayoutVertical).backendGap(8, 0)
         for blk in blocks:
-          b.renderBlock(blk, entry.text, entry.syntaxMap, syntaxTheme, entry.styles)
+          b.renderBlock(blk, entry.text, entry.syntaxMap, syntaxTheme, entry.styles, sel)
 
     if self.geometries.len > MaxGeometries:
       var stale: seq[uint64]
@@ -1418,6 +1722,202 @@ when implModule:
           stale.add key
       for key in stale:
         self.geometries.del key
+
+  proc selectionHit(b: var UiBuilder, sel: SelectionState, entry: Entry,
+      mouse: nuiMath.Vec2): Option[SelPoint] =
+    ## Text position under the pointer, using the units built in the last frame. Pointers outside of
+    ## all units snap to the closest one.
+    var best = -1
+    var bestDistance = float32.high
+    var bestX = 0.0'f32
+    var bestY = 0.0'f32
+    var bestHeight = 0.0'f32
+    for i, hit in sel.last:
+      if hit.unit >= entry.units.len:
+        continue
+      let index = b.previousNodeIndex(hit.nodeId, hit.nodeIndex)
+      if index < 0:
+        continue
+      let pos = b.absoluteNodePosPrev(hit.nodeId, index)
+      let size = b.previousFrame.nodes[index].size
+      let distance = if mouse.y < pos.y: pos.y - mouse.y
+        elif mouse.y >= pos.y + size.y: mouse.y - (pos.y + size.y) + 1.0'f32
+        else: 0.0'f32
+      if distance < bestDistance:
+        best = i
+        bestDistance = distance
+        bestX = pos.x
+        bestY = pos.y
+        bestHeight = size.y
+    if best < 0:
+      return none(SelPoint)
+    let hit = sel.last[best]
+    let unit {.cursor.} = entry.units[hit.unit]
+    let x = mouse.x - bestX
+    let y = clamp(mouse.y - bestY, 0.0'f32, max(0.0'f32, bestHeight - 1.0'f32))
+    let offset = case unit.kind
+      of SelInline: b.inlineOffsetAt(unit.runs, unit.scale, hit.width, x, y)
+      of SelCode: b.codeOffsetAt(unit.text, x, y)
+    some(SelPoint(unit: hit.unit, offset: offset))
+
+  proc wordRange(text: string, offset: int): tuple[first, last: int] =
+    template isWord(c: char): bool = c in {'a'..'z', 'A'..'Z', '0'..'9', '_'} or c.uint8 >= 0x80'u8
+    var first = clamp(offset, 0, text.len)
+    var last = first
+    if (first < text.len and isWord(text[first])) or (first > 0 and isWord(text[first - 1])):
+      while first > 0 and isWord(text[first - 1]):
+        dec first
+      while last < text.len and isWord(text[last]):
+        inc last
+    elif last < text.len:
+      inc last
+    (first, last)
+
+  proc selectedText(entry: Entry, sel: SelectionState): string =
+    var a = sel.anchor
+    var z = sel.head
+    if (z.unit, z.offset) < (a.unit, a.offset):
+      swap(a, z)
+    for index in max(a.unit, 0) .. min(z.unit, entry.units.high):
+      let unit {.cursor.} = entry.units[index]
+      let first = if index == a.unit: clamp(a.offset, 0, unit.text.len) else: 0
+      let last = if index == z.unit: clamp(z.offset, 0, unit.text.len) else: unit.text.len
+      if last <= first and index != a.unit:
+        continue
+      if result.len > 0:
+        result.add unit.separator
+      if first == 0:
+        result.add unit.lead
+      if last > first:
+        result.add unit.text[first ..< last]
+
+  proc clearSelection(sel: SelectionState) =
+    sel.anchor = SelPoint()
+    sel.head = SelPoint()
+    sel.selecting = false
+
+  proc dragTo(sel: SelectionState, entry: Entry, point: SelPoint) =
+    ## Extends the selection that started with the click in `sel.origin` to a point, by characters,
+    ## words or whole blocks depending on the number of clicks.
+    let before = (point.unit, point.offset) < (sel.origin.first.unit, sel.origin.first.offset)
+    case sel.mode
+    of SelectChars:
+      sel.head = point
+    of SelectWords:
+      let range = wordRange(entry.units[point.unit].text, point.offset)
+      if before:
+        sel.anchor = sel.origin.last
+        sel.head = SelPoint(unit: point.unit, offset: range.first)
+      else:
+        sel.anchor = sel.origin.first
+        sel.head = SelPoint(unit: point.unit, offset: range.last)
+    of SelectBlocks:
+      if point.unit < sel.origin.first.unit:
+        sel.anchor = sel.origin.last
+        sel.head = SelPoint(unit: point.unit, offset: 0)
+      elif point.unit > sel.origin.last.unit:
+        sel.anchor = sel.origin.first
+        sel.head = SelPoint(unit: point.unit, offset: entry.units[point.unit].text.len)
+      else:
+        sel.anchor = sel.origin.first
+        sel.head = sel.origin.last
+
+  proc handleSelectionEvents(b: var UiBuilder, sel: SelectionState, entry: Entry) =
+    ## Pointer and keyboard handling of the current node, which wraps the markdown.
+    let id = b.currentNode.id
+    for pending in b.frameEvents():
+      if pending.kind == ueMouseDown and pending.button == MouseLeft and id notin pending.path:
+        sel.clearSelection()
+        if b.focusedNode == id:
+          b.clearFocus()
+    var ev = UiEvent()
+    while b.pollEvent({ueMouseDown, ueMouseMove, ueMouseUp, ueKeyDown}, ev):
+      case ev.kind
+      of ueMouseDown:
+        if ev.button != MouseLeft:
+          continue
+        b.requestFocus()
+        let hit = b.selectionHit(sel, entry, ev.mouse)
+        if hit.isNone:
+          continue
+        let point = hit.get
+        sel.mode = case ev.clickCount
+          of 2: SelectWords
+          of 3 .. uint8.high: SelectBlocks
+          else: SelectChars
+        sel.anchor = point
+        sel.head = point
+        case sel.mode
+        of SelectWords:
+          let range = wordRange(entry.units[point.unit].text, point.offset)
+          sel.anchor = SelPoint(unit: point.unit, offset: range.first)
+          sel.head = SelPoint(unit: point.unit, offset: range.last)
+        of SelectBlocks:
+          sel.anchor = SelPoint(unit: point.unit, offset: 0)
+          sel.head = SelPoint(unit: point.unit, offset: entry.units[point.unit].text.len)
+        of SelectChars:
+          discard
+        sel.origin = (sel.anchor, sel.head)
+        sel.selecting = true
+      of ueMouseMove:
+        if ev.captured and sel.selecting:
+          let hit = b.selectionHit(sel, entry, ev.mouse)
+          if hit.isSome:
+            sel.dragTo(entry, hit.get)
+      of ueMouseUp:
+        if ev.button == MouseLeft:
+          sel.selecting = false
+      of ueKeyDown:
+        let primary = ModControl in ev.mods or ModSuper in ev.mods
+        case ev.key
+        of KeyC:
+          if primary and sel.anchor != sel.head and b.writeClipboardFn != nil:
+            discard b.writeClipboardFn(entry.selectedText(sel))
+        of KeyA:
+          if primary and entry.units.len > 0:
+            sel.anchor = SelPoint(unit: 0, offset: 0)
+            sel.head = SelPoint(unit: entry.units.high, offset: entry.units[^1].text.len)
+        of KeyEscape:
+          sel.clearSelection()
+          b.clearFocus()
+        else:
+          discard
+      else:
+        discard
+
+  proc renderSelectable(self: MarkdownRenderer, b: var UiBuilder, entry: Entry,
+      syntaxTheme: Theme) {.gcsafe, raises: [].} =
+    ## Wraps the markdown in a focusable node that handles text selection. Changing the selection
+    ## only touches the small `SelectionState`, the parsed blocks stay untouched.
+    b.node:
+      b.debugName("markdown-selectable")
+      discard b.fillX().fitY().layout(LayoutVertical).focusable({})
+      let key = b.currentNode.id.uint64
+      var sel = self.selections.getOrDefault(key)
+      if sel == nil:
+        sel = SelectionState()
+        self.selections[key] = sel
+      sel.lastUsed = self.tick
+      if sel.entryId != cast[int](entry) or sel.revision != entry.revision:
+        sel.clearSelection()
+        sel.entryId = cast[int](entry)
+        sel.revision = entry.revision
+        sel.last.setLen(0)
+        sel.current.setLen(0)
+      elif sel.current.len > 0:
+        sel.last = move(sel.current)
+        sel.current = @[]
+      b.handleSelectionEvents(sel, entry)
+      sel.shown = sel.anchor != sel.head and b.isFocused()
+      self.renderRoot(b, entry, syntaxTheme, sel)
+
+    if self.selections.len > MaxGeometries:
+      var stale: seq[uint64]
+      for key, sel in self.selections:
+        if sel.lastUsed < self.tick - MaxGeometries:
+          stale.add key
+      for key in stale:
+        self.selections.del key
 
   proc renderEntry(self: MarkdownRenderer, b: var UiBuilder, entry: Entry, basePath: string) =
     prof("markdown.renderEntry")
@@ -1436,9 +1936,15 @@ when implModule:
     if not entry.blocksValid:
       entry.blocks = splitBlocks(entry.text, entry.styles, entry.lines, entry.tables,
         entry.codeBlocks, entry.quoteDepths, images = entry.images)
+      entry.units.setLen(0)
+      var previousWasList = false
+      assignUnits(entry.blocks, entry.units, entry.text, entry.styles, previousWasList)
       entry.blocksValid = true
       inc entry.revision
-    self.renderRoot(b, entry, syntaxTheme)
+    if b.backendType == UiBackendType.Terminal:
+      self.renderRoot(b, entry, syntaxTheme, nil)
+    else:
+      self.renderSelectable(b, entry, syntaxTheme)
 
   proc renderMarkdown*(b: var UiBuilder, text: string, basePath = "") =
     prof("markdown.renderMarkdown")
@@ -1511,7 +2017,12 @@ when implModule:
             image.releaseImage()
         gRenderer.entries.clear()
         gRenderer.geometries.clear()
-        gRenderer.externalEntries.clear()
+        gRenderer.selections.clear()
+
+  proc markdownOwnsFocus*(focusedNode: UiNodeId): bool =
+    {.cast(gcsafe).}:
+      return gRenderer != nil and focusedNode != noneNodeId() and
+        gRenderer.selections.hasKey(focusedNode.uint64)
 
   proc init_module_markdown_renderer*() {.cdecl, exportc, dynlib.} =
     let services = getServices()

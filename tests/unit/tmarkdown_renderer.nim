@@ -1136,3 +1136,95 @@ suite "Markdown culling":
               check abs(heights[i] - n.size.y) < 0.01
           check matched
       check culled
+
+suite "Markdown selection":
+  proc selectionBlocks(e: Entry): seq[MdBlock] =
+    result = e.blocks()
+    e.units.setLen(0)
+    var previousWasList = false
+    assignUnits(result, e.units, e.text, e.styles, previousWasList)
+
+  test "copying joins paragraphs list items and code":
+    let e = tableFixture("Hello **world**\n\n- one\n- two\n\n```\na\tb\n```\n")
+    var sel = SelectionState()
+    discard selectionBlocks(e)
+    require e.units.len == 4
+    check e.units[0].text == "Hello world"
+    check e.units[3].text == "a   b"
+    sel.anchor = SelPoint(unit: 0, offset: 6)
+    sel.head = SelPoint(unit: 3, offset: 1)
+    check e.selectedText(sel) == "world\n\n• one\n• two\n\na"
+    swap(sel.anchor, sel.head)
+    check e.selectedText(sel) == "world\n\n• one\n• two\n\na"
+
+  test "highlight is only built for the selected range of shown selections":
+    let e = tableFixture("Hello world\n\n```\ncode\n```\n")
+    let content = selectionBlocks(e)
+    var sel = SelectionState()
+    sel.anchor = SelPoint(unit: 0, offset: 0)
+    sel.head = SelPoint(unit: 1, offset: 2)
+    var b = newBuilder(measureInlineBase)
+    b.measureTextLayout = measureInlineText
+    for shown in [false, true]:
+      sel.shown = shown
+      var highlights = 0
+      for frame in 0 .. 1:
+        discard b.beginUiFrame(400, 200, UiInputSnapshot())
+        b.node:
+          discard b.size(400, 200)
+          b.renderBlocks(content, e.text, e.syntaxMap, nil, e.styles, sel)
+        b.endUiFrame()
+        highlights = 0
+        for node in b.frame.nodes:
+          if node.debugName == "markdown-selection":
+            inc highlights
+      check highlights == (if shown: 2 else: 0)
+      check sel.current.len > 0
+
+  test "pointer positions map to text offsets":
+    let e = tableFixture("Hello world")
+    discard selectionBlocks(e)
+    let unit = e.units[0]
+    var b = newBuilder(measureInlineBase)
+    b.measureTextLayout = measureInlineText
+    discard b.beginUiFrame(400, 200, UiInputSnapshot())
+    b.endUiFrame()
+    check b.inlineOffsetAt(unit.runs, 1.0'f32, 400, -5, 1) == 0
+    check b.inlineOffsetAt(unit.runs, 1.0'f32, 400, 5000, 1) == 11
+    let fontSize = b.themeTextStyle(UiStyleIndexDefaultText).fontSize
+    let middle = b.inlineOffsetAt(unit.runs, 1.0'f32, 400, fontSize * 0.5'f32 * 5.2'f32, 1)
+    check middle == 5
+
+  test "pointers past the end of a run belong to the following runs":
+    let e = tableFixture("ab **cd** *ef* gh")
+    discard selectionBlocks(e)
+    let unit = e.units[0]
+    require unit.runs.len == 4
+    var b = newBuilder(measureInlineBase)
+    b.measureTextLayout = measureInlineText
+    discard b.beginUiFrame(400, 200, UiInputSnapshot())
+    b.endUiFrame()
+    let charWidth = b.themeTextStyle(UiStyleIndexDefaultText).fontSize * 0.5'f32
+    for (characters, offset) in [(0.4'f32, 0), (4.2'f32, 4), (7.3'f32, 7), (10.8'f32, 11)]:
+      check b.inlineOffsetAt(unit.runs, 1.0'f32, 400, characters * charWidth, 1) == offset
+
+  test "dragging after a double or triple click keeps the granularity":
+    let e = tableFixture("one two three\n\nfour five\n\nsix")
+    discard selectionBlocks(e)
+    var sel = SelectionState()
+    sel.mode = SelectWords
+    sel.anchor = SelPoint(unit: 0, offset: 4)
+    sel.head = SelPoint(unit: 0, offset: 7)
+    sel.origin = (sel.anchor, sel.head)
+    sel.dragTo(e, SelPoint(unit: 1, offset: 6))
+    check e.selectedText(sel) == "two three\n\nfour five"
+    sel.dragTo(e, SelPoint(unit: 0, offset: 10))
+    check e.selectedText(sel) == "two three"
+    sel.dragTo(e, SelPoint(unit: 0, offset: 1))
+    check e.selectedText(sel) == "one two"
+    sel.mode = SelectBlocks
+    sel.origin = (SelPoint(unit: 1, offset: 0), SelPoint(unit: 1, offset: 9))
+    sel.dragTo(e, SelPoint(unit: 2, offset: 1))
+    check e.selectedText(sel) == "four five\n\nsix"
+    sel.dragTo(e, SelPoint(unit: 0, offset: 5))
+    check e.selectedText(sel) == "one two three\n\nfour five"

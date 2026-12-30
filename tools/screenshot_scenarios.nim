@@ -37,6 +37,7 @@
 ##       {"ui-key": "enter", "mods": "ctrl"},           // SDL key press for UI text fields: enter|escape|tab|backspace|delete|letter, mods optional
 ##       {"mouse": "click", "x": 100, "y": 50},         // move|down|up|click|double-click|triple-click|scroll|scroll-x
 ##                                                      //   optional "button": left|middle|right, "amount": wheel delta
+##                                                      //   (or the click count of "down" and "drag", e.g. 2 to drag after a double click)
 ##       {"mouse": "drag", "x": 10, "y": 10, "to-x": 200, "to-y": 80, "steps": 10, "interval": 20},
 ##       {"wait": 500},                                 // ms
 ##       {"wait-idle": 300, "timeout": 5000},           // until nothing rendered for 300ms
@@ -442,8 +443,9 @@ proc runStep(run: var Run, runner: Runner, step: JsonNodeEx) =
       let y = step.getFloat("y", 0)
       let button = step.getString("button", "left")
       let amount = step.getFloat("amount", 0)
-      template mouse(action: string, x, y: float): string =
-        run.execute(&"sdl.mouse {action.quoted} {x} {y} {button.quoted} {amount}").strip
+      template mouse(mouseAction: string, mouseX, mouseY: float): string =
+        run.execute("sdl.mouse " & mouseAction.quoted & " " & $mouseX & " " & $mouseY & " " &
+          button.quoted & " " & $amount).strip
       if action == "drag":
         let toX = step.getFloat("to-x", x)
         let toY = step.getFloat("to-y", y)

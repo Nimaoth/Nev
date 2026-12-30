@@ -1381,7 +1381,7 @@ when implModule:
       self.pushMouseEvent(EVENT_MOUSE_MOTION, x, y)
     of "down":
       self.pushMouseEvent(EVENT_MOUSE_MOTION, x, y)
-      self.pushMouseEvent(EVENT_MOUSE_BUTTON_DOWN, x, y, buttonId)
+      self.pushMouseEvent(EVENT_MOUSE_BUTTON_DOWN, x, y, buttonId, max(1.0, amount).uint8)
     of "up":
       self.pushMouseEvent(EVENT_MOUSE_BUTTON_UP, x, y, buttonId)
     of "click":
