@@ -33,6 +33,45 @@ proc sdlStartRecordingWrapper(args: string): string {.gcsafe.} =
     except CatchableError:
       return "Failed to execute command sdl.start-recording: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()
 
+proc sdlMouseWrapper(args: string): string {.gcsafe.} =
+  ## Inject mouse events at window position (x, y) in pixels. `action` is one of move, down, up,
+  ## click, double-click, triple-click, scroll, scroll-x. `button` is left, middle or right.
+  ## `amount` is the wheel delta for scroll/scroll-x (positive = up/right).
+  {.gcsafe.}:
+    try:
+      let args {.used.} = args.parseJsonexArgs()
+      let self: SdlPlatform = getSdlPlatform()
+      let res = sdlMouse(self, getArg[string](args.unnamed, args.named, 0, "action"),
+        getArg[float](args.unnamed, args.named, 1, "x", 0), getArg[float](args.unnamed, args.named, 2, "y", 0),
+        getArg[string](args.unnamed, args.named, 3, "button", "left"),
+        getArg[float](args.unnamed, args.named, 4, "amount", 0))
+      return ({.gcsafe.}: $res.toJsonEx)
+    except CatchableError:
+      return "Failed to execute command sdl.mouse: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()
+
+proc sdlTextWrapper(args: string): string {.gcsafe.} =
+  ## Inject SDL text input, e.g. to type into a focused text field of the UI.
+  {.gcsafe.}:
+    try:
+      let args {.used.} = args.parseJsonexArgs()
+      let self: SdlPlatform = getSdlPlatform()
+      let res = sdlText(self, getArg[string](args.unnamed, args.named, 0, "text"))
+      return ({.gcsafe.}: $res.toJsonEx)
+    except CatchableError:
+      return "Failed to execute command sdl.text: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()
+
+proc sdlKeyWrapper(args: string): string {.gcsafe.} =
+  ## Inject a key press for the UI: enter, escape, tab, backspace, delete or a single letter.
+  {.gcsafe.}:
+    try:
+      let args {.used.} = args.parseJsonexArgs()
+      let self: SdlPlatform = getSdlPlatform()
+      let res = sdlKey(self, getArg[string](args.unnamed, args.named, 0, "key"),
+        getArg[bool](args.unnamed, args.named, 1, "ctrl", false))
+      return ({.gcsafe.}: $res.toJsonEx)
+    except CatchableError:
+      return "Failed to execute command sdl.key: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()
+
 proc sdlStopRecordingWrapper(args: string): string {.gcsafe.} =
   ## Stop the current recording and return its directory.
   {.gcsafe.}:
@@ -56,6 +95,17 @@ proc registerCommands(commands: CommandService) =
     `seconds`/`maxFrames` is reached (0 = unlimited). Returns the directory.
     Defaults to screenshots/recording-<timestamp>. Frames are only rendered when
     something changes; index.txt lists each frame with its time since the start.""",))
+  discard commands.registerCommand(command_service.Command(
+    namespace: namespace, name: "mouse", execute: sdlMouseWrapper, active: false,
+    description: """Inject mouse events at window position (x, y) in pixels. `action` is one of move, down, up,
+    click, double-click, triple-click, scroll, scroll-x. `button` is left, middle or right.
+    `amount` is the wheel delta for scroll/scroll-x (positive = up/right).""",))
+  discard commands.registerCommand(command_service.Command(
+    namespace: namespace, name: "text", execute: sdlTextWrapper, active: false,
+    description: """Inject SDL text input, e.g. to type into a focused text field of the UI.""",))
+  discard commands.registerCommand(command_service.Command(
+    namespace: namespace, name: "key", execute: sdlKeyWrapper, active: false,
+    description: """Inject a key press for the UI: enter, escape, tab, backspace, delete or a single letter.""",))
   discard commands.registerCommand(command_service.Command(
     namespace: namespace, name: "stop-recording", execute: sdlStopRecordingWrapper, active: false,
     description: """Stop the current recording and return its directory.""",))

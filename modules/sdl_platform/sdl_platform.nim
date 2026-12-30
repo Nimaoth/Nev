@@ -168,6 +168,7 @@ when implModule:
       captureDir: string  ## NEV_SDL_DEBUG_DIR
       captureDebugFrames: bool  ## Write screen.png/layout.txt every frame (NEV_SDL_DEBUG_FRAMES != 0)
       ignoreMouse: bool  ## Drop all mouse events (NEV_SDL_IGNORE_MOUSE=1), e.g. while running scenarios
+      injectedTexts: seq[string] ## Keeps the text of injected TEXT_INPUT events alive until they were polled
       captureFrame: int
 
   # Active platform for callbacks that cannot capture (measureText etc.) – stored as pointer to stay gcsafe
@@ -471,6 +472,8 @@ when implModule:
     if (mm and KMOD_CTRL) != 0: result.incl Control
     if (mm and KMOD_ALT) != 0: result.incl Alt
     if (mm and KMOD_GUI) != 0: result.incl Super
+
+  const InjectedMouseId = 0xFFFFFFF0'u32.MouseID
 
   func toPlatformMouseButton(button: uint8): MouseButton =
     case button
@@ -1346,6 +1349,95 @@ when implModule:
   proc sdlStopRecording(self: SdlPlatform): string =
     self.stopRecordingImpl()
 
+  proc pushMouseEvent(self: SdlPlatform, kind: EventType, x, y: float, button: uint8 = 0, clicks: uint8 = 1,
+      wheelX: float = 0, wheelY: float = 0) =
+    let windowId = if self.window != nil: sdl3.getWindowID(self.window) else: 0.WindowID
+    var ev: sdl3.Event
+    case kind
+    of EVENT_MOUSE_MOTION:
+      ev.motion = MouseMotionEvent(`type`: kind, windowID: windowId, which: InjectedMouseId, x: x.cfloat, y: y.cfloat)
+    of EVENT_MOUSE_BUTTON_DOWN, EVENT_MOUSE_BUTTON_UP:
+      ev.button = MouseButtonEvent(`type`: kind, windowID: windowId, which: InjectedMouseId, button: button,
+        down: kind == EVENT_MOUSE_BUTTON_DOWN, clicks: clicks, x: x.cfloat, y: y.cfloat)
+    else:
+      ev.wheel = MouseWheelEvent(`type`: kind, windowID: windowId, which: InjectedMouseId, x: wheelX.cfloat,
+        y: wheelY.cfloat, mouse_x: x.cfloat, mouse_y: y.cfloat)
+    if not sdl3.pushEvent(ev):
+      log lvlError, "Failed to push mouse event: ", $sdl3.getError()
+
+  proc sdlMouse(self: SdlPlatform, action: string, x: float = 0, y: float = 0, button: string = "left",
+      amount: float = 0): string =
+    ## Injects mouse events into the SDL event queue (they are also delivered with NEV_SDL_IGNORE_MOUSE=1).
+    let buttonId = case button.toLowerAscii
+      of "left": 1'u8
+      of "middle": 2'u8
+      of "right": 3'u8
+      else: return "Unknown mouse button '" & button & "'"
+    proc click(clicks: uint8) =
+      self.pushMouseEvent(EVENT_MOUSE_BUTTON_DOWN, x, y, buttonId, clicks)
+      self.pushMouseEvent(EVENT_MOUSE_BUTTON_UP, x, y, buttonId, clicks)
+    case action.toLowerAscii
+    of "move":
+      self.pushMouseEvent(EVENT_MOUSE_MOTION, x, y)
+    of "down":
+      self.pushMouseEvent(EVENT_MOUSE_MOTION, x, y)
+      self.pushMouseEvent(EVENT_MOUSE_BUTTON_DOWN, x, y, buttonId)
+    of "up":
+      self.pushMouseEvent(EVENT_MOUSE_BUTTON_UP, x, y, buttonId)
+    of "click":
+      self.pushMouseEvent(EVENT_MOUSE_MOTION, x, y)
+      click(1)
+    of "double-click":
+      self.pushMouseEvent(EVENT_MOUSE_MOTION, x, y)
+      click(1)
+      click(2)
+    of "triple-click":
+      self.pushMouseEvent(EVENT_MOUSE_MOTION, x, y)
+      click(1)
+      click(2)
+      click(3)
+    of "scroll":
+      self.pushMouseEvent(EVENT_MOUSE_MOTION, x, y)
+      self.pushMouseEvent(EVENT_MOUSE_WHEEL, x, y, wheelY = amount)
+    of "scroll-x":
+      self.pushMouseEvent(EVENT_MOUSE_MOTION, x, y)
+      self.pushMouseEvent(EVENT_MOUSE_WHEEL, x, y, wheelX = amount)
+    else:
+      return "Unknown mouse action '" & action & "'"
+    self.requestRenderSdlPlatform(true)
+    return "ok"
+
+  proc sdlText(self: SdlPlatform, text: string): string =
+    ## Injects an SDL text input event, e.g. to type into focused nuigi text fields.
+    var ev: sdl3.Event
+    self.injectedTexts.add text
+    ev.text = TextInputEvent(`type`: EVENT_TEXT_INPUT, windowID: (if self.window != nil: sdl3.getWindowID(self.window) else: 0.WindowID),
+      text: self.injectedTexts[^1].cstring)
+    if not sdl3.pushEvent(ev):
+      return "Failed to push text event: " & $sdl3.getError()
+    self.requestRenderSdlPlatform(true)
+    return "ok"
+
+  proc sdlKey(self: SdlPlatform, key: string, ctrl: bool = false): string =
+    ## Injects a key press and release. `key` is enter, escape, tab, backspace, delete or a single letter.
+    let code = case key.toLowerAscii
+      of "enter": SDLK_RETURN
+      of "escape": SDLK_ESCAPE
+      of "tab": SDLK_TAB
+      of "backspace": SDLK_BACKSPACE
+      of "delete": SDLK_DELETE
+      elif key.len == 1 and key[0] in {'a'..'z', 'A'..'Z'}: key[0].toLowerAscii.ord.uint32
+      else: return "Unknown key '" & key & "'"
+    let windowId = if self.window != nil: sdl3.getWindowID(self.window) else: 0.WindowID
+    for kind in [EVENT_KEY_DOWN, EVENT_KEY_UP]:
+      var ev: sdl3.Event
+      ev.key = KeyboardEvent(`type`: kind, windowID: windowId, key: code.Keycode,
+        `mod`: (if ctrl: KMOD_CTRL.Keymod else: 0.Keymod), down: kind == EVENT_KEY_DOWN)
+      if not sdl3.pushEvent(ev):
+        return "Failed to push key event: " & $sdl3.getError()
+    self.requestRenderSdlPlatform(true)
+    return "ok"
+
   proc configureDebugCapture(self: SdlPlatform) =
     ## NEV_SDL_DEBUG_DIR=<dir> writes screen.png, layout.txt and frame.txt for every
     ## rendered frame and executes the commands in <dir>/commands (one per line).
@@ -1911,6 +2003,7 @@ when implModule:
 
   proc processEventsSdlPlatform(self: SdlPlatform): int {.gcsafe, raises: [].} =
     self.eventCounter = 0
+    self.injectedTexts.setLen(0)
     self.sampleMemory()
     try:
       self.runInjectedCommands()
@@ -1922,8 +2015,13 @@ when implModule:
       while sdl3.pollEvent(ev):
         if self.ignoreMouse:
           case ev.`type`
-          of EVENT_MOUSE_MOTION, EVENT_MOUSE_BUTTON_DOWN, EVENT_MOUSE_BUTTON_UP, EVENT_MOUSE_WHEEL,
-              sdl3.EVENT_WINDOW_MOUSE_ENTER, sdl3.EVENT_WINDOW_MOUSE_LEAVE:
+          of EVENT_MOUSE_MOTION:
+            if ev.motion.which != InjectedMouseId: continue
+          of EVENT_MOUSE_BUTTON_DOWN, EVENT_MOUSE_BUTTON_UP:
+            if ev.button.which != InjectedMouseId: continue
+          of EVENT_MOUSE_WHEEL:
+            if ev.wheel.which != InjectedMouseId: continue
+          of sdl3.EVENT_WINDOW_MOUSE_ENTER, sdl3.EVENT_WINDOW_MOUSE_LEAVE:
             continue
           else:
             discard

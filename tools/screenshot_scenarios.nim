@@ -33,6 +33,11 @@
 ##       ["wrap-layout", {"kind": "horizontal", "temporary": true, "max-children": 2}],
 ##       {"command": "open", "args": ["c.nim"]},
 ##       {"keys": "jjjw<C-d>", "interval": 100},        // input-keys, optionally one key at a time
+##       {"text": "font", "interval": 100},             // SDL text input, for UI text fields (keys goes to nev's input handler)
+##       {"ui-key": "enter", "mods": "ctrl"},           // SDL key press for UI text fields: enter|escape|tab|backspace|delete|letter, mods optional
+##       {"mouse": "click", "x": 100, "y": 50},         // move|down|up|click|double-click|triple-click|scroll|scroll-x
+##                                                      //   optional "button": left|middle|right, "amount": wheel delta
+##       {"mouse": "drag", "x": 10, "y": 10, "to-x": 200, "to-y": 80, "steps": 10, "interval": 20},
 ##       {"wait": 500},                                 // ms
 ##       {"wait-idle": 300, "timeout": 5000},           // until nothing rendered for 300ms
 ##       {"screenshot": "overview"},                    // <out>/overview.png
@@ -408,6 +413,50 @@ proc runStep(run: var Run, runner: Runner, step: JsonNodeEx) =
           let start = getMonoTime()
           discard run.execute("input-keys " & key.quoted)
           sleep(max(interval - start.elapsedMs, 0))
+
+    elif step.hasKey("text"):
+      # {"text": "font", "interval": 100}: SDL text input (for UI text fields), one character at a time
+      let text = step.getString("text")
+      let interval = step.getInt("interval", 0)
+      if interval <= 0:
+        discard run.execute("sdl.text " & text.quoted)
+      else:
+        var i = 0
+        while i < text.len:
+          let len = text.runeLenAt(i)
+          let start = getMonoTime()
+          discard run.execute("sdl.text " & text[i ..< i + len].quoted)
+          i += len
+          sleep(max(interval - start.elapsedMs, 0))
+
+    elif step.hasKey("ui-key"):
+      # {"ui-key": "enter"} or {"ui-key": "a", "mods": "ctrl"}: SDL key press for UI text fields
+      let ctrl = step.getString("mods") == "ctrl"
+      discard run.execute(&"sdl.key {step.getString(\"ui-key\").quoted} {ctrl}")
+
+    elif step.hasKey("mouse"):
+      # {"mouse": "click", "x": 100, "y": 50, "button": "left", "amount": 3}
+      # drag = down at (x, y), moves in steps to (to-x, to-y), up.
+      let action = step.getString("mouse")
+      let x = step.getFloat("x", 0)
+      let y = step.getFloat("y", 0)
+      let button = step.getString("button", "left")
+      let amount = step.getFloat("amount", 0)
+      template mouse(action: string, x, y: float): string =
+        run.execute(&"sdl.mouse {action.quoted} {x} {y} {button.quoted} {amount}").strip
+      if action == "drag":
+        let toX = step.getFloat("to-x", x)
+        let toY = step.getFloat("to-y", y)
+        let steps = max(step.getInt("steps", 10), 1)
+        let interval = step.getInt("interval", 20)
+        discard mouse("down", x, y)
+        for i in 1..steps:
+          sleep(interval)
+          discard mouse("move", x + (toX - x) * i.float / steps.float, y + (toY - y) * i.float / steps.float)
+        sleep(interval)
+        discard mouse("up", toX, toY)
+      else:
+        discard mouse(action, x, y)
 
     elif step.hasKey("wait"):
       let ms = step.getInt("wait", 0)
