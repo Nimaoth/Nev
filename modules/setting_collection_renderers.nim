@@ -42,7 +42,10 @@ when implModule:
     if text.len == 0:
       return default
     try:
-      return text.parseJsonex()
+      let parsed = text.parseJsonex()
+      if parsed == nil or parsed.kind == JsonexNodeKind.JNull:
+        return default
+      return parsed
     except CatchableError:
       return default
 

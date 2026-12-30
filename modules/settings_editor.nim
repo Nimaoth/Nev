@@ -91,6 +91,7 @@ when implModule:
       actions: SettingActions
       editState: SettingEditState
       inputHandler: EventHandler
+      exactSubtrees: HashSet[string]
       optimistic: Table[string, JsonNodeEx] ## Values just written, shown until the config reloaded
       pendingScope: string ## Filename of the scope to select once scopes are known (from the session)
 
@@ -230,7 +231,10 @@ when implModule:
     var builder = TreeBuilder[SettingItem]()
     for child in node.children.values:
       let key = if path.len > 0: path & "." & child.name else: child.name
-      let subtreeRenderer = view.renderers.findSettingSubtreeRenderer(key)
+      var subtreeRenderer = view.renderers.findSettingSubtreeRenderer(key)
+      # A wildcard subtree (`prefix.*`) must not take over registered settings, which have their own value.
+      if child.desc.isSome and key notin view.exactSubtrees:
+        subtreeRenderer = FallbackSettingRenderer
       if child.desc.isSome or subtreeRenderer != FallbackSettingRenderer:
         # A renderer which takes over a subtree edits the whole value, the settings below it aren't listed.
         let desc = if child.desc.isSome: child.desc.get
@@ -268,12 +272,14 @@ when implModule:
     view.lastStoreCount = stores
     view.optimistic.clear()
     view.editState.inputNodes.setLen(0)
+    view.exactSubtrees.clear()
     view.computeScopes()
 
     let root = TrieNode()
     for desc in view.collectDescriptions():
       root.insertDescription(desc)
     for key in view.renderers.settingSubtreeKeys():
+      view.exactSubtrees.incl key
       if not root.hasDescription(key):
         root.insertDescription(SettingDescription(key: key, group: key.rsplit('.', 1)[0], name: key.rsplit('.', 1)[^1],
           kind: SettingKind.Json, typeName: "any", default: "null"))
