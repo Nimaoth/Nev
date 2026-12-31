@@ -49,7 +49,7 @@ jobs:
             nimcache
             emsdk
             nimony-wasm
-          key: ${{ runner.os }}-wasm-nim-2.4.4-zig-0.13.0-emsdk-4.0.10-${{ hashFiles('atlas.lock', 'tools/nev_build.nims', 'tools/nimony_wasm.py', 'tools/nimony_wasm/**') }}
+          key: ${{ runner.os }}-wasm-nim-2.4.4-zig-0.16.0-emsdk-4.0.10-${{ hashFiles('atlas.lock', 'tools/nev_build.nims', 'tools/nimony_wasm.py', 'tools/nimony_wasm/**') }}
 
       - name: Install dependency tooling
         working-directory: ${{ runner.temp }}
@@ -61,7 +61,7 @@ jobs:
         if: steps.cache-wasm.outputs.cache-hit != 'true'
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.13.0
+          version: 0.16.0
 
       - name: Build Nimony WASM toolchain
         if: steps.cache-wasm.outputs.cache-hit != 'true'

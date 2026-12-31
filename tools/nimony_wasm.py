@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -69,10 +70,17 @@ def prepare_sources(src, allow_unpinned):
     BIN.mkdir()
     with tarfile.open(archive) as tar:
         tar.extractall(SOURCE)
-    # The parser is fetched at build time upstream; take it from the checkout.
+    # The parser is not tracked upstream. Take it from a built checkout, otherwise fetch the pinned one.
     parser = SOURCE / 'src/nifler/nimparser/parser.nim'
     if not parser.exists():
-        shutil.copy(Path(src) / 'src/nifler/nimparser/parser.nim', parser)
+        local = Path(src) / 'src/nifler/nimparser/parser.nim'
+        if local.exists():
+            shutil.copy(local, parser)
+        else:
+            pin = (parser.parent / 'upstream.commit').read_text().split()[0]
+            url = f'https://raw.githubusercontent.com/nim-lang/Nim/{pin}/compiler/parser.nim'
+            with urllib.request.urlopen(url, timeout=60) as response:
+                parser.write_bytes(response.read())
 
     # NIF line-info treats unescaped spaces in toolchain paths as delimiters.
     replace_once(
