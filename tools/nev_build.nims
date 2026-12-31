@@ -813,7 +813,7 @@ proc prepareWasmRepository(): string =
   mkDir staging
   try:
     cpFile "README.md", staging / "README.md"
-    writeFile(staging / "example.nim", "proc greet(name: string): string =\n  \"Hello, \" & name\n\necho greet(\"world\")\n")
+    writeFile(staging / "example.nim", "import std/syncio\n\nproc greet(name: string): string =\n  \"Hello, \" & name\n\necho greet(\"world\")\n")
     exec "git init --initial-branch=main --template= " & staging.quoteShell
     let git = "git -C " & staging.quoteShell &
       " -c user.name=\"Nev Example\" -c user.email=example@nev.invalid" &
@@ -821,7 +821,7 @@ proc prepareWasmRepository(): string =
     let trailer = ""
     exec git & " add README.md example.nim"
     exec git & " commit -m \"Initial example repository\"" & trailer
-    writeFile(staging / "example.nim", "proc greet(name: string): string =\n  \"Hello, \" & name & \"!\"\n\necho greet(\"Nev\")\n")
+    writeFile(staging / "example.nim", "import std/syncio\n\nproc greet(name: string): string =\n  \"Hello, \" & name & \"!\"\n\necho greet(\"Nev\")\n")
     exec git & " add example.nim"
     exec git & " commit -m \"Update example greeting\"" & trailer
     mvDir staging, result
