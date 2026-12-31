@@ -180,7 +180,7 @@
             "settings": {}
         },
 
-        "ned": {
+        "nedls": {
             "languages": [],
             "command": ["nedls"],
         },
@@ -1125,4 +1125,14 @@
     },
 
     "gc.interval": 1000, // ms
+
+    "+builds": {
+        "nim-wasm-current-file": {
+            "description": "Build and run current Nim file (Nimony WASM)",
+            "kind": "run",
+            "category": "Nim",
+            "runner": "nimony-wasm",
+            "command": "${file}",
+        },
+    },
 }

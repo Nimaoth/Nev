@@ -757,6 +757,18 @@ proc downloadCoiServiceWorker() =
         rmFile temporaryPath
   echo "Downloaded coi-serviceworker at ", coiServiceWorkerCommit
 
+proc copyNimonyWeb() =
+  # The Nimony worker and its toolchain (built by tools/nimony_wasm.py) live outside the Emscripten module.
+  mkDir "build" / "nimony"
+  for file in listFiles("assets" / "nimony"):
+    if not file.endsWith("check.html"):
+      cpFile file, "build" / "nimony" / file.extractFilename
+  if dirExists "nimony-wasm":
+    for file in listFiles("nimony-wasm"):
+      cpFile file, "build" / "nimony" / file.extractFilename
+  else:
+    echo "[WARN] nimony-wasm not found, run tools/nimony_wasm.py to include the Nimony toolchain"
+
 proc buildWasmSdl() =
   requireNuigi()
   let sourceDir = nuigiDir / "vendor" / "SDL"
@@ -858,6 +870,7 @@ proc buildNevWasm(release = false) =
   exec wasmCompilerArgs() & compileArgs & " -o:build/nev.js --nimcache:" & cacheDir &
     linkArgs & " src/browser_main.nim"
   cpFile "assets/nev.html", "build/index.html"
+  copyNimonyWeb()
   if release and fileExists("build/nev.wasm.map"):
     rmFile "build/nev.wasm.map"
 

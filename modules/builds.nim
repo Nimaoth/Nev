@@ -1,4 +1,4 @@
-#use terminal layout command_service selector_popup finder theme session
+#use terminal layout command_service selector_popup finder theme session build_runner vfs_service text_editor_component
 import std/[options, json, tables]
 import service, view
 
@@ -11,7 +11,7 @@ when implModule:
   import layout/layout, platform, view_panel, config_provider, command_service
   import terminal/terminal
   import selector_popup/builder, finder
-  import theme, chroma, session
+  import theme, chroma, session, build_runner, vfs, vfs_service, document, text_component
   from scripting_api import CreateTerminalOptions
   import nuigi
   import nuigi/widgets
@@ -42,6 +42,7 @@ when implModule:
       kind: string
       shell: string
       command: string
+      runner: string ## Name of a registered build runner. If set the build doesn't run in a terminal.
       setup: string
       group: string
       slot: string
@@ -73,6 +74,10 @@ when implModule:
       status: BuildStatus
       exitCode: Option[int]
       terminal: View
+      control: BuildRunControl ## Set while a build of a custom runner is active.
+      outputPath: string
+      outputDocument: Document
+      output: string
       timer: Timer
       duration: float64
       runId: int
@@ -126,6 +131,7 @@ when implModule:
     config.kind = value{"kind"}.getStr("build")
     config.shell = value{"shell"}.getStr(defaultShell)
     config.command = value{"command"}.getCommandString()
+    config.runner = value{"runner"}.getStr("")
     config.setup = value{"setup"}.getCommandString()
     config.group = value{"group"}.getStr("builds")
     config.slot = value{"slot"}.getStr(defaultSlot)
@@ -215,7 +221,107 @@ when implModule:
       if not self.anyActive():
         break
 
+  proc isFileDocument(document: Document): bool =
+    ## Documents of real files. Virtual documents like build output (d://) are skipped.
+    document != nil and document.filename.len > 0 and not document.filename.startsWith("ed://")
+
+  proc findCurrentDocument(): Option[Document] =
+    ## The document of the active editor, otherwise the most recently active editor with a file.
+    let layout = getServiceChecked(LayoutService)
+    let active = layout.getActiveEditor(includeCommandLine = false, includePopups = false)
+    if active.isSome and active.get.currentDocument.isFileDocument:
+      return active.get.currentDocument.some
+    let views = layout.allViews # The active view is moved to the end of the list.
+    for i in countdown(views.high, 0):
+      if views[i] of EditorView and views[i].EditorView.document.isFileDocument:
+        return views[i].EditorView.document.some
+
+  proc expandVariables(command: string, document: Option[Document], local: bool): Option[string] =
+    ## Replaces `${file}` with the current file. Returns none if there is no such file.
+    if "${file}" notin command:
+      return command.some
+    if document.isNone:
+      return string.none
+    let path = if local: document.get.localizedPath() else: document.get.filename
+    return command.replace("${file}", path).some
+
+  proc writeOutput(state: BuildState) =
+    if state.outputPath.len == 0:
+      return
+    if state.outputDocument != nil and state.outputDocument.getTextComponent().getSome(text):
+      text.content = state.output
+      return
+    let path = state.outputPath
+    let output = state.output
+    asyncSpawn getServiceChecked(VFSService).vfs.write(path, output)
+
+  proc runCustomBuild(self: BuildsView, config: BuildConfig, runner: BuildRunner) =
+    let layout = getServiceChecked(LayoutService)
+
+    let document = findCurrentDocument()
+    let command = expandVariables(self.fullCommand(config), document, local = false).getOr:
+      log lvlError, &"Failed to run build '{config.name}': it needs a file, but no file is open"
+      return
+    let file = if document.isSome and "${file}" in config.command: document.get.filename else: ""
+
+    var state = self.states.getOrDefault(config.name, nil)
+    if state == nil:
+      state = BuildState(name: config.name)
+      self.states[config.name] = state
+    if state.isActive:
+      state.control.cancelled = true
+      state.status = Stopping
+      self.finishBuild(state, int.none)
+
+    inc state.runId
+    let runId = state.runId
+    state.group = config.group
+    state.exitCode = int.none
+    state.duration = 0
+    state.output = ""
+    state.outputPath = "ed://.build-" & config.name.toLowerAscii.multiReplace((" ", "-"), ("/", "-"), ("\\", "-"))
+    state.status = Running
+    state.timer = startTimer()
+    let control = BuildRunControl()
+    state.control = control
+    self.lastBuild = config.name
+
+    control.output = proc(text: string) {.gcsafe, raises: [].} =
+      if state.runId == runId:
+        state.output.add text
+        state.writeOutput()
+
+    log lvlInfo, &"Run build '{config.name}' with runner '{config.runner}': {command}"
+    state.writeOutput()
+    state.outputDocument = nil
+    let editor = layout.openFile(state.outputPath, slot = config.slot, focus = config.focus)
+    if editor.isSome:
+      state.outputDocument = editor.get.currentDocument
+
+    let self = self
+    proc run() {.async: (raises: []).} =
+      var exitCode = int.none
+      try:
+        exitCode = await runner(BuildRunRequest(name: config.name, command: command, file: file), control)
+      except CatchableError as e:
+        control.output("\n" & e.msg & "\n")
+      if state.runId == runId:
+        self.finishBuild(state, exitCode)
+        if state.status == Failed and exitCode.isNone:
+          control.output("\nThe build could not be run.\n")
+    asyncSpawn run()
+    self.markDirty()
+
+    if not self.ticking:
+      self.ticking = true
+      asyncSpawn self.tickWhileActive()
   proc runBuild(self: BuildsView, config: BuildConfig) =
+    if config.runner.len > 0:
+      if getBuildRunner(config.runner).getSome(runner):
+        self.runCustomBuild(config, runner)
+      else:
+        log lvlError, &"Failed to run build '{config.name}': unknown runner '{config.runner}'"
+      return
     let terminals = getServiceChecked(TerminalService)
     let layout = getServiceChecked(LayoutService)
     let configs = getServiceChecked(ConfigService)
@@ -230,7 +336,10 @@ when implModule:
     if shellArgs != nil and shellArgs.kind == JsonexNodeKind.JArray:
       for arg in shellArgs:
         args.add arg.getStr("")
-    args.add self.fullCommand(config)
+    let command = expandVariables(self.fullCommand(config), findCurrentDocument(), local = true).getOr:
+      log lvlError, &"Failed to run build '{config.name}': it needs a file, but no file is open"
+      return
+    args.add command
 
     self.updateTerminalStates()
 
@@ -250,6 +359,9 @@ when implModule:
 
     inc state.runId
     let runId = state.runId
+    state.control = nil
+    state.outputPath = ""
+    state.outputDocument = nil
     state.group = config.group
     state.exitCode = int.none
     state.duration = 0
@@ -294,7 +406,12 @@ when implModule:
   proc stopBuild(self: BuildsView, state: BuildState) =
     if not state.isActive:
       return
-    if state.status == Running and state.terminal != nil:
+    if state.control != nil:
+      log lvlInfo, &"Cancel build '{state.name}'"
+      state.control.cancelled = true
+      state.status = Stopping
+      self.finishBuild(state, int.none)
+    elif state.status == Running and state.terminal != nil:
       log lvlInfo, &"Interrupt build '{state.name}'"
       state.status = Stopping
       getServiceChecked(TerminalService).interrupt(state.terminal)
@@ -306,9 +423,12 @@ when implModule:
     self.markDirty()
 
   proc showTerminal(self: BuildsView, state: BuildState) =
+    let slot = if getBuildConfig(state.name).getSome(config): config.slot else: defaultSlot
+    if state.control != nil and state.outputPath.len > 0:
+      discard getServiceChecked(LayoutService).openFile(state.outputPath, slot = slot, focus = true)
+      return
     if state.terminal == nil:
       return
-    let slot = if getBuildConfig(state.name).getSome(config): config.slot else: defaultSlot
     getServiceChecked(LayoutService).showView(state.terminal, slot = slot, focus = true)
 
   proc buildsToggle(view: BuildsView) =
