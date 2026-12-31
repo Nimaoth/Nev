@@ -1,11 +1,12 @@
 import std/[strutils, options]
 import results
-import misc/[custom_logger]
+import log
 import wasmtime except ok
 
 {.push raises: [].}
 
-logCategory "plugins-nimony-env"
+let pluginLogChannel = newLogChannel("plugins", {LogColor, LogInMemory})
+logCategory("plugins-nimony-env", pluginLogChannel)
 
 # Plugins built with Nimony import `env.nim_write` and `env.nim_exit` for stdout/stderr and for ending the program.
 

@@ -22,9 +22,7 @@ proc logAddCategory(name: string): LogCategory
 proc logAddChannel(name: string, flags: set[LogChannelFlag]): LogChannel
 {.pop.}
 
-when defined(featMemChannels):
-  static:
-    echo "with feature featMemChannels"
+when implModule or defined(featMemChannels):
   import nimsumtree/[arc]
   import misc/channel
 
@@ -208,6 +206,9 @@ elif implModule:
       except OSError, IOError:
         channel.flags.excl LogFile
 
+    {.cast(gcsafe).}:
+      withLock(channelsLock):
+        channels.add channel
     logDrainThreadChannel.send(LogDrainThreadMessage(kind: AddChannel, channel: channel))
     return cast[LogChannel](channel)
 
@@ -306,8 +307,6 @@ elif implModule:
               categories[msg.id] = msg.name
             of AddChannel:
               localChannels.add msg.channel
-              withLock(channelsLock):
-                channels.add msg.channel
               logConsole(msg.channel, lvlInfo, "channel", msg.channel.name)
           else:
             break
@@ -319,7 +318,8 @@ elif implModule:
     {.gcsafe.}:
       withLock(channelsLock):
         for c in channels:
-          result.add (c.name, c.stdin, c.stdout)
+          if LogInMemory in c.flags:
+            result.add (c.name, c.stdin, c.stdout)
 
   proc init_module_log*() {.cdecl, exportc, dynlib.} =
     logDrainThread.createThread(threadMain, 0)
