@@ -11,6 +11,9 @@ else:
   static:
     echo "Compiling for unknown"
 
+when defined(appLinearBuild):
+  import all_imports
+
 import prof
 daGlobalTag(daMain)
 
