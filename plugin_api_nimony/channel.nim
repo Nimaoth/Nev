@@ -15,6 +15,7 @@ import
 type
   ChannelListenResponse* = enum
     Continue = "continue", Stop = "stop"
+  ChannelListener* = proc(data: uint32; closed: bool): ChannelListenResponse {.cdecl.}
   ## Represents the read end of a channel. All APIs are non-blocking.
   ReadChannel* = object
     handle*: int32
@@ -150,6 +151,9 @@ proc listen*(self: ReadChannel; fun: uint32; data: uint32): void {.nodestroy.} =
   arg1 = fun
   arg2 = data
   channelListenImported(arg0, arg1, arg2)
+
+proc listen*(self: ReadChannel; listener: ChannelListener; data: uint32): void =
+  listen(self, cast[uint32](listener), data)
 
 proc channelWaitReadImported(a0: int32; a1: uint64; a2: int32): bool {.
     importc: "nev:plugins/channel.[method]read-channel.wait-read".}
