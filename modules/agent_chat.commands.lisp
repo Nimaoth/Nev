@@ -1,4 +1,4 @@
 (
   (context agent-chat)
-  (command open agentChatOpen [] () "Open the agent session list")
+  (command open agentChatOpen [(slot string "")] () "Open the agent session list")
 )

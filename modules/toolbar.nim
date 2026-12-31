@@ -221,7 +221,7 @@ when implModule:
       iconSvg("M3 4 H12 M3 8 H9 M3 12 H7 M13 13 A4 4 0 1 0 13 21 A4 4 0 1 0 13 13 M16 16 L21 21"))
     self.addEntry("⇄", "Language Servers", "language-server-view.toggle", viewKind = "language-server-view", svg =
       iconSvg("M3 5 H10 V11 H3 Z M14 13 H21 V19 H14 Z M10 8 H17 V13 M14 16 H7 V11"))
-    self.addEntry("💬", "Agent Chat", "agent-chat.open", newGroup = true, svg =
+    self.addEntry("💬", "Agent Chat", "agent-chat.open \"#small-right\"", newGroup = true, svg =
       iconSvg("M3 3 H21 V17 H10 L5 21 V17 H3 Z M7 7 H17 M7 11 H14"))
     self.addEntry("🖳", "Platform Settings", "open-platform-settings", newGroup = true, svg =
       iconSvg("M2 3 H22 V17 H2 Z M8 21 H16 M12 17 V21"))

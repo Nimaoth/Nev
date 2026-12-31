@@ -10,7 +10,7 @@ proc agentChatOpenWrapper(args: string): string {.gcsafe.} =
   {.gcsafe.}:
     try:
       let args {.used.} = args.parseJsonexArgs()
-      agentChatOpen()
+      agentChatOpen(getArg[string](args.unnamed, args.named, 0, "slot", ""))
       return ""
     except CatchableError:
       return "Failed to execute command agent-chat.open: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()

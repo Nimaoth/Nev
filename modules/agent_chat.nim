@@ -175,7 +175,7 @@ type
 proc agentChatRegisterProvider(provider: AgentChatProvider): bool
 proc agentChatUnregisterProvider(instanceId: string): bool
 proc agentChatProviderChanged(provider: AgentChatProvider)
-proc agentChatOpen()
+proc agentChatOpen(slot: string)
 proc agentChatCreateSession(view: ChatHistoryView, providerId, location: string)
 {.pop.}
 
@@ -1290,7 +1290,7 @@ when implModule:
     self.openSession(view, AgentChatSessionRef(providerId: provider.instanceId,
       sessionId: session.id, title: session.title, location: session.location, context: session.context))
 
-  proc agentChatOpen() =
+  proc agentChatOpen(slot: string) =
     let service = getAgentChatService()
     if service == nil:
       log lvlError, "Agent chat service has not been initialized"
@@ -1300,7 +1300,7 @@ when implModule:
       service.defaultLocation = currentWorkspace.get.getWorkspacePath()
     let view = ChatHistoryView.new()
     service.setupChatView(view)
-    getServiceChecked(LayoutService).addView(view, focus = true)
+    getServiceChecked(LayoutService).addView(view, slot = slot, focus = true)
 
   include generated/agent_chat_commands
 

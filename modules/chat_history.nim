@@ -3864,16 +3864,18 @@ when implModule:
     result.saveStateImpl = proc(self: View): JsonNode =
       self.ChatHistoryView.chatHistorySaveState()
 
-  proc chatHistoryToggle() =
+  proc chatHistoryToggle(slot: string) =
     let layout = getServiceChecked(LayoutService)
     let view = getChatHistoryView()
     if layout.isViewVisible(view):
       layout.closeView(view, keepHidden = false, restoreHidden = false)
     else:
       let root = layout.rootLayout()
-      let slot = if root of Layout and "small-right" in root.Layout.slots:
+      let viewSlot = if slot != "":
+        slot
+      elif root of Layout and "small-right" in root.Layout.slots:
         "#small-right" else: ""
-      layout.addView(view, slot = slot, focus = true)
+      layout.addView(view, slot = viewSlot, focus = true)
 
   proc chatHistoryNewView() =
     let layout = getServiceChecked(LayoutService)
