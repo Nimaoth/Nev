@@ -180,6 +180,11 @@
             "settings": {}
         },
 
+        "ned": {
+            "languages": [],
+            "command": ["nedls"],
+        },
+
         "harper-ls": {
             "languages": ["markdown"],
             "command": ["harper-ls", "--stdio"],
