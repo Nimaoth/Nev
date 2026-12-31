@@ -48,13 +48,27 @@ jobs:
             deps
             nimcache
             emsdk
-          key: ${{ runner.os }}-wasm-nim-2.4.4-emsdk-4.0.10-${{ hashFiles('atlas.lock', 'tools/nev_build.nims') }}
+            nimony-wasm
+          key: ${{ runner.os }}-wasm-nim-2.4.4-zig-0.13.0-emsdk-4.0.10-${{ hashFiles('atlas.lock', 'tools/nev_build.nims', 'tools/nimony_wasm.py', 'tools/nimony_wasm/**') }}
 
       - name: Install dependency tooling
         working-directory: ${{ runner.temp }}
         run: |
           nimble install https://github.com/nim-lang/atlas@#b2b0b20feac205c75e5b6eff98a8dd8f0303ab64 -y
           echo "$HOME/.nimble/bin" >> "$GITHUB_PATH"
+
+      - name: Install Zig
+        if: steps.cache-wasm.outputs.cache-hit != 'true'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - name: Build Nimony WASM toolchain
+        if: steps.cache-wasm.outputs.cache-hit != 'true'
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/nim-lang/nimony "$RUNNER_TEMP/nimony"
+          git -C "$RUNNER_TEMP/nimony" checkout --detach "$(awk 'NR == 1 { print $1 }' tools/nimony_wasm/nimony.pin)"
+          python tools/nimony_wasm.py --src "$RUNNER_TEMP/nimony"
 
       # - name: Restore project dependencies
       #   run: |
@@ -90,6 +104,7 @@ jobs:
           mkdir -p build/pages
           cp build/index.html build/nev.js build/nev.wasm \
             build/coi-serviceworker.js build/coi-serviceworker.LICENSE build/pages/
+          cp -R build/nimony build/pages/nimony
           cp LICENSE build/pages/
           cp -R LICENSES build/pages/
 
