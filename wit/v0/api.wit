@@ -659,3 +659,12 @@ world plugin {
 
   export guest;
 }
+
+/// Smallest world, used to bring up the Nimony plugin API
+world plugin-minimal {
+  use types.{cursor, selection};
+
+  import core;
+
+  export guest;
+}

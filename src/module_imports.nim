@@ -76,6 +76,8 @@ when not defined(useDynlib):
   import "../modules/setting_renderers.nim"
   import "../modules/settings_editor.nim"
   import "../modules/image.nim"
+  import "../modules/build_runner.nim"
+  import "../modules/nimony_wasm/nimony_wasm.nim"
   import "../modules/terminal_platform/terminal_platform.nim"
   import "../modules/command_server.nim"
   import "../modules/completion.nim"
@@ -174,6 +176,8 @@ proc initModules*() =
   when declared(init_module_setting_renderers): init_module_setting_renderers()
   when declared(init_module_settings_editor): init_module_settings_editor()
   when declared(init_module_image): init_module_image()
+  when declared(init_module_build_runner): init_module_build_runner()
+  when declared(init_module_nimony_wasm): init_module_nimony_wasm()
   when declared(init_module_terminal_platform): init_module_terminal_platform()
   when declared(init_module_command_server): init_module_command_server()
   when declared(init_module_completion): init_module_completion()
@@ -222,6 +226,8 @@ proc shutdownModules*() =
   when declared(shutdown_module_completion): shutdown_module_completion()
   when declared(shutdown_module_command_server): shutdown_module_command_server()
   when declared(shutdown_module_terminal_platform): shutdown_module_terminal_platform()
+  when declared(shutdown_module_nimony_wasm): shutdown_module_nimony_wasm()
+  when declared(shutdown_module_build_runner): shutdown_module_build_runner()
   when declared(shutdown_module_image): shutdown_module_image()
   when declared(shutdown_module_settings_editor): shutdown_module_settings_editor()
   when declared(shutdown_module_setting_renderers): shutdown_module_setting_renderers()
@@ -370,6 +376,8 @@ proc loadModulesDynamically*(loadModule: proc(name: string) {.raises: [].}) =
   loadModule("setting_renderers")
   loadModule("settings_editor")
   loadModule("image")
+  loadModule("build_runner")
+  loadModule("nimony_wasm")
   loadModule("terminal_platform")
   loadModule("command_server")
   loadModule("completion")

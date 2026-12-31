@@ -12,7 +12,7 @@ import plugin_service, document_editor, vfs, vfs_service, misc/channel, register
 import terminal/terminal
 import document, decoration_component, command_component, text_editor_component, text_component
 import snippet_component, move_component, config_component, search_component
-import wasmtime, wit_host_module, plugin_api_base, wasi, plugin_thread_pool
+import wasmtime, wit_host_module, plugin_api_base, wasi, plugin_thread_pool, nimony_env
 import lisp
 import vmath
 from nuigi import UiBuilder, UiImageId, UiNodeText, UiRenderCommand,
@@ -272,6 +272,11 @@ method init*(self: PluginApi, services: Services, engine: ptr WasmEngineT) =
     log lvlError, "Failed to define component: " & err.msg
     return
 
+  for linker in [self.linkerWasiNone, self.linkerWasiReduced, self.linkerWasiFull]:
+    linker.defineNimonyEnv().okOr(err):
+      log lvlError, "Failed to define nimony env: " & err.msg
+      return
+
   var instanceData = Arc[InstanceDataImpl].new()
   instanceData.getMut.isMainThread = true
   instanceData.getMut.store = self.engine.newStore(instanceData.get.addr, nil)
@@ -349,6 +354,12 @@ method createModule*(self: PluginApi, module: ptr ModuleT, plugin: Plugin, state
 
   let instance = WasmModuleInstanceImpl(instance: instanceData)
   self.instances.add(instance)
+
+  let startError = runNimonyStart(instanceData.get.instance, ctx)
+  if startError.len > 0:
+    log lvlError, "Failed to run _start: " & startError
+    self.instances.removeShift(instance)
+    return
 
   instanceData.get.funcs.initPlugin().okOr(err):
     log lvlError, "Failed to call init-plugin: " & err.msg

@@ -99,6 +99,34 @@ def prepare_sources(src, allow_unpinned):
         'MaxMemBytes = high(int32)',
         'wasm32 memory limit',
     )
+    # A host import named `namespace:package/interface.name` (the Nev plugin ABI) is imported from the
+    # module `namespace:package/interface` instead of `env`.
+    wasmrender = SOURCE / 'src/web/wasmrender.nim'
+    replace_once(
+        wasmrender,
+        'proc renderWasm*(tree: var TokenBuf; m: WebModule; stackBytes: int;',
+        'proc splitHostImport(name: string): (string, string) =\n'
+        '  var dot = -1\n'
+        '  for i, c in name:\n'
+        "    if c == '.':\n"
+        '      dot = i\n'
+        '      break\n'
+        '  if dot > 0 and \':\' in name.substr(0, dot - 1):\n'
+        '    result = (name.substr(0, dot - 1), name.substr(dot + 1))\n'
+        '  else:\n'
+        '    result = ("env", name)\n\n'
+        'proc renderWasm*(tree: var TokenBuf; m: WebModule; stackBytes: int;',
+        'host import module split',
+    )
+    replace_once(
+        wasmrender,
+        '    r.funcIdx[id imp.name] = r.wm.addImportFunc("env", imp.name,\n'
+        '                                                r.wm.addFuncType(ps, rs))',
+        '    let (impModule, impName) = splitHostImport(imp.name)\n'
+        '    r.funcIdx[id imp.name] = r.wm.addImportFunc(impModule, impName,\n'
+        '                                                r.wm.addFuncType(ps, rs))',
+        'host import module split',
+    )
     return commit, expected
 
 
@@ -237,10 +265,13 @@ def main():
     parser.add_argument('--src', default=os.environ.get('NIMONY_SRC', 'C:/dev/nimony'))
     parser.add_argument('--allow-unpinned', action='store_true')
     parser.add_argument('--skip-wasm', action='store_true')
+    parser.add_argument('--native-only', action='store_true', help='stop after building the patched native tools')
     args = parser.parse_args()
 
     commit, expected = prepare_sources(args.src, args.allow_unpinned)
     build_native()
+    if args.native_only:
+        return
     OUT.mkdir(exist_ok=True)
     stdlib = OUT / 'stdlib.pack'
     version, count = prepare_library(stdlib)
