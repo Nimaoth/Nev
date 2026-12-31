@@ -6,8 +6,8 @@ import commands, results
 export commands, results
 import settings, session, registers
 export settings, session, registers
-import vfs, events, editor, text_document, text_editor, render, channel
-export vfs, events, editor, text_document, text_editor, render, channel
+import vfs, events, editor, text_document, text_editor, render, channel, process
+export vfs, events, editor, text_document, text_editor, render, channel, process
 
 # Nimony only exports procs of the main module, so the plugin includes this api and the exports in the runtime.
 include wit_runtime_exports
@@ -27,7 +27,7 @@ proc handleCommand(fun: uint32; data: uint32; arguments: WitString): WitString =
   let fun = cast[proc(data: uint32, args: WitString): WitString {.cdecl.}](fun)
   let response = fun(data, arguments)
   # Commands return without exiting the plugin, so flush buffered stdout here.
-  flushFile(stdout)
+  syncio.flushFile(syncio.stdout)
   return response
 
 proc defineCommand*(
