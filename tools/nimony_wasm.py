@@ -29,7 +29,7 @@ OUT = ROOT / 'nimony-wasm'
 EXE = '.exe' if os.name == 'nt' else ''
 TOOLS = ['nifler/webparse', 'nimony/nimsem', 'lengc/shoggoth/shoggoth', 'jorogumo/jorogumo', 'lengc/lengc']
 NATIVE_TOOLS = ['nifmake/nifmake', 'nimony/nimony', 'nifler/nifler', 'nimony/nimsem', 'lengc/shoggoth/shoggoth', 'jorogumo/jorogumo']
-IMPORTS = 'syncio, strutils, math, algorithm, options, tables, sequtils, sets'
+IMPORTS = 'syncio, strutils, math, algorithm, options, tables, sequtils, sets, unicode'
 MAX_MEMORY = 1 << 30
 
 
@@ -266,33 +266,35 @@ def main():
     parser.add_argument('--allow-unpinned', action='store_true')
     parser.add_argument('--skip-wasm', action='store_true')
     parser.add_argument('--native-only', action='store_true', help='stop after building the patched native tools')
+    parser.add_argument('--out', type=Path, default=OUT, help='output directory for the WASM toolchain')
     args = parser.parse_args()
 
     commit, expected = prepare_sources(args.src, args.allow_unpinned)
     build_native()
     if args.native_only:
         return
-    OUT.mkdir(exist_ok=True)
-    stdlib = OUT / 'stdlib.pack'
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    stdlib = out / 'stdlib.pack'
     version, count = prepare_library(stdlib)
     if version != expected and not args.allow_unpinned:
         raise SystemExit(f'Nimony reports {version}, pin says {expected}')
     prepare_bridge()
-    shutil.copy(SOURCE / 'license.txt', OUT / 'license.txt')
+    shutil.copy(SOURCE / 'license.txt', out / 'license.txt')
     files = [stdlib.name]
     cc = None if args.skip_wasm else zig_wrapper()
     if not args.skip_wasm:
         for tool in TOOLS:
             name = Path(tool).name + '.wasm'
-            compile_wasm(tool, OUT / name, cc)
+            compile_wasm(tool, out / name, cc)
             files.append(name)
     manifest = {
         'commit': commit,
         'version': version,
         'stdlibEntries': count,
-        'files': {n: {'size': (OUT / n).stat().st_size, 'sha256': sha256(OUT / n)} for n in files},
+        'files': {n: {'size': (out / n).stat().st_size, 'sha256': sha256(out / n)} for n in files},
     }
-    (OUT / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
     print(json.dumps(manifest, indent=2))
 
 

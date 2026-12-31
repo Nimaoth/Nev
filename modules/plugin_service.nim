@@ -92,6 +92,7 @@ proc pluginsLoadPlugins(self: PluginService)
 proc pluginsUnloadPlugin(self: PluginService, path: string) {.async.}
 proc pluginsLoadPlugin(self: PluginService, path: string) {.async.}
 proc pluginsReloadPlugin(self: PluginService, path: string) {.async.}
+proc pluginsLoadBuiltPlugin(self: PluginService, wasmPath: string): Future[string] {.async: (raises: []).}
 {.pop.}
 
 proc addPluginSystem*(self: PluginService, pluginSystem: PluginSystem) = pluginsAddPluginSystem(self, pluginSystem)
@@ -99,6 +100,9 @@ proc loadPlugins*(self: PluginService) = pluginsLoadPlugins(self)
 proc unloadPlugin*(self: PluginService, path: string) {.async.} = await pluginsUnloadPlugin(self, path)
 proc loadPlugin*(self: PluginService, path: string) {.async.} = await pluginsLoadPlugin(self, path)
 proc reloadPlugin*(self: PluginService, path: string) {.async.} = await pluginsReloadPlugin(self, path)
+proc loadBuiltPlugin*(self: PluginService, wasmPath: string): Future[string] {.async: (raises: []).} =
+  ## Returns an error message, or an empty string on success.
+  return await pluginsLoadBuiltPlugin(self, wasmPath)
 
 proc deinit*(self: PluginSystem) =
   if self.deinitImpl != nil:
@@ -213,7 +217,7 @@ when implModule:
           inc num
       stats.set("Loaded Plugins", num)
 
-  proc loadPlugin*(self: PluginServiceImpl, plugin: Plugin, state: seq[uint8] = @[]) {.async.} =
+  proc loadPlugin*(self: PluginServiceImpl, plugin: Plugin, state: seq[uint8] = @[]) {.async: (raises: []).} =
     if plugin.state notin {PluginState.Unloaded, PluginState.Failed}:
       return
 
@@ -236,7 +240,7 @@ when implModule:
     plugin.state = Failed
     log lvlWarn, &"Plugin {plugin.desc} could not be loaded."
 
-  proc unloadPlugin*(self: PluginServiceImpl, plugin: Plugin) {.async.} =
+  proc unloadPlugin*(self: PluginServiceImpl, plugin: Plugin) {.async: (raises: []).} =
     if plugin.state != PluginState.Loaded:
       return
 
@@ -258,7 +262,7 @@ when implModule:
 
     plugin.state = PluginState.Unloaded
 
-  proc reloadPlugin*(self: PluginServiceImpl, plugin: Plugin) {.async.} =
+  proc reloadPlugin*(self: PluginServiceImpl, plugin: Plugin) {.async: (raises: []).} =
     if plugin.state == PluginState.Disabled:
       return
 
@@ -343,7 +347,7 @@ when implModule:
         ), override = true)
         plugin.registeredLoadCommands[name] = id
 
-  proc createPlugin(self: PluginServiceImpl, manifest: sink PluginManifest) =
+  proc createPlugin(self: PluginServiceImpl, manifest: sink PluginManifest, autoLoad = true) =
     log lvlInfo, &"Register plugin {manifest}"
     if self.idToPlugin.contains(manifest.id):
       log lvlWarn, &"Failed to register plugin manifest\n{manifest}\nPlugin with same id already exists:\n{self.idToPlugin[manifest.id].manifest}"
@@ -372,7 +376,7 @@ when implModule:
       if key == "" or key == "permissions" or key.startsWith("permissions"):
         self.updatePermissions(plugin)
 
-    if self.autoLoadPlugins and plugin.manifest.autoLoad:
+    if autoLoad and self.autoLoadPlugins and plugin.manifest.autoLoad:
       asyncSpawn self.loadPlugin(plugin)
 
   proc addManifestFromFile(self: PluginServiceImpl, pluginFolder: PluginDirectory, file: string) {.async.} =
@@ -409,6 +413,66 @@ when implModule:
     if self.pathToPlugin.contains(path):
       return self.pathToPlugin[path].some
     return Plugin.none
+
+  proc sameFile(self: PluginServiceImpl, a, b: string): bool =
+    if a.len == 0 or b.len == 0:
+      return false
+    let (aVfs, aPath) = self.vfs.getVFS(a)
+    let (bVfs, bPath) = self.vfs.getVFS(b)
+    return aVfs == bVfs and aPath.normalizePathUnix == bPath.normalizePathUnix
+
+  proc pluginsLoadBuiltPlugin(self: PluginService, wasmPath: string): Future[string] {.async: (raises: []).} =
+    let self = self.PluginServiceImpl
+    let folder = wasmPath.parentDirectory
+    let manifestPath = folder // "manifest.json"
+    var plugin: Plugin
+    for existing in self.plugins:
+      if self.sameFile(existing.manifest.wasm, wasmPath) or self.sameFile(existing.manifest.path, folder):
+        plugin = existing
+        break
+
+    if plugin == nil:
+      var manifest: PluginManifest
+      if (await self.vfs.getFileKind(manifestPath)) == FileKind.File.some:
+        try:
+          let text = await self.vfs.read(manifestPath)
+          manifest = text.parseJson().jsonTo(PluginManifest, Joptions(allowExtraKeys: true, allowMissingKeys: true))
+        except CatchableError as e:
+          return &"Failed to read plugin manifest '{manifestPath}': {e.msg}"
+        manifest.path = folder
+        manifest.id = folder.splitPath.tail
+        if manifest.wasm.len > 0:
+          manifest.wasm = folder // manifest.wasm
+        if not self.sameFile(manifest.wasm, wasmPath):
+          return &"Plugin manifest '{manifestPath}' does not point to '{wasmPath}'."
+      else:
+        var name = wasmPath.splitPath.tail
+        name.removeSuffix(".m.wasm")
+        manifest = PluginManifest(name: name, id: name, path: wasmPath, wasm: wasmPath,
+          permissions: newJObject())
+
+      # A watcher may have registered the plugin while the manifest was being read.
+      for existing in self.plugins:
+        if self.sameFile(existing.manifest.wasm, wasmPath) or self.sameFile(existing.manifest.path, folder):
+          plugin = existing
+          break
+      if plugin == nil:
+        if self.idToPlugin.contains(manifest.id):
+          return &"Plugin id '{manifest.id}' is already registered for another path."
+        let id = manifest.id
+        self.createPlugin(manifest, autoLoad = false)
+        plugin = self.idToPlugin[id]
+
+    if not self.sameFile(plugin.manifest.wasm, wasmPath):
+      return &"Registered plugin {plugin.desc} does not point to '{wasmPath}'."
+    if plugin.state == PluginState.Loading:
+      return &"Plugin {plugin.desc} is already loading."
+    if plugin.state == PluginState.Disabled:
+      return &"Plugin {plugin.desc} is disabled."
+    await self.reloadPlugin(plugin)
+    if plugin.state != PluginState.Loaded:
+      return &"Failed to load plugin {plugin.desc}; see the log for details."
+    return ""
 
   proc handleVFSEvents(self: PluginServiceImpl) {.async.} =
     boolLock(self.isHandlingVFSEvents)

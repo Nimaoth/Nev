@@ -53,10 +53,16 @@ proc nimonyVersion*(): Future[NimonyResult[string]] {.async: (raises: []).} =
   return ok(reply.get.json["version"].getStr())
 
 proc nimonyCompile*(files: seq[NimonyFile]): Future[NimonyResult[NimonyCompileResult]] {.async: (raises: []).} =
+  return await nimonyCompileWithOptions(files, NimonyCompileOptions())
+
+proc nimonyCompileWithOptions*(files: seq[NimonyFile], options: NimonyCompileOptions): Future[NimonyResult[NimonyCompileResult]] {.async: (raises: []).} =
   var table = newJObject()
   for file in files:
     table[file.path] = %file.content
-  let reply = await request(1, $(%*{"files": table}))
+  let main = if options.mainPath.len > 0: options.mainPath else: "main.nim"
+  let reply = await request(1, $(%*{"files": table, "options": {
+    "main": main, "paths": options.searchPaths, "hostImports": options.hostImports
+  }}))
   if reply.isErr:
     return err(reply.error)
   return ok(NimonyCompileResult(wasm: reply.get.wasm, diagnostics: reply.get.json["diagnostics"].getStr()))

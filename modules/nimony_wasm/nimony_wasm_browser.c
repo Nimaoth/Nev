@@ -36,7 +36,7 @@ EM_JS(void, nev_nimony_start, (int id, int kind, const char *json, const unsigne
       try {
         if (kind === 0) finish({ version: (await client.nimonyVersion()).version });
         else if (kind === 1) {
-          const result = await client.nimonyCompile(request.files);
+          const result = await client.nimonyCompile(request.files, undefined, request.options);
           finish({ ok: !!result.wasm, diagnostics: result.diagnostics ?? '' }, result.wasm);
         } else finish(await client.nimonyRun(input));
       } catch (e) {

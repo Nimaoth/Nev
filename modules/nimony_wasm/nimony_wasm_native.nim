@@ -156,7 +156,9 @@ proc runTool(self: Toolchain, dir, tool: string, args: seq[string]): ToolStep {.
     except CatchableError:
       discard
 
-proc compileNative(files: seq[NimonyFile]): NimonyResult[NimonyCompileResult] {.gcsafe, raises: [].} =
+proc compileNative(input: tuple[files: seq[NimonyFile], options: NimonyCompileOptions]): NimonyResult[NimonyCompileResult] {.gcsafe, raises: [].} =
+  let (files, options) = input
+  let mainPath = normalizeProjectPath(if options.mainPath.len > 0: options.mainPath else: "main.nim")
   let tc = try:
     getToolchain()
   except CatchableError as e:
@@ -195,11 +197,11 @@ proc compileNative(files: seq[NimonyFile]): NimonyResult[NimonyCompileResult] {.
   var ids: seq[tuple[path, id: string]]
   let paths = files.mapIt(normalizeProjectPath(it.path)).sorted
   for i, path in paths:
-    ids.add (path, if path == "/main.nim": mainId else: "web_" & $i)
-  if ids.allIt(it.path != "/main.nim"):
-    return ok(NimonyCompileResult(diagnostics: "Error: the project needs a main.nim"))
+    ids.add (path, if path == mainPath: mainId else: "web_" & $i)
+  if ids.allIt(it.path != mainPath):
+    return ok(NimonyCompileResult(diagnostics: "Error: the project needs " & mainPath))
 
-  let multiple = files.len > 1
+  let multiple = files.len > 1 or mainPath != "/main.nim"
   if multiple:
     var table = newJObject()
     for (path, id) in ids:
@@ -210,12 +212,14 @@ proc compileNative(files: seq[NimonyFile]): NimonyResult[NimonyCompileResult] {.
       return err(e)
 
   let flags = "--flags:br"
-  let check = @["--base:.", "--cpu:wasm32", "--os:standalone", "--bits:32", "--define:nimNativeAlloc",
+  var check = @["--base:.", "--cpu:wasm32", "--os:standalone", "--bits:32", "--define:nimNativeAlloc",
     flags, "--nimcache:.", "--stdcachedir:/std", "--path:/"]
+  for path in options.searchPaths:
+    check.add "--path:" & normalizeProjectPath(path)
 
   type Pending = tuple[id, path: string, isInclude: bool]
   var plan: seq[string]
-  var stack: seq[Pending] = @[(mainId, "/main.nim", false)]
+  var stack: seq[Pending] = @[(mainId, mainPath, false)]
   while stack.len > 0:
     let module = stack[^1]
     let parsed = module.id & ".p.nif"
@@ -262,7 +266,9 @@ proc compileNative(files: seq[NimonyFile]): NimonyResult[NimonyCompileResult] {.
   let libs = tc.stdlib.mapIt(it.name).filterIt(it.endsWith(".x.nif")).mapIt(it[1..^1])
   if step("shoggoth", @["d", "--bits:32", "--cpu:le", "--outdir:out", "out/" & mainId & ".x.nif"] & lowered & libs) != 0:
     fail()
-  if step("jorogumo", @["w", "--plat:standalone", "--plat:wasm32", "-o:main.wasm", "out/" & mainId & ".c.nif"]) != 0:
+  if step("jorogumo", @["w", "--plat:standalone", "--plat:wasm32"] &
+      (if options.hostImports: @["--host-imports"] else: @[]) &
+      @["-o:main.wasm", "out/" & mainId & ".c.nif"]) != 0:
     fail()
 
   try:
@@ -356,8 +362,11 @@ proc nimonyVersion*(): Future[NimonyResult[string]] {.async: (raises: []).} =
     return err(e)
 
 proc nimonyCompile*(files: seq[NimonyFile]): Future[NimonyResult[NimonyCompileResult]] {.async: (raises: []).} =
+  return await nimonyCompileWithOptions(files, NimonyCompileOptions())
+
+proc nimonyCompileWithOptions*(files: seq[NimonyFile], options: NimonyCompileOptions): Future[NimonyResult[NimonyCompileResult]] {.async: (raises: []).} =
   try:
-    return await spawnAsync(compileNative, files)
+    return await spawnAsync(compileNative, (files, options))
   except CatchableError as e:
     return err(e)
 

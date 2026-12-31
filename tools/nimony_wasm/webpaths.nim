@@ -29,7 +29,7 @@ proc resolveFile*(paths: openArray[string]; origin, toResolve: string;
   let file = toResolve.addFileExt(".nim")
   if not file.endsWith(".nim") or '\0' in file: return ""
   let project = os.getCurrentDir()
-  let packages = project.parentDir / "packages" & "/"
+  let packages = slashed(project) & "packages/"
   let lib = stdlibDir()
   let source = normalizedPath(absolutePath(origin))
 

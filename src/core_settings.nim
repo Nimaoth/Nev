@@ -34,6 +34,12 @@ proc getCommandServerRegistryEnabled*(s: ConfigStore, def = bool.default): bool 
 proc setCommandServerRegistryEnabled*(s: ConfigStore, value: bool) =
   s.set("command-server.registry.enabled", value)
 
+# NimonyWasmSettings - nimony-wasm
+proc getNimonyWasmPluginApiRoot*(s: ConfigStore, def = string.default): string =
+  s.get("nimony-wasm.plugin-api-root", def)
+proc setNimonyWasmPluginApiRoot*(s: ConfigStore, value: string) =
+  s.set("nimony-wasm.plugin-api-root", value)
+
 # BackgroundSettings - ui.background
 proc getUiBackgroundTransparent*(s: ConfigStore, def = bool.default): bool =
   s.get("ui.background.transparent", def)

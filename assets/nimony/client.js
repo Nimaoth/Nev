@@ -17,5 +17,5 @@ export function nimonyJob(request, base = new URL('.', import.meta.url).href) {
 
 export const nimonyVersion = (base) => nimonyJob({ type: 'version' }, base);
 // files: { "main.nim": "...", "util.nim": "..." } -> { wasm: Uint8Array } or { diagnostics }
-export const nimonyCompile = (files, base) => nimonyJob({ type: 'compile', files }, base);
+export const nimonyCompile = (files, base, options) => nimonyJob({ type: 'compile', files, options }, base);
 export const nimonyRun = (wasm, base) => nimonyJob({ type: 'run', wasm }, base);

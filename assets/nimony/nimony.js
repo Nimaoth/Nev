@@ -87,20 +87,20 @@ function normalizePath(path) {
   return '/' + parts.join('/');
 }
 
-// Compiles a project to a wasm module. `files` maps project paths ("main.nim", "util/x.nim")
-// to text or bytes. Returns { wasm } or { diagnostics }.
-export async function compile(toolchain, files) {
+// `files` maps virtual paths to text or bytes. Returns { wasm } or { diagnostics }.
+export async function compile(toolchain, files, { main = 'main.nim', paths = [], hostImports = false } = {}) {
   const fs = new MemoryFs();
   for (const [name, data] of await toolchain.stdlib()) fs.writeFile(name, data);
   fs.mkdirp('out');
 
   const sources = new Map();
   for (const [name, data] of Object.entries(files)) sources.set(normalizePath(name), data);
-  if (!sources.has('/main.nim')) return { diagnostics: 'Error: the project needs a main.nim' };
+  const mainPath = normalizePath(main);
+  if (!sources.has(mainPath)) return { diagnostics: `Error: the project needs ${main}` };
   for (const [path, data] of sources) fs.writeFile(path.slice(1), data);
 
-  const multiple = sources.size > 1;
-  const ids = new Map([...sources.keys()].sort().map((p, i) => [p, p === '/main.nim' ? MAIN_ID : `web_${i}`]));
+  const multiple = sources.size > 1 || mainPath !== '/main.nim';
+  const ids = new Map([...sources.keys()].sort().map((p, i) => [p, p === mainPath ? MAIN_ID : `web_${i}`]));
   if (multiple) fs.writeFile('modules.json', JSON.stringify(Object.fromEntries(ids)));
 
   const diagnostics = [];
@@ -113,9 +113,9 @@ export async function compile(toolchain, files) {
 
   const flags = '--flags:br';
   const check = ['--base:.', '--cpu:wasm32', '--os:standalone', '--bits:32', '--define:nimNativeAlloc',
-    flags, '--nimcache:.', '--stdcachedir:/std', '--path:/'];
+    flags, '--nimcache:.', '--stdcachedir:/std', '--path:/', ...paths.map((path) => `--path:${normalizePath(path)}`)];
   const plan = [];
-  const stack = [{ id: MAIN_ID, path: '/main.nim', include: false }];
+  const stack = [{ id: MAIN_ID, path: mainPath, include: false }];
   while (stack.length) {
     const mod = stack[stack.length - 1];
     const parsed = `${mod.id}.p.nif`;
@@ -155,7 +155,8 @@ export async function compile(toolchain, files) {
   const lowered = plan.filter((id) => id !== MAIN_ID).map((id) => `out/${id}.x.nif`);
   const libs = (await toolchain.stdlib()).map(([name]) => name).filter((n) => n.endsWith('.x.nif')).map((n) => n.slice(1));
   if ((await step('shoggoth', ['d', '--bits:32', '--cpu:le', '--outdir:out', entry, ...lowered, ...libs])) !== 0) return failure();
-  const linked = await step('jorogumo', ['w', '--plat:standalone', '--plat:wasm32', '-o:main.wasm', `out/${MAIN_ID}.c.nif`]);
+  const linked = await step('jorogumo', ['w', '--plat:standalone', '--plat:wasm32',
+    ...(hostImports ? ['--host-imports'] : []), '-o:main.wasm', `out/${MAIN_ID}.c.nif`]);
   if (linked !== 0) return failure();
   return { wasm: fs.readFile('main.wasm').slice(), diagnostics: diagnostics.join('\n') };
 }

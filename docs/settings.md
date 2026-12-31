@@ -53,6 +53,7 @@ This file documents most settings. Some settings are not documented yet. You mig
 | `formatter.on-save` | bool | false | If true run the formatter when saving. |
 | `formatter.type` | string | "" | What type of formatter to use. Leave empty for the default formatter which uses 'formatter.command' |
 | `lsp-merge.timeout` | int | 10000 | Timeout for LSP requests in milliseconds |
+| `nimony-wasm.plugin-api-root` | string | "" | VFS path to the Nev source directory containing plugin_api_nimony and deps/nimwasmtime. Defaults to an ancestor of the plugin file or app://. |
 | `plugins.command-load-behaviour` | "dont-run", "async-run", "wait-and-run", "async-or-wait" | "async-or-wait" | Defines if and how to run commands which trigger a plugin to load. 'dont-run': Don't run the command after the plugin is loaded. You have to manually run the command again. 'async-run': Asynchronously load the plugin and run the command afterwards. If the command returns something              then the return value will not be available if the command is e.g. called from a plugin. 'wait-and-run': Synchronously load the plugin and run the command afterwards. Return values work fine, but the editor                 will freeze while loading the plugin. 'async-or-wait': Use 'async-run' behaviour for commands with no return value and 'wait-and-run' for commands with return values. |
 | `plugins.watch-plugin-directories` | bool | true | Whether to watch the plugin directories for changes and load new plugins |
 | `selector.base-mode` | string | "popup.selector" |  |

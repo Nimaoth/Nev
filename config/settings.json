@@ -1134,5 +1134,12 @@
             "runner": "nimony-wasm",
             "command": "${file}",
         },
+        "nimony-plugin-current-file": {
+            "description": "Build current Nim plugin (Nimony WASM)",
+            "kind": "build",
+            "category": "Nim",
+            "runner": "nimony-wasm-plugin",
+            "command": "${file}",
+        },
     },
 }

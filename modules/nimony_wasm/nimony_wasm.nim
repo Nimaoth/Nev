@@ -1,4 +1,4 @@
-#use wasm_engine build_runner vfs_service
+#use wasm_engine build_runner vfs_service plugin_service
 
 import std/[json, strutils, tables, algorithm, sequtils, options]
 import misc/[custom_async, util]
@@ -15,6 +15,11 @@ type
   NimonyFile* = object
     path*: string ## Relative to the project root, e.g. "main.nim" or "util/strings.nim".
     content*: string
+
+  NimonyCompileOptions* = object
+    mainPath*: string ## Empty selects main.nim.
+    searchPaths*: seq[string]
+    hostImports*: bool
 
   NimonyCompileResult* = object
     wasm*: seq[byte] ## Empty if compilation failed.
@@ -35,6 +40,7 @@ proc succeeded*(self: NimonyCompileResult): bool = self.wasm.len > 0
 proc nimonySetToolchainDir*(dir: string) {.modrtl, gcsafe, raises: [].}
 proc nimonyVersion*(): Future[NimonyResult[string]] {.modrtl, async: (raises: []), gcsafe.}
 proc nimonyCompile*(files: seq[NimonyFile]): Future[NimonyResult[NimonyCompileResult]] {.modrtl, async: (raises: []), gcsafe.}
+proc nimonyCompileWithOptions*(files: seq[NimonyFile], options: NimonyCompileOptions): Future[NimonyResult[NimonyCompileResult]] {.modrtl, async: (raises: []), gcsafe.}
 proc nimonyRun*(wasm: seq[byte]): Future[NimonyResult[NimonyRunResult]] {.modrtl, async: (raises: []), gcsafe.}
 
 # Implementation

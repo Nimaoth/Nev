@@ -8,7 +8,7 @@ self.onmessage = async ({ data }) => {
     if (data.type === 'version') {
       self.postMessage({ type: 'version', ...(await toolchainInfo(base)) });
     } else if (data.type === 'compile') {
-      const result = await compile(await loadToolchain(base), data.files);
+      const result = await compile(await loadToolchain(base), data.files, data.options);
       self.postMessage({ type: 'compile', ...result }, result.wasm ? [result.wasm.buffer] : []);
     } else if (data.type === 'run') {
       self.postMessage({ type: 'run', ...(await execute(data.wasm)) });

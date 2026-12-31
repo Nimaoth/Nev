@@ -25,6 +25,10 @@
     (setting enabled "bool" false
       "Publish this command server in the per-user instance registry. Requires a restart."))
 
+  (group NimonyWasmSettings "nimony-wasm"
+    (setting plugin-api-root "string" ""
+      "VFS path to the Nev source directory containing plugin_api_nimony and deps/nimwasmtime. Defaults to an ancestor of the plugin file or app://."))
+
   (group BackgroundSettings "ui.background"
     (setting transparent "bool" false
       "If true the background is transparent.")
