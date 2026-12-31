@@ -284,7 +284,8 @@ proc updateWidgetTreeNui*(self: App, nui: var UiBuilder, frameIndex: int) {.rais
                 if statusLine.getRendererNui(s.getStr).getSome(rendererNui):
                   rendererNui(nui)
                 else:
-                  discard nui.fit().textStyleIndex(int(UiStyleIndexDefaultText)).text("[unknown renderer " & s.getStr & "]")
+                  nui.node:
+                    discard nui.fit().textStyleIndex(int(UiStyleIndexDefaultText)).text("[unknown renderer " & s.getStr & "]")
             else:
               discard
 
