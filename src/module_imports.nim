@@ -19,39 +19,40 @@ when not defined(useDynlib):
   import "../modules/input_handler/input_handler.nim"
   import "../modules/copilot_usage.nim"
   import "../modules/finder.nim"
-  import "../modules/workspace.nim"
-  import "../modules/vcs_libgit2/vcs_libgit2.nim"
   import "../modules/wasm_engine.nim"
   import "../modules/treesitter/treesitter.nim"
-  import "../modules/text_component.nim"
-  import "../modules/language_server_list.nim"
-  import "../modules/language_server_component.nim"
-  import "../modules/language_component.nim"
-  import "../modules/language_server_document_completion.nim"
   import "../modules/move_database.nim"
   import "../modules/move_component.nim"
+  import "../modules/text_component.nim"
   import "../modules/text_editor_component.nim"
   import "../modules/open_editor_previewer.nim"
+  import "../modules/workspace.nim"
   import "../modules/layout/layout.nim"
   import "../modules/command_component.nim"
-  import "../modules/undo_tree.nim"
-  import "../modules/hover_component.nim"
   import "../modules/file_previewer.nim"
+  import "../modules/language_component.nim"
   import "../modules/data_previewer.nim"
   import "../modules/decoration_component.nim"
+  import "../modules/language_server_list.nim"
+  import "../modules/language_server_component.nim"
   import "../modules/language_server_command_line.nim"
   import "../modules/register.nim"
   import "../modules/command_line.nim"
   import "../modules/search_component.nim"
   import "../modules/selector_popup/selector_popup.nim"
   import "../modules/treesitter_component.nim"
+  import "../modules/workspace_edit.nim"
+  import "../modules/toast.nim"
+  import "../modules/language_server_lsp/language_server_lsp.nim"
+  import "../modules/language_server_view.nim"
+  import "../modules/vcs_libgit2/vcs_libgit2.nim"
+  import "../modules/language_server_document_completion.nim"
+  import "../modules/undo_tree.nim"
+  import "../modules/hover_component.nim"
   import "../modules/inlay_hint_component.nim"
   import "../modules/debugger/debugger.nim"
   import "../modules/language_server_ctags.nim"
   import "../modules/language_server_regex.nim"
-  import "../modules/workspace_edit.nim"
-  import "../modules/toast.nim"
-  import "../modules/language_server_lsp/language_server_lsp.nim"
   import "../modules/language_server_nimony.nim"
   import "../modules/stats.nim"
   import "../modules/dashboard.nim"
@@ -116,39 +117,40 @@ proc initModules*() =
   when declared(init_module_input_handler): init_module_input_handler()
   when declared(init_module_copilot_usage): init_module_copilot_usage()
   when declared(init_module_finder): init_module_finder()
-  when declared(init_module_workspace): init_module_workspace()
-  when declared(init_module_vcs_libgit2): init_module_vcs_libgit2()
   when declared(init_module_wasm_engine): init_module_wasm_engine()
   when declared(init_module_treesitter): init_module_treesitter()
-  when declared(init_module_text_component): init_module_text_component()
-  when declared(init_module_language_server_list): init_module_language_server_list()
-  when declared(init_module_language_server_component): init_module_language_server_component()
-  when declared(init_module_language_component): init_module_language_component()
-  when declared(init_module_language_server_document_completion): init_module_language_server_document_completion()
   when declared(init_module_move_database): init_module_move_database()
   when declared(init_module_move_component): init_module_move_component()
+  when declared(init_module_text_component): init_module_text_component()
   when declared(init_module_text_editor_component): init_module_text_editor_component()
   when declared(init_module_open_editor_previewer): init_module_open_editor_previewer()
+  when declared(init_module_workspace): init_module_workspace()
   when declared(init_module_layout): init_module_layout()
   when declared(init_module_command_component): init_module_command_component()
-  when declared(init_module_undo_tree): init_module_undo_tree()
-  when declared(init_module_hover_component): init_module_hover_component()
   when declared(init_module_file_previewer): init_module_file_previewer()
+  when declared(init_module_language_component): init_module_language_component()
   when declared(init_module_data_previewer): init_module_data_previewer()
   when declared(init_module_decoration_component): init_module_decoration_component()
+  when declared(init_module_language_server_list): init_module_language_server_list()
+  when declared(init_module_language_server_component): init_module_language_server_component()
   when declared(init_module_language_server_command_line): init_module_language_server_command_line()
   when declared(init_module_register): init_module_register()
   when declared(init_module_command_line): init_module_command_line()
   when declared(init_module_search_component): init_module_search_component()
   when declared(init_module_selector_popup): init_module_selector_popup()
   when declared(init_module_treesitter_component): init_module_treesitter_component()
+  when declared(init_module_workspace_edit): init_module_workspace_edit()
+  when declared(init_module_toast): init_module_toast()
+  when declared(init_module_language_server_lsp): init_module_language_server_lsp()
+  when declared(init_module_language_server_view): init_module_language_server_view()
+  when declared(init_module_vcs_libgit2): init_module_vcs_libgit2()
+  when declared(init_module_language_server_document_completion): init_module_language_server_document_completion()
+  when declared(init_module_undo_tree): init_module_undo_tree()
+  when declared(init_module_hover_component): init_module_hover_component()
   when declared(init_module_inlay_hint_component): init_module_inlay_hint_component()
   when declared(init_module_debugger): init_module_debugger()
   when declared(init_module_language_server_ctags): init_module_language_server_ctags()
   when declared(init_module_language_server_regex): init_module_language_server_regex()
-  when declared(init_module_workspace_edit): init_module_workspace_edit()
-  when declared(init_module_toast): init_module_toast()
-  when declared(init_module_language_server_lsp): init_module_language_server_lsp()
   when declared(init_module_language_server_nimony): init_module_language_server_nimony()
   when declared(init_module_stats): init_module_stats()
   when declared(init_module_dashboard): init_module_dashboard()
@@ -243,39 +245,40 @@ proc shutdownModules*() =
   when declared(shutdown_module_dashboard): shutdown_module_dashboard()
   when declared(shutdown_module_stats): shutdown_module_stats()
   when declared(shutdown_module_language_server_nimony): shutdown_module_language_server_nimony()
-  when declared(shutdown_module_language_server_lsp): shutdown_module_language_server_lsp()
-  when declared(shutdown_module_toast): shutdown_module_toast()
-  when declared(shutdown_module_workspace_edit): shutdown_module_workspace_edit()
   when declared(shutdown_module_language_server_regex): shutdown_module_language_server_regex()
   when declared(shutdown_module_language_server_ctags): shutdown_module_language_server_ctags()
   when declared(shutdown_module_debugger): shutdown_module_debugger()
   when declared(shutdown_module_inlay_hint_component): shutdown_module_inlay_hint_component()
+  when declared(shutdown_module_hover_component): shutdown_module_hover_component()
+  when declared(shutdown_module_undo_tree): shutdown_module_undo_tree()
+  when declared(shutdown_module_language_server_document_completion): shutdown_module_language_server_document_completion()
+  when declared(shutdown_module_vcs_libgit2): shutdown_module_vcs_libgit2()
+  when declared(shutdown_module_language_server_view): shutdown_module_language_server_view()
+  when declared(shutdown_module_language_server_lsp): shutdown_module_language_server_lsp()
+  when declared(shutdown_module_toast): shutdown_module_toast()
+  when declared(shutdown_module_workspace_edit): shutdown_module_workspace_edit()
   when declared(shutdown_module_treesitter_component): shutdown_module_treesitter_component()
   when declared(shutdown_module_selector_popup): shutdown_module_selector_popup()
   when declared(shutdown_module_search_component): shutdown_module_search_component()
   when declared(shutdown_module_command_line): shutdown_module_command_line()
   when declared(shutdown_module_register): shutdown_module_register()
   when declared(shutdown_module_language_server_command_line): shutdown_module_language_server_command_line()
-  when declared(shutdown_module_decoration_component): shutdown_module_decoration_component()
-  when declared(shutdown_module_data_previewer): shutdown_module_data_previewer()
-  when declared(shutdown_module_file_previewer): shutdown_module_file_previewer()
-  when declared(shutdown_module_hover_component): shutdown_module_hover_component()
-  when declared(shutdown_module_undo_tree): shutdown_module_undo_tree()
-  when declared(shutdown_module_command_component): shutdown_module_command_component()
-  when declared(shutdown_module_layout): shutdown_module_layout()
-  when declared(shutdown_module_open_editor_previewer): shutdown_module_open_editor_previewer()
-  when declared(shutdown_module_text_editor_component): shutdown_module_text_editor_component()
-  when declared(shutdown_module_move_component): shutdown_module_move_component()
-  when declared(shutdown_module_move_database): shutdown_module_move_database()
-  when declared(shutdown_module_language_server_document_completion): shutdown_module_language_server_document_completion()
-  when declared(shutdown_module_language_component): shutdown_module_language_component()
   when declared(shutdown_module_language_server_component): shutdown_module_language_server_component()
   when declared(shutdown_module_language_server_list): shutdown_module_language_server_list()
+  when declared(shutdown_module_decoration_component): shutdown_module_decoration_component()
+  when declared(shutdown_module_data_previewer): shutdown_module_data_previewer()
+  when declared(shutdown_module_language_component): shutdown_module_language_component()
+  when declared(shutdown_module_file_previewer): shutdown_module_file_previewer()
+  when declared(shutdown_module_command_component): shutdown_module_command_component()
+  when declared(shutdown_module_layout): shutdown_module_layout()
+  when declared(shutdown_module_workspace): shutdown_module_workspace()
+  when declared(shutdown_module_open_editor_previewer): shutdown_module_open_editor_previewer()
+  when declared(shutdown_module_text_editor_component): shutdown_module_text_editor_component()
   when declared(shutdown_module_text_component): shutdown_module_text_component()
+  when declared(shutdown_module_move_component): shutdown_module_move_component()
+  when declared(shutdown_module_move_database): shutdown_module_move_database()
   when declared(shutdown_module_treesitter): shutdown_module_treesitter()
   when declared(shutdown_module_wasm_engine): shutdown_module_wasm_engine()
-  when declared(shutdown_module_vcs_libgit2): shutdown_module_vcs_libgit2()
-  when declared(shutdown_module_workspace): shutdown_module_workspace()
   when declared(shutdown_module_finder): shutdown_module_finder()
   when declared(shutdown_module_copilot_usage): shutdown_module_copilot_usage()
   when declared(shutdown_module_input_handler): shutdown_module_input_handler()
@@ -310,39 +313,40 @@ proc loadModulesDynamically*(loadModule: proc(name: string) {.raises: [].}) =
   loadModule("input_handler")
   loadModule("copilot_usage")
   loadModule("finder")
-  loadModule("workspace")
-  loadModule("vcs_libgit2")
   loadModule("wasm_engine")
   loadModule("treesitter")
-  loadModule("text_component")
-  loadModule("language_server_list")
-  loadModule("language_server_component")
-  loadModule("language_component")
-  loadModule("language_server_document_completion")
   loadModule("move_database")
   loadModule("move_component")
+  loadModule("text_component")
   loadModule("text_editor_component")
   loadModule("open_editor_previewer")
+  loadModule("workspace")
   loadModule("layout")
   loadModule("command_component")
-  loadModule("undo_tree")
-  loadModule("hover_component")
   loadModule("file_previewer")
+  loadModule("language_component")
   loadModule("data_previewer")
   loadModule("decoration_component")
+  loadModule("language_server_list")
+  loadModule("language_server_component")
   loadModule("language_server_command_line")
   loadModule("register")
   loadModule("command_line")
   loadModule("search_component")
   loadModule("selector_popup")
   loadModule("treesitter_component")
+  loadModule("workspace_edit")
+  loadModule("toast")
+  loadModule("language_server_lsp")
+  loadModule("language_server_view")
+  loadModule("vcs_libgit2")
+  loadModule("language_server_document_completion")
+  loadModule("undo_tree")
+  loadModule("hover_component")
   loadModule("inlay_hint_component")
   loadModule("debugger")
   loadModule("language_server_ctags")
   loadModule("language_server_regex")
-  loadModule("workspace_edit")
-  loadModule("toast")
-  loadModule("language_server_lsp")
   loadModule("language_server_nimony")
   loadModule("stats")
   loadModule("dashboard")

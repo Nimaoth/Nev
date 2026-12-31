@@ -14,17 +14,14 @@ logCategory2 "lsp-client"
 
 export language_server
 
-var file {.threadvar.}: syncio.File
-var logFileName {.threadvar.}: string
-
 let mainThreadId = getThreadId()
 template isMainThread(): untyped = getThreadId() == mainThreadId
 
 template log(level: LogLevel, arg: string): untyped {.used.} =
   client.log.log level, arg
 
-var logVerbose = false
-var logServerDebug = false
+var logVerbose = false ## Global override which enables the raw debug log of every client.
+var logChannels: Table[string, LogChannel] ## Main thread only. A restarted client keeps appending to the log file of its predecessor.
 
 type
   LSPConnection = ref object of RootObj
@@ -54,6 +51,7 @@ type
     NotifyOpened
     NotifyClosed
     NotifyChanged
+    SetTrace
 
   LSPClientResponse* = object
     id*: int
@@ -93,6 +91,8 @@ type
     of NotifyChanged:
       version: int
       changes: seq[TextDocumentContentChangeEvent]
+    of SetTrace:
+      trace: string
 
   LSPClientObject* = object
     name*: string
@@ -130,6 +130,12 @@ type
     killOnExit*: bool = true
     exit: bool = false
 
+    # Logging options, written by the main thread and read by the client thread.
+    logStderr*: bool = true
+    logMessages*: bool = true
+    debugLog*: bool = false ## Log every request, response and notification in its raw format.
+    trace*: string = "off" ## LSP trace value: off, messages or verbose.
+
     userInitializationOptions*: JsonNode
     serverExecutablePath: string
     args: seq[string]
@@ -156,7 +162,14 @@ proc notifyClosedTextDocument(client: LSPClient, path: string) {.async.}
 proc notifyTextDocumentChanged(client: LSPClient, path: string, version: int, changes: seq[TextDocumentContentChangeEvent]) {.async.}
 proc notifyTextDocumentChanged(client: LSPClient, path: string, version: int, content: string) {.async.}
 
-proc newLSPClient*(info: Option[ws.WorkspaceInfo], userOptions: JsonNode, serverExecutablePath: string, workspaces: seq[string], args: seq[string], killOnExit = true, name: string = ""): LSPClient =
+proc getLogChannel(name: string): LogChannel =
+  {.cast(gcsafe).}:
+    if name notin logChannels:
+      logChannels[name] = newLogChannel("lsp-client-" & name, {LogColor, LogInMemory, LogFile})
+    return logChannels[name]
+
+proc newLSPClient*(info: Option[ws.WorkspaceInfo], userOptions: JsonNode, serverExecutablePath: string, workspaces: seq[string], args: seq[string], killOnExit = true, name: string = "",
+    logStderr = true, logMessages = true, debugLog = false, trace = "off"): LSPClient =
   var client = cast[LSPClient](allocShared0(sizeof(LSPClientObject)))
   client[] = LSPClientObject(
     workspaceInfo: info,
@@ -179,7 +192,11 @@ proc newLSPClient*(info: Option[ws.WorkspaceInfo], userOptions: JsonNode, server
     responseChannel: newAsyncChannel[LSPClientResponse](),
     notifyConfigurationChangedChannel: newAsyncChannel[JsonNode](),
     killOnExit: killOnExit,
-    log: newLogChannel("lsp-client-" & name, {LogColor, LogInMemory, LogFile}),
+    logStderr: logStderr,
+    logMessages: logMessages,
+    debugLog: debugLog,
+    trace: trace,
+    log: getLogChannel(name),
   )
 
   return client
@@ -200,6 +217,11 @@ method recv(connection: LSPConnectionAsyncProcess, length: int): Future[string] 
 method send(connection: LSPConnectionAsyncProcess, data: string): Future[void] = connection.process.send(data)
 
 proc encodePathUri(path: string): string = path.normalizePathUnix.split("/").mapIt(it.encodeUrl(false)).join("/")
+
+proc logRaw(client: LSPClient, direction, text: string) =
+  ## Raw wire logging, enabled per client with `debugLog` or globally.
+  if logVerbose or client.debugLog:
+    client.log.log lvlDebug, &"[{direction}] {text[0..min(text.high, 500)]}"
 
 proc toUri*(path: string): Uri =
   when defined(linux):
@@ -277,8 +299,7 @@ proc parseResponse(client: LSPClient): Future[JsonNode] {.async.} =
     let contentLength = headers["Content-Length"].parseInt
     # let data = await client.socket.recv(contentLength)
     let data = await client.connection.recv(contentLength)
-    if logVerbose:
-      client.log.log lvlDebug, &"[recv] {data[0..min(data.high, 500)]}"
+    client.logRaw("recv", data)
     return parseJson(data)
 
   except CatchableError as e:
@@ -295,10 +316,6 @@ proc sendRPC(client: LSPClient, meth: string, params: JsonNode, id: Option[int])
   if id.getSome(id):
     request["id"] = newJInt(id)
 
-  if logVerbose:
-    let str = $params
-    client.log.log lvlDebug, &"[sendRPC] {meth}: {str[0..min(str.high, 500)]}"
-
   if not client.isInitialized and meth != "initialize":
     client.log.log(lvlInfo, fmt"[sendRPC] client not initialized, add to pending ({meth})")
     client.pendingRequests.add $request
@@ -308,8 +325,7 @@ proc sendRPC(client: LSPClient, meth: string, params: JsonNode, id: Option[int])
   let header = createHeader(data.len)
   let msg = header & data
 
-  if logVerbose:
-    client.log.log lvlDebug, &"[send] {msg[0..min(msg.high, 500)]}"
+  client.logRaw("send", data)
 
   try:
     await client.connection.send(msg)
@@ -329,8 +345,7 @@ proc sendResult(client: LSPClient, id: int, res: JsonNode) {.async, gcsafe.} =
 
   let data = $request
 
-  if logVerbose:
-    client.log.log lvlDebug, &"[sendResult] {data[0..min(data.high, 500)]}"
+  client.logRaw("send", data)
 
   let header = createHeader(data.len)
   let msg = header & data
@@ -365,9 +380,6 @@ proc handleRequests(client: LSPClient) {.async, gcsafe.} =
       client.log.log lvlInfo, &"handleRequests: channel closed"
       return
 
-    if logVerbose:
-      client.log.log lvlDebug, &"handleRequest: {request}"
-
     case request.kind
     of Exit:
       client.exit = true
@@ -378,6 +390,9 @@ proc handleRequests(client: LSPClient) {.async, gcsafe.} =
       await client.notifyOpenedTextDocument(request.languageId, request.path, request.content)
     of NotifyClosed:
       await client.notifyClosedTextDocument(request.path)
+    of SetTrace:
+      client.trace = request.trace
+      await client.sendNotification("$/setTrace", %*{"value": request.trace})
     of NotifyChanged:
       if request.changes.len > 0:
         await client.notifyTextDocumentChanged(request.path, request.version, request.changes)
@@ -395,8 +410,6 @@ proc handleResponses*(client: LSPClient) {.async, gcsafe.} =
       client.log.log lvlInfo, &"handleResponses: channel closed"
       return
 
-    if logVerbose:
-      client.log.log lvlDebug, &"handleResponse: {response.id}"
     let id = response.id
 
     template dispatch(requests: untyped, parsedResponse: untyped): untyped =
@@ -519,7 +532,7 @@ proc initialize(client: LSPClient): Future[Response[JsonNode]] {.async, gcsafe.}
     "rootPath": workspacePath.map((p) => p.toJson).get(newJNull()),
     "rootUri": workspacePath.map((p) => p.toUri.toJson).get(newJNull()),
     "workspaceFolders": workspaces,
-    "trace": "verbose",
+    "trace": client.trace,
     "initializationOptions": client.userInitializationOptions,
     "capabilities": %*{
       "workspace": %*{
@@ -613,8 +626,7 @@ proc initialize(client: LSPClient): Future[Response[JsonNode]] {.async, gcsafe.}
   await client.initializedChannel.send(client.serverCapabilities.some)
 
   for req in client.pendingRequests:
-    if logVerbose:
-      client.log.log lvlDebug, &"[initialize] sending pending request {req[0..min(req.high, 500)]}"
+    client.logRaw("send", req)
     let header = createHeader(req.len)
     try:
       await client.connection.send(header & req)
@@ -653,9 +665,9 @@ proc logProcessDebugOutput(client: LSPCLient, process: AsyncProcess) {.async.} =
   try:
     while process.isAlive:
       let line = await process.recvErrorLine
-      if logServerDebug:
-        let l = line.strip(chars = {'\n'})
-        client.log.log(lvlDebug, fmt"[server] {l}")
+      if client.logStderr:
+        let l = line.strip(chars = {'\n', '\r'})
+        client.log.log(lvlInfo, fmt"[stderr] {l}")
   except CatchableError:
     discard
 
@@ -710,8 +722,6 @@ proc notifyOpenedTextDocument(client: LSPClient, languageId: string, path: strin
     },
   }
 
-  if logVerbose:
-    client.log.log lvlDebug, &"notifyOpenedTextDocument {languageId}, {path}"
   await client.sendNotification("textDocument/didOpen", params)
 
 proc notifyClosedTextDocument(client: LSPClient, path: string) {.async.} =
@@ -721,8 +731,6 @@ proc notifyClosedTextDocument(client: LSPClient, path: string) {.async.} =
     },
   }
 
-  if logVerbose:
-    client.log.log lvlDebug, &"notifyClosedTextDocument {path}"
   await client.sendNotification("textDocument/didClose", params)
 
 proc notifyTextDocumentChanged(client: LSPClient, path: string, version: int,
@@ -735,8 +743,6 @@ proc notifyTextDocumentChanged(client: LSPClient, path: string, version: int,
     "contentChanges": changes.toJson
   }
 
-  if logVerbose:
-    client.log.log lvlDebug, &"notifyTextDocumentChangedPartial {path}, {version}"
   await client.sendNotification("textDocument/didChange", params)
 
 proc notifyConfigurationChanged(client: LSPClient, settings: JsonNode) {.gcsafe, async.} =
@@ -756,14 +762,9 @@ proc notifyTextDocumentChanged(client: LSPClient, path: string, version: int, co
     ],
   }
 
-  if logVerbose:
-    client.log.log lvlDebug, &"notifyTextDocumentChangedFull {path}, {version}"
   await client.sendNotification("textDocument/didChange", params)
 
 proc getDefinition*(client: LSPClient, filename: string, line: int, column: int): Future[Response[DefinitionResponse]] {.async.} =
-  if logVerbose:
-    client.log.log lvlDebug, &"[getDefinition] {filename.absolutePath}:{line}:{column}"
-
   client.cancelAllOf("textDocument/definition")
 
   let params = DefinitionParams(
@@ -777,9 +778,6 @@ proc getDefinition*(client: LSPClient, filename: string, line: int, column: int)
   return await client.sendRequest(client.activeDefinitionRequests.addr, "textDocument/definition", params)
 
 proc getDeclaration*(client: LSPClient, filename: string, line: int, column: int): Future[Response[DeclarationResponse]] {.async.} =
-  if logVerbose:
-    client.log.log lvlDebug, &"[getDeclaration] {filename.absolutePath}:{line}:{column}"
-
   client.cancelAllOf("textDocument/declaration")
 
   let params = DeclarationParams(
@@ -793,9 +791,6 @@ proc getDeclaration*(client: LSPClient, filename: string, line: int, column: int
   return await client.sendRequest(client.activeDeclarationRequests.addr, "textDocument/declaration", params)
 
 proc getTypeDefinitions*(client: LSPClient, filename: string, line: int, column: int): Future[Response[TypeDefinitionResponse]] {.async.} =
-  if logVerbose:
-    client.log.log lvlDebug, &"[getDeclaration] {filename.absolutePath}:{line}:{column}"
-
   client.cancelAllOf("textDocument/typeDefinition")
 
   let params = TypeDefinitionParams(
@@ -809,9 +804,6 @@ proc getTypeDefinitions*(client: LSPClient, filename: string, line: int, column:
   return await client.sendRequest(client.activeTypeDefinitionRequests.addr, "textDocument/typeDefinition", params)
 
 proc getImplementation*(client: LSPClient, filename: string, line: int, column: int): Future[Response[ImplementationResponse]] {.async.} =
-  if logVerbose:
-    client.log.log lvlDebug, &"[getDeclaration] {filename.absolutePath}:{line}:{column}"
-
   client.cancelAllOf("textDocument/implementation")
 
   let params = ImplementationParams(
@@ -825,9 +817,6 @@ proc getImplementation*(client: LSPClient, filename: string, line: int, column: 
   return await client.sendRequest(client.activeImplementationRequests.addr, "textDocument/implementation", params)
 
 proc getReferences*(client: LSPClient, filename: string, line: int, column: int): Future[Response[ReferenceResponse]] {.async.} =
-  if logVerbose:
-    client.log.log lvlDebug, &"[getDeclaration] {filename.absolutePath}:{line}:{column}"
-
   client.cancelAllOf("textDocument/references")
 
   let params = ReferenceParams(
@@ -896,8 +885,6 @@ proc getInlayHints*(client: LSPClient, filename: string, selection: ((int, int),
 proc getSymbols*(client: LSPClient, filename: string): Future[Response[DocumentSymbolResponse]] {.async.} =
   assert isMainThread()
 
-  if logVerbose:
-    client.log.log lvlDebug, &"[getSymbols] {filename.absolutePath}"
   client.cancelAllOf("textDocument/documentSymbol")
 
   let params = DocumentSymbolParams(
@@ -907,8 +894,6 @@ proc getSymbols*(client: LSPClient, filename: string): Future[Response[DocumentS
   return await client.sendRequest(client.activeSymbolsRequests.addr, "textDocument/documentSymbol", params)
 
 proc getWorkspaceSymbols*(client: LSPClient, query: string): Future[Response[WorkspaceSymbolResponse]] {.async.} =
-  if logVerbose:
-    client.log.log lvlDebug, &"[getWorkspaceSymbols]"
   client.cancelAllOf("workspace/symbol")
 
   let params = WorkspaceSymbolParams(
@@ -1029,18 +1014,25 @@ proc runAsync*(client: LSPClient) {.async, gcsafe.} =
       client.log.log(lvlError, fmt"[run] Bad response: {response}")
       break
 
-    if logVerbose:
-      client.log.log lvlDebug, &"[run] Got response: {response}"
-
     try:
       if not response.hasKey("id"):
         # Response has no id, it's a notification
         let meth = response["method"].getStr
         case meth
         of "window/logMessage", "window/showMessage":
-          let messageType =  response["params"]["type"].jsonTo MessageType
+          let messageType = response["params"]["type"].jsonTo MessageType
           let message = response["params"]["message"].jsonTo string
-          asyncSpawn client.messageChannel.send (messageType, message)
+          let isShow = meth == "window/showMessage"
+          if client.logMessages:
+            client.log.log(lvlInfo, fmt"[message] {meth} {messageType}: {message}")
+          # logMessage is only logged, showMessage is also shown to the user.
+          if isShow:
+            asyncSpawn client.messageChannel.send (messageType, message)
+
+        of "$/logTrace":
+          let message = response["params"]{"message"}.getStr
+          let verbose = response["params"]{"verbose"}.getStr
+          client.log.log(lvlInfo, fmt"[trace] {message}" & (if verbose.len > 0: "\n" & verbose else: ""))
 
         of "textDocument/publishDiagnostics":
           let params = response["params"].jsonTo(PublicDiagnosticsParams, JOptions(allowMissingKeys: true, allowExtraKeys: true))
@@ -1087,8 +1079,6 @@ proc runAsync*(client: LSPClient) {.async, gcsafe.} =
         elif client.idToMethod.contains(id):
           let meth = client.idToMethod[id]
           client.idToMethod.del(id)
-          if logVerbose:
-            client.log.log lvlDebug, &"[run] received response with id {id} and method {meth}"
           let parsedResponse = response.toResponse JsonNode
           case meth
 
@@ -1143,13 +1133,15 @@ proc lspLogVerbose*(val: bool) =
   # log lvlDebug, &"lspLogVerbose {val}"
   logVerbose = val
 
-proc lspToggleLogServerDebug*() =
-  logServerDebug = not logServerDebug
-  # log lvlDebug, &"lspToggleLogServerDebug {logServerDebug}"
+proc lspIsLogVerbose*(): bool = logVerbose
 
-proc lspLogServerDebug*(val: bool) =
-  # log lvlDebug, &"lspLogServerDebug {val}"
-  logServerDebug = val
+proc lspClientSetDebugLog*(client: LSPClient, val: bool) = client.debugLog = val
+proc lspClientSetLogStderr*(client: LSPClient, val: bool) = client.logStderr = val
+proc lspClientSetLogMessages*(client: LSPClient, val: bool) = client.logMessages = val
+proc lspClientGetTrace*(client: LSPClient): string = client.trace
+
+proc lspClientSetTrace*(client: LSPClient, trace: string) {.async.} =
+  await client.requestChannel.send(LSPClientRequest(kind: SetTrace, trace: trace))
 
 proc handleNotifiesConfigurationChanged(client: LSPClient) {.async, gcsafe.} =
   while client != nil and not client.exit:
@@ -1164,16 +1156,6 @@ proc handleNotifiesConfigurationChanged(client: LSPClient) {.async, gcsafe.} =
 proc lspClientRunner*(client: LSPClient) {.thread, nimcall.} =
   prof("lspClientRunner")
   daTag(daLspClient)
-  logFileName = getAppRootDir() / &"/logs/lsp.{client.name}.log"
-  # try:
-  #   # createDir(getAppDir() / "logs")
-  #   # file = open(logFileName, fmWrite)
-  #   # fileLogger = logging.newFileLogger(file, logging.lvlAll, "", flushThreshold=logging.lvlAll)
-  # except OSError:
-  #   echo "Failed to create log file ", logFileName
-
-  # defer:
-  #   file.close()
 
   asyncSpawn client.connect()
   asyncSpawn client.runAsync()

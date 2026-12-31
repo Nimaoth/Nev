@@ -1,9 +1,7 @@
 (
   (context lsp)
 
-  (command lspLogVerbose [(val bool)] () "")
-  (command lspToggleLogServerDebug [] () "")
-  (command lspLogServerDebug [(val bool)] () "")
+  (command lspLogVerbose [(val bool)] () "Enable the raw debug log of all language server clients")
 
   (inject self LanguageServerLspService "getServiceChecked(LanguageServerLspService)")
 

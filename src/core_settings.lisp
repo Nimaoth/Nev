@@ -203,7 +203,7 @@ the screen height.")
     (setting hide-tab-bar-when-single "bool" false
       "When true then tab layouts don't render a tab bar when they only have one tab.")
 
-    (setting status-line "seq[JsonNodeEx]" ["mode" "layout" "vcs.status" "session"]
+    (setting status-line "seq[JsonNodeEx]" ["language-servers", "mode" "layout" "vcs.status" "session"]
       "Configures what to show in the status line.")
 
     (setting scroll-bar "bool" true

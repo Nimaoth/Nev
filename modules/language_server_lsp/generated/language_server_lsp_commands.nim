@@ -6,6 +6,7 @@ import scripting_api
 
 
 proc lspLogVerboseWrapper(args: string): string {.gcsafe.} =
+  ## Enable the raw debug log of all language server clients
   {.gcsafe.}:
     try:
       let args {.used.} = args.parseJsonexArgs()
@@ -13,24 +14,6 @@ proc lspLogVerboseWrapper(args: string): string {.gcsafe.} =
       return ""
     except CatchableError:
       return "Failed to execute command lsp.lsp-log-verbose: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()
-
-proc lspToggleLogServerDebugWrapper(args: string): string {.gcsafe.} =
-  {.gcsafe.}:
-    try:
-      let args {.used.} = args.parseJsonexArgs()
-      lspToggleLogServerDebug()
-      return ""
-    except CatchableError:
-      return "Failed to execute command lsp.lsp-toggle-log-server-debug: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()
-
-proc lspLogServerDebugWrapper(args: string): string {.gcsafe.} =
-  {.gcsafe.}:
-    try:
-      let args {.used.} = args.parseJsonexArgs()
-      lspLogServerDebug(getArg[bool](args.unnamed, args.named, 0, "val"))
-      return ""
-    except CatchableError:
-      return "Failed to execute command lsp.lsp-log-server-debug: " & getCurrentExceptionMsg() & " " & getCurrentException().getStackTrace()
 
 proc listLanguageServersWrapper(args: string): string {.gcsafe.} =
   ## List all language servers (excluding builtins)
@@ -46,11 +29,8 @@ proc listLanguageServersWrapper(args: string): string {.gcsafe.} =
 proc registerCommands(commands: CommandService) =
   const namespace = "lsp"
   discard commands.registerCommand(command_service.Command(
-    namespace: namespace, name: "lsp-log-verbose", execute: lspLogVerboseWrapper, active: false,))
-  discard commands.registerCommand(command_service.Command(
-    namespace: namespace, name: "lsp-toggle-log-server-debug", execute: lspToggleLogServerDebugWrapper, active: false,))
-  discard commands.registerCommand(command_service.Command(
-    namespace: namespace, name: "lsp-log-server-debug", execute: lspLogServerDebugWrapper, active: false,))
+    namespace: namespace, name: "lsp-log-verbose", execute: lspLogVerboseWrapper, active: false,
+    description: """Enable the raw debug log of all language server clients""",))
   discard commands.registerCommand(command_service.Command(
     namespace: namespace, name: "list", execute: listLanguageServersWrapper, active: false,
     description: """List all language servers (excluding builtins)""",))

@@ -63,7 +63,7 @@ proc fillDefaultSettings*(s: ConfigStore) =
   s.set("ui.diagnostics-location", "line-end")
   s.set("ui.tab-header-width", 30)
   s.set("ui.hide-tab-bar-when-single", false)
-  s.set("ui.status-line", %*["mode","layout","vcs.status","session"])
+  s.set("ui.status-line", %*["language-servers","mode","layout","vcs.status","session"])
   s.set("ui.scroll-bar", true)
   s.set("ui.highlight-inline-changes", true)
   s.set("ui.render-diff-navigation-buttons", false)

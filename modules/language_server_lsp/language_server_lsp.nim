@@ -10,7 +10,34 @@ import language_server
 const currentSourcePath2 = currentSourcePath()
 include module_base
 
+type
+  LspServerStatus* = enum
+    lssNotStarted
+    lssStarting
+    lssRunning
+    lssFailed
+    lssDisabled
+
+  LspServerInfo* = object
+    name*: string
+    status*: LspServerStatus
+    command*: string
+    languages*: seq[string]
+    errors*: seq[string]
+    logOptions*: seq[string] ## Non-default logging options.
+    logStderr*: bool
+    logMessages*: bool
+    debugLog*: bool
+    trace*: string
+    logPath*: string
+
 proc getOrCreateLanguageServerLSP*(name: string): Future[Option[LanguageServer]] {.rtl, gcsafe, async: (raises: []).}
+proc lspGetServerInfos*(): seq[LspServerInfo] {.rtl, gcsafe, raises: [].}
+proc lspIsVerboseLogging*(): bool {.rtl, gcsafe, raises: [].}
+proc lspSetVerboseLogging*(val: bool) {.rtl, gcsafe, raises: [].}
+proc lspSetServerLogOption*(name: string, option: string, val: bool) {.rtl, gcsafe, raises: [].}
+proc lspSetServerTrace*(name: string, trace: string) {.rtl, gcsafe, raises: [].}
+proc lspRestartServer*(name: string) {.rtl, gcsafe, raises: [].}
 
 when implModule:
   import language_server_component, text_component, treesitter_component, language_component
@@ -23,6 +50,7 @@ when implModule:
   import nimsumtree/[arc, rope, buffer]
   import layout/layout, command_service, toast
   import finder, data_previewer
+  import misc/delayed_task, misc/generational_seq
 
   logCategory "language-server-lsp"
 
@@ -51,7 +79,27 @@ when implModule:
       languageServersPerDocument*: Table[DocumentId, seq[LanguageServerLSP]]
       languageChangedHandles*: Table[DocumentId, Id]
 
+  var lspLogSettingsTask: DelayedTask
+
   func serviceName*(_: typedesc[LanguageServerLspService]): string = "LanguageServerLspService"
+
+  type LspLogSettings = object
+    logStderr: bool
+    logMessages: bool
+    debugLog: bool
+    trace: string
+
+  proc readLogSettings(config: JsonNodeEx): LspLogSettings =
+    ## Per server logging options, see the `lsp` setting.
+    result = LspLogSettings(logStderr: true, logMessages: true, debugLog: false, trace: "off")
+    if config == nil or config.kind != JObject:
+      return
+    result.logStderr = config.fields.getOrDefault("log-stderr", newJexBool(true)).jsonTo(bool).catch(true)
+    result.logMessages = config.fields.getOrDefault("log-messages", newJexBool(true)).jsonTo(bool).catch(true)
+    result.debugLog = config.fields.getOrDefault("debug-log", newJexBool(false)).jsonTo(bool).catch(false)
+    let trace = config.fields.getOrDefault("trace", newJexNull()).jsonTo(string).catch("off")
+    if trace in ["off", "messages", "verbose"]:
+      result.trace = trace
 
   proc getOrCreateLanguageServerLSP*(self: LanguageServerLspService, name: string): Future[Option[LanguageServerLSP]] {.async.}
 
@@ -60,6 +108,10 @@ when implModule:
     let lsComp = doc.getLanguageServerComponent().getOr:
       return
     let language = doc.getLanguageComponent().getOr:
+      return
+
+    # Documents of the git vfs (staged files, revisions) have no file the language server could read.
+    if doc.filename.startsWith("git://"):
       return
 
     if self.languageServersPerDocument.contains(doc.id):
@@ -233,9 +285,14 @@ when implModule:
 
   proc lspStop*(self: LanguageServer) {.gcsafe, raises: [].} =
     let self = self.LanguageServerLSP
+    if self.client.isNil:
+      return
     log lvlInfo, fmt"[{self.name}] Stopping language server for '{self.name}'"
     asyncSpawn self.client.stop()
     self.client = nil
+    # Editors can still hold on to the stopped server, an empty capability set makes requests return early.
+    self.serverCapabilities = ServerCapabilities()
+    self.capabilities = ServerCapabilities()
 
   proc toVfsPath*(self: LanguageServerLSP, lspPath: string): string =
     let localPath = lspPath.decodeUrl.parseUri.path.normalizePathUnix
@@ -403,6 +460,8 @@ when implModule:
 
   proc lspSwitchSourceHeader*(self: LanguageServer, filename: string): Future[Option[string]] {.async.} =
     let self = self.LanguageServerLSP
+    if self.client.isNil:
+      return string.none
     let localizedPath = self.vfs.localize(filename)
     let response = await self.client.switchSourceHeader(localizedPath)
     if response.isError:
@@ -772,6 +831,8 @@ when implModule:
 
   proc lspRename*(self: LanguageServer, filename: string, position: Cursor, newName: string): Future[Response[seq[language_server.WorkspaceEdit]]] {.async.} =
     let self = self.LanguageServerLSP
+    if self.client.isNil:
+      return errorResponse[seq[language_server.WorkspaceEdit]](0, "Language server stopped")
     let localizedPath = self.vfs.localize(filename)
     let res = await self.client.rename(localizedPath, position, newName)
     if res.isSuccess and res.result.getSome(edit):
@@ -780,6 +841,8 @@ when implModule:
 
   proc lspExecuteCommand*(self: LanguageServer, command: string, arguments: seq[JsonNode]): Future[Response[JsonNode]] {.async.} =
     let self = self.LanguageServerLSP
+    if self.client.isNil:
+      return errorResponse[JsonNode](0, "Language server stopped")
     return await self.client.executeCommand(command, arguments)
 
   proc lspConnect*(self: LanguageServer, document: Document) =
@@ -804,6 +867,8 @@ when implModule:
       # especially for full document sync
       let version = text.buffer.history.versions.high
       let localizedPath = document.localizedPath
+      if self.client.isNil:
+        return
 
       if self.fullDocumentSync:
         asyncSpawn self.client.notifyTextDocumentChangedMain(localizedPath, version, $text.content)
@@ -835,6 +900,9 @@ when implModule:
       text.onEdit.unsubscribe d.onEditHandle
       self.documentHandles.removeSwap i
       break
+
+    if self.client.isNil:
+      return
 
     asyncSpawn self.client.notifyClosedTextDocumentMain(document.localizedPath)
 
@@ -894,7 +962,9 @@ when implModule:
         args = command[1..^1]
 
       let workspaces = @[self.workspace.getWorkspacePath()]
-      var client = newLSPClient(workspaceInfo, userOptions, exePath, workspaces, args, killOnExit, name)
+      let logSettings = readLogSettings(config)
+      var client = newLSPClient(workspaceInfo, userOptions, exePath, workspaces, args, killOnExit, name,
+        logSettings.logStderr, logSettings.logMessages, logSettings.debugLog, logSettings.trace)
       client.name = name
 
       var lsp = LanguageServerLSP(client: client, name: name)
@@ -1012,6 +1082,154 @@ Server Capabilities: {lsp.serverCapabilities.toJson.pretty}"""
 
     discard getServiceChecked(LayoutService).pushSelectorPopup(builder)
 
+  proc applyLogSettings(self: LanguageServerLspService, lsp: LanguageServerLSP) =
+    ## Applies changed logging options to a running client.
+    if lsp.client.isNil:
+      return
+    let settings = readLogSettings(self.config.runtime.get("lsp." & lsp.name, newJexNull()))
+    lsp.client.lspClientSetLogStderr(settings.logStderr)
+    lsp.client.lspClientSetLogMessages(settings.logMessages)
+    lsp.client.lspClientSetDebugLog(settings.debugLog)
+    if settings.trace != lsp.client.lspClientGetTrace():
+      asyncSpawn lsp.client.lspClientSetTrace(settings.trace)
+
+  proc restartLanguageServerLSP(self: LanguageServerLspService, name: string) {.async.} =
+    ## Stops the server and starts it again for all documents it was attached to. The new client reads
+    ## the current settings, including the logging options changed at runtime.
+    let config = self.config.runtime.get("lsp." & name, newJexNull())
+    if config.isNil or config.kind != JObject:
+      return
+    let languages = config.fields.getOrDefault("languages", newJexNull()).jsonTo(seq[string]).catch(@[])
+    var enabled = true
+    if config.hasKey("enabled") and config["enabled"].kind == JBool:
+      enabled = config["enabled"].getBool
+
+    log lvlInfo, &"[{name}] Restarting language server"
+
+    # Documents which had the server attached, plus open documents which it failed to attach to before.
+    var docs: seq[Document]
+    for doc in self.documents.documents:
+      if doc.filename.startsWith("git://") or doc.getLanguageServerComponent().isNone:
+        continue
+      let attached = self.languageServersPerDocument.getOrDefault(doc.id).anyIt(it.name == name)
+      var matches = false
+      if enabled and doc.isInitialized:
+        if doc.getLanguageComponent().getSome(language):
+          matches = language.languageId in languages or "*" in languages
+      if attached or matches:
+        docs.add doc
+
+    for doc in docs:
+      if not self.languageServersPerDocument.contains(doc.id):
+        continue
+      let lsComp = doc.getLanguageServerComponent().get
+      var remaining = newSeq[LanguageServerLSP]()
+      for ls in self.languageServersPerDocument[doc.id]:
+        if ls.name == name:
+          # Detaching alone doesn't disconnect the document, the last disconnect stops the server.
+          discard lsComp.removeLanguageServer(ls)
+          ls.LanguageServer.disconnect(doc)
+        else:
+          remaining.add ls
+      if remaining.len > 0:
+        self.languageServersPerDocument[doc.id] = remaining
+      else:
+        self.languageServersPerDocument.del(doc.id)
+
+    # A server without documents (still starting or failed) is not stopped by detaching.
+    if self.languageServers.contains(name):
+      let ls = self.languageServers[name]
+      if not ls.client.isNil:
+        ls.stop()
+      self.languageServers.del(name)
+
+    if not enabled:
+      return
+
+    for doc in docs:
+      let lsComp = doc.getLanguageServerComponent().getOr:
+        continue
+      let ls = await self.getOrCreateLanguageServerLSP(name)
+      if ls.isNone or not doc.isInitialized:
+        continue
+      if lsComp.addLanguageServer(ls.get):
+        self.languageServersPerDocument.mgetOrPut(doc.id, @[]).add ls.get
+
+  proc lspRestartServer*(name: string) {.gcsafe, raises: [].} =
+    let service = getServices().getService(LanguageServerLspService).getOr:
+      return
+    asyncSpawn service.restartLanguageServerLSP(name)
+
+  proc lspGetServerInfos*(): seq[LspServerInfo] {.gcsafe, raises: [].} =
+    try:
+      let service = getServices().getService(LanguageServerLspService).getOr:
+        return
+      let lsps = service.config.runtime.get("lsp", newJexObject())
+      if lsps == nil or lsps.kind != JObject:
+        return
+
+      for name, config in lsps.fields.pairs:
+        if config.kind != JObject or not config.hasKey("command"):
+          continue
+
+        var info = LspServerInfo(name: name, status: lssNotStarted, logPath: &"app://logs/lsp-client-{name}.log")
+        info.command = config["command"].jsonTo(seq[string]).catch(@[]).join(" ")
+        info.languages = config.fields.getOrDefault("languages", newJexNull()).jsonTo(seq[string]).catch(@[])
+        let logSettings = readLogSettings(config)
+        info.logStderr = logSettings.logStderr
+        info.logMessages = logSettings.logMessages
+        info.debugLog = logSettings.debugLog
+        info.trace = logSettings.trace
+        if logSettings.debugLog:
+          info.logOptions.add "debug-log"
+        if logSettings.trace != "off":
+          info.logOptions.add "trace=" & logSettings.trace
+        if not logSettings.logStderr:
+          info.logOptions.add "no stderr"
+        if not logSettings.logMessages:
+          info.logOptions.add "no messages"
+
+        if config.hasKey("enabled") and config["enabled"].kind == JBool and not config["enabled"].getBool:
+          info.status = lssDisabled
+        elif service.languageServers.contains(name):
+          let lsp = service.languageServers[name]
+          info.errors = lsp.errors
+          info.status = if not lsp.initializedFuture.finished:
+            lssStarting
+          elif lsp.initializedFuture.read:
+            lssRunning
+          else:
+            lssFailed
+        result.add info
+    except CatchableError:
+      discard
+
+  proc lspIsVerboseLogging*(): bool {.gcsafe, raises: [].} =
+    lspIsLogVerbose()
+
+  proc lspSetVerboseLogging*(val: bool) {.gcsafe, raises: [].} =
+    lspLogVerbose(val)
+
+  proc setServerLogSetting(name: string, option: string, value: JsonNodeEx) {.gcsafe, raises: [].} =
+    ## Changes a logging option of a language server for this session and applies it to the running client.
+    try:
+      let service = getServices().getService(LanguageServerLspService).getOr:
+        return
+      service.config.runtime.set("lsp." & name & "." & option, value)
+      service.config.onConfigChanged.invoke()
+      if service.languageServers.contains(name):
+        service.applyLogSettings(service.languageServers[name])
+    except CatchableError as e:
+      log lvlError, &"Failed to change '{option}' of language server '{name}': {e.msg}"
+
+  proc lspSetServerLogOption*(name: string, option: string, val: bool) {.gcsafe, raises: [].} =
+    if option in ["log-stderr", "log-messages", "debug-log"]:
+      setServerLogSetting(name, option, newJexBool(val))
+
+  proc lspSetServerTrace*(name: string, trace: string) {.gcsafe, raises: [].} =
+    if trace in ["off", "messages", "verbose"]:
+      setServerLogSetting(name, "trace", newJexString(trace))
+
   include generated/language_server_lsp_commands
 
   proc init_module_language_server_lsp*() {.cdecl, exportc, dynlib.} =
@@ -1027,9 +1245,21 @@ Server Capabilities: {lsp.serverCapabilities.toJson.pretty}"""
     lspService.config = services.getServiceChecked(ConfigService)
     lspService.config.registerSetting(SettingDescription(key: "lsp", name: "lsp", kind: SettingKind.Other,
       typeName: "object", default: "{}",
-      docs: "Language servers by name. Each has a command, the languages it handles and optional settings."))
+      docs: "Language servers by name. Each has a command, the languages it handles and optional settings. " &
+        "Logging options per server, all written to the server's log file: log-stderr (default true), " &
+        "log-messages (window/logMessage and window/showMessage, default true), " &
+        "trace (off, messages or verbose, default off) and debug-log (raw requests, responses and notifications, default false)."))
 
     services.addService(lspService)
+
+    # Logging options can change at runtime, apply them to running servers.
+    lspLogSettingsTask = newDelayedTask(1000, true, false,
+      proc() {.gcsafe, raises: [].} =
+        {.cast(gcsafe).}:
+          for lsp in lspService.languageServers.values:
+            lspService.applyLogSettings(lsp)
+    )
+    lspLogSettingsTask.schedule()
 
     let events = services.getService(EventService)
     let documents = services.getServiceChecked(DocumentEditorService)
