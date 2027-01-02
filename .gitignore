@@ -19,6 +19,7 @@ src/input_tests
 nimcache
 nimcache*
 nimonycache*
+__pycache__
 _temp
 /nev
 nev
@@ -151,14 +152,13 @@ moves.md
 debugger.md
 unsaved
 nul
-AGENTS.md
+#AGENTS.md
 PLAN.md
 sessions
-bin/nev.res
+bin
 .vscode/settings.json
 docs/theme_styles.md
 deps2
-tests
 .opencode
 opencode_selection*
 build
@@ -177,3 +177,5 @@ screenshots/**/*.bmp
 !screenshots/scenarios/**/.clangd
 node_modules
 build/index.html
+
+nimony-wasm/
