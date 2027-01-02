@@ -1,0 +1,33 @@
+[
+  {
+    "name": "hello",
+    "files": { "main.nim": "import std/syncio\necho \"hello\"\n" },
+    "stdout": "hello\n",
+    "exitCode": 0
+  },
+  {
+    "name": "quit with exit code",
+    "files": { "main.nim": "import std/syncio\necho \"bye\"\nquit 3\n" },
+    "stdout": "bye\n",
+    "exitCode": 3
+  },
+  {
+    "name": "project module",
+    "files": {
+      "main.nim": "import std/syncio\nimport util\necho greet()\n",
+      "util.nim": "proc greet*(): string = \"hi\"\n"
+    },
+    "stdout": "hi\n",
+    "exitCode": 0
+  },
+  {
+    "name": "syntax error",
+    "files": { "main.nim": "import std/syncio\necho (\n" },
+    "diagnostics": "main.nim"
+  },
+  {
+    "name": "type error",
+    "files": { "main.nim": "import std/syncio\nlet x: int = \"s\"\n" },
+    "diagnostics": "Error"
+  }
+]
