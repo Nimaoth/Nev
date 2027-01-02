@@ -315,7 +315,10 @@ when implModule:
     let self = self.TextEditorComponentImpl
     if self.nuiVisibleTextRange.getSome(visible):
       result.a = self.clampToBuffer(visible.a)
+      result.a.row = max(result.a.row.int - buffer, 0).uint32
       result.b = self.clampToBuffer(visible.b)
+      result.b.row = max(result.b.row.int + buffer, 0).uint32
+      result.b = self.clampToBuffer(result.b)
       if result.b < result.a:
         result.b = result.a
       return

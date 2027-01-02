@@ -112,7 +112,7 @@ when implModule:
     let text = document.getTextComponent().getOr:
       return
 
-    let screenLineCount = te.screenLineCount
+    let screenLineCount = te.screenLineCount + 50
     let visibleRangeHalf = te.visibleTextRange(screenLineCount div 2)
     let visibleRange = te.visibleTextRange(screenLineCount)
     let snapshot = text.buffer.snapshot.clone()
