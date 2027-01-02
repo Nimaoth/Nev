@@ -1,0 +1,241 @@
+{
+  "fontSize": 15.0,
+  "settingsFontSize": 15.0,
+  "theme": "app://themes/gruvbox-dark-hard.nev.json",
+  "lineDistance": 4.0,
+  "fontRegular": "app://fonts/DejaVuSansMono.ttf",
+  "fontBold": "app://fonts/DejaVuSansMono-Bold.ttf",
+  "fontItalic": "app://fonts/DejaVuSansMono-Oblique.ttf",
+  "fontBoldItalic": "app://fonts/DejaVuSansMono-BoldOblique.ttf",
+  "fallbackFonts": [
+    "app://fonts/Noto_Sans_Symbols_2/NotoSansSymbols2-Regular.ttf",
+    "app://fonts/NotoEmoji/NotoEmoji.otf"
+  ],
+  "workspaceFolder": {
+    "name": "",
+    "settings": {
+      "path": "/home/web_user",
+      "additionalPaths": []
+    }
+  },
+  "astProjectWorkspaceId": "",
+  "astProjectPath": null,
+  "sessionData": {
+    "plugins": {
+      "agentChat": {
+        "promptHistories": {}
+      },
+      "markdown": {
+        "imageScale": 1.0
+      }
+    },
+    "dynamic": {
+      "window": {
+        "x": 320,
+        "y": 156,
+        "w": 1920,
+        "h": 1080,
+        "maximized": false
+      },
+      "command-line-history": [
+        "",
+        "save-session"
+      ],
+      "debugger": {
+        "breakpoints": [],
+        "watches": []
+      },
+      "settings-editor": {
+        "scope": ""
+      },
+      "file-explorer": {
+        "root": "WorkspaceRoot",
+        "showHidden": false,
+        "VirtualFileSystemRoot": [],
+        "WorkspaceRoot": [
+          {
+            "parent": "\u001Froot",
+            "key": "web_user",
+            "index": 0
+          }
+        ]
+      },
+      "builds": {
+        "args": {},
+        "pinned": [],
+        "treeExpansion": [
+          {
+            "parent": "\u001Froot",
+            "key": "category:Nim",
+            "index": 0
+          }
+        ],
+        "autoExpanded": [
+          "category:Nim"
+        ]
+      },
+      "git-ui": {
+        "commitMessages": {},
+        "treeExpansion": [],
+        "autoExpanded": []
+      },
+      "layout": {
+        "layout": "default",
+        "views": [
+          {
+            "kind": "gitui"
+          },
+          {
+            "kind": "platform-settings"
+          },
+          {
+            "kind": "file-explorer"
+          },
+          {
+            "kind": "builds"
+          },
+          {
+            "kind": "editor",
+            "id": "6b3811646ae09cdd4704a011",
+            "documentId": "6b3811646ae09cdd47049fd6",
+            "path": "local:///home/web_user/example.nim",
+            "state": {
+              "selection": {
+                "first": {
+                  "line": 5,
+                  "column": 6
+                },
+                "last": {
+                  "line": 5,
+                  "column": 6
+                }
+              }
+            }
+          },
+          {
+            "kind": "editor",
+            "id": "6b3811656ae09cdd4704a059",
+            "documentId": "6b3811656ae09cdd4704a016",
+            "path": "local:///home/web_user/README.md",
+            "state": {
+              "selection": {
+                "first": {
+                  "line": 6,
+                  "column": 20
+                },
+                "last": {
+                  "line": 6,
+                  "column": 20
+                }
+              }
+            }
+          }
+        ],
+        "layouts": {
+          "default": {
+            "kind": "tab",
+            "childTemplate": {
+              "kind": "center",
+              "activeIndex": 0,
+              "children": [
+                null,
+                null,
+                null,
+                null,
+                null
+              ],
+              "childTemplates": [
+                null,
+                null,
+                null,
+                null,
+                null
+              ],
+              "temporary": false,
+              "max-children": 9223372036854775807,
+              "split-ratios": [
+                0.2,
+                0.7,
+                0.25,
+                0.66
+              ]
+            },
+            "activeIndex": 0,
+            "temporary": false,
+            "max-children": 9223372036854775807,
+            "children": [
+              {
+                "kind": "center",
+                "activeIndex": 4,
+                "children": [
+                  {
+                    "kind": "vertical",
+                    "activeIndex": 1,
+                    "children": [
+                      {
+                        "kind": "gitui"
+                      },
+                      {
+                        "kind": "vertical",
+                        "activeIndex": 1,
+                        "children": [
+                          {
+                            "kind": "file-explorer"
+                          },
+                          {
+                            "kind": "builds"
+                          }
+                        ],
+                        "temporary": true,
+                        "max-children": 2,
+                        "split-ratios": []
+                      }
+                    ],
+                    "temporary": true,
+                    "max-children": 2,
+                    "split-ratios": [
+                      0.3764367824187502
+                    ]
+                  },
+                  null,
+                  null,
+                  null,
+                  {
+                    "kind": "horizontal",
+                    "activeIndex": 1,
+                    "children": [
+                      {
+                        "id": "6b3811646ae09cdd4704a011"
+                      },
+                      {
+                        "id": "6b3811656ae09cdd4704a059"
+                      }
+                    ],
+                    "temporary": true,
+                    "max-children": 2,
+                    "split-ratios": []
+                  }
+                ],
+                "childTemplates": [
+                  null,
+                  null,
+                  null,
+                  null,
+                  null
+                ],
+                "temporary": false,
+                "max-children": 9223372036854775807,
+                "split-ratios": [
+                  0.2,
+                  0.7,
+                  0.25,
+                  0.66
+                ]
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}
