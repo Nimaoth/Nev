@@ -22,6 +22,14 @@ proc logAddCategory(name: string): LogCategory
 proc logAddChannel(name: string, flags: set[LogChannelFlag]): LogChannel
 {.pop.}
 
+when defined(emscripten):
+  type LogFileSink* = proc(channelName: string, line: string) {.nimcall, gcsafe, raises: [].}
+
+  {.push rtl, gcsafe, raises: [].}
+  # Lines of channels with LogFile are passed to the sink, buffered lines are flushed when the sink is set.
+  proc logSetFileSink*(sink: LogFileSink)
+  {.pop.}
+
 when implModule or defined(featMemChannels):
   import nimsumtree/[arc]
   import misc/channel
@@ -87,7 +95,19 @@ when implModule and defined(emscripten):
     channel[] = LogChannelObjImpl(name: name, flags: flags)
     cast[LogChannel](channel)
 
-  let defaultChannel = newLogChannel("main-channel")
+  let defaultChannel = newLogChannel("main-channel", {LogColor, LogStderr, LogInMemory})
+
+  var fileSink: LogFileSink
+  var pendingFileLines: seq[tuple[channel: string, line: string]]
+
+  proc logSetFileSink*(sink: LogFileSink) =
+    {.cast(gcsafe).}:
+      withLock logLock:
+        fileSink = sink
+        if sink != nil:
+          for (channel, line) in pendingFileLines:
+            sink(channel, line)
+          pendingFileLines.setLen(0)
 
   proc logAddCategory(name: string): LogCategory =
     {.cast(gcsafe).}:
@@ -109,10 +129,18 @@ when implModule and defined(emscripten):
         of lvlWarn: "WRN"
         of lvlError: "ERR"
       let line = "[" & levelName & "] [" & categoryName & " " & channel.name & "] " & message
-      case level
-      of lvlDebug, lvlInfo: emscriptenConsoleLog(line.cstring)
-      of lvlWarn: emscriptenConsoleWarn(line.cstring)
-      of lvlError: emscriptenConsoleError(line.cstring)
+      if (LogStdout in channel.flags) or (LogStderr in channel.flags):
+        case level
+        of lvlDebug, lvlInfo: emscriptenConsoleLog(line.cstring)
+        of lvlWarn: emscriptenConsoleWarn(line.cstring)
+        of lvlError: emscriptenConsoleError(line.cstring)
+
+      if LogFile in channel.flags:
+        withLock logLock:
+          if fileSink != nil:
+            fileSink(channel.name, line & "\n")
+          else:
+            pendingFileLines.add (channel.name, line & "\n")
 
   var memChannelsWarningLogged = false
 
@@ -176,7 +204,7 @@ elif implModule:
   var channelsLock: Lock
   channelsLock.initLock()
 
-  let defaultChannel = newLogChannel("main-channel")
+  let defaultChannel = newLogChannel("main-channel", {LogColor, LogStderr, LogInMemory})
 
   proc logImpl(channel: LogChannel, level: LogLevel, category: LogCategory, message: string) =
     let channel = if channel != nil: channel else: defaultChannel
@@ -200,8 +228,8 @@ elif implModule:
 
     if LogFile in flags:
       try:
-        createDir(getAppRootDir() / "logs")
-        let logFileName = getAppRootDir() / &"/logs/{name}.log"
+        createDir(getDataDir() / "/Nev/logs")
+        let logFileName = getDataDir() / &"/Nev/logs/{name}.log"
         channel.file = open(logFileName, fmWrite)
       except OSError, IOError:
         channel.flags.excl LogFile

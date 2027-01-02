@@ -1,4 +1,4 @@
-#use lisp vfs_https
+#use lisp vfs_https log
 import service, vfs
 
 export vfs
@@ -24,6 +24,9 @@ when implModule:
   when defined(emscripten):
     import vfs_embedded
     import vfs_https
+    from log import logSetFileSink
+
+    var logsVfs: VFS
 
   logCategory "vfs-service"
 
@@ -51,9 +54,19 @@ when implModule:
     when defined(emscripten):
       self.vfs.mount("app://", newVFSEmbedded())
       self.vfs.mount("https://", newVFSHttps())
+      self.vfs.mount("http://", newVFSHttp())
     else:
       self.vfs.mount("app://", newVFSLink(localVfs2, getAppRootDir().normalizeNativePath))
     self.vfs.mount("data://", newVFSLink(localVfs2, getDataDir().normalizeNativePath // "Nev"))
+    when defined(emscripten):
+      logsVfs = newVFSInMemory()
+      self.vfs.mount("logs://", logsVfs)
+      logSetFileSink(proc(channelName: string, line: string) {.nimcall, gcsafe, raises: [].} =
+        {.cast(gcsafe).}:
+          logsVfs.vfsInMemoryAppend(channelName & ".log", line)
+      )
+    else:
+      self.vfs.mount("logs://", newVFSLink(localVfs2, getDataDir().normalizeNativePath // "Nev/logs"))
     self.vfs.mount("config://", newVFSLink(localVfs2, getConfigDir().normalizeNativePath // "Nev"))
     self.vfs.mount("cache://", newVFSLink(localVfs2, getCacheDir().normalizeNativePath // "Nev"))
     self.vfs.mount("state://", newVFSLink(localVfs2, getStateDir().normalizeNativePath // "Nev"))

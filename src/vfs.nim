@@ -462,6 +462,18 @@ proc vfsInMemoryGetDirectoryListing*(self: VFS, path: string): Future[DirectoryL
       if file.startsWith(path):
         result.files.add file
 
+proc vfsInMemoryAppend*(self: VFS, path: string, text: string) =
+  let vfs = cast[ptr VFSInMemory2](self.getMutUnsafe.impl)
+  withLock vfs.lock:
+    vfs.files.withValue(path, file):
+      case file[].kind
+      of VFSInMemoryItemKind.String:
+        file[].text.add text
+      of VFSInMemoryItemKind.Rope:
+        file[] = VFSInMemoryItem(kind: VFSInMemoryItemKind.String, text: $file[].rope & text)
+      return
+    vfs.files[path] = VFSInMemoryItem(kind: VFSInMemoryItemKind.String, text: text)
+
 proc newVFSInMemory*(): VFS =
   let vfs = create(VFSInMemory2)
   vfs.lock.initLock()
