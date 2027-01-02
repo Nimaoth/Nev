@@ -91,6 +91,7 @@ var depsDir = "deps".absolutePath
 var lockFile = "atlas.lock".absolutePath
 var nimCompiler = "nim"
 var nimCompilerOverridden = false
+var wasmEmbeds: seq[(string, string)]
 const buildInfoPath = ".nev-build-info.json"
 let buildCommandLine = block:
   var arguments = newSeq[string]()
@@ -738,6 +739,7 @@ const wasmSdlDir = "nimcache" / "nuigi-wasm-pthreads"
 const libgit2Version = "v1.9.7"
 const wasmGitDir = "nimcache" / ("libgit2-wasm-" & libgit2Version)
 const coiServiceWorkerCommit = "7b1d2a092d0d2dd2b7270b6f12f13605de26f214"
+const browserSeedSourceDir = "assets" / "browser_seed"
 
 proc downloadCoiServiceWorker() =
   mkDir "build"
@@ -803,31 +805,24 @@ proc buildWasmGit() =
 proc prepareWasmRepository(): string =
   result = "build" / "browser-seed"
   if dirExists(result):
-    exec "git -C " & result.quoteShell & " --git-dir=.git rev-parse --verify HEAD"
-    return
+    rmDir result
+  cpDir browserSeedSourceDir, result
+  exec "git init --initial-branch=main --template= " & result.quoteShell
+  let git = "git -C " & result.quoteShell &
+    " -c user.name=\"Nev Example\" -c user.email=example@nev.invalid" &
+    " -c commit.gpgsign=false -c core.hooksPath= -c core.autocrlf=false"
+  exec git & " add --all --force"
+  exec git & " commit -m \"Initial example repository\""
 
-  let staging = result & "-staging"
-  if dirExists(staging):
-    echo "[ERROR] Incomplete browser seed repository at ", staging, ". Remove it before rebuilding."
-    quit 1
-  mkDir staging
-  try:
-    cpFile "README.md", staging / "README.md"
-    writeFile(staging / "example.nim", "import std/syncio\n\nproc greet(name: string): string =\n  \"Hello, \" & name\n\necho greet(\"world\")\n")
-    exec "git init --initial-branch=main --template= " & staging.quoteShell
-    let git = "git -C " & staging.quoteShell &
-      " -c user.name=\"Nev Example\" -c user.email=example@nev.invalid" &
-      " -c commit.gpgsign=false -c core.hooksPath= -c core.autocrlf=false"
-    let trailer = ""
-    exec git & " add README.md example.nim"
-    exec git & " commit -m \"Initial example repository\"" & trailer
-    writeFile(staging / "example.nim", "import std/syncio\n\nproc greet(name: string): string =\n  \"Hello, \" & name & \"!\"\n\necho greet(\"Nev\")\n")
-    exec git & " add example.nim"
-    exec git & " commit -m \"Update example greeting\"" & trailer
-    mvDir staging, result
-  finally:
-    if dirExists(staging):
-      rmDir staging
+proc browserSeedHash(): string =
+  var files: seq[string]
+  for path in walkDirRec(browserSeedSourceDir):
+    files.add path
+  files.sort()
+  var contents = ""
+  for path in files:
+    contents.add path & "\0" & readFile(path) & "\0"
+  $hash(contents)
 
 proc wasmRepositoryEmbedArgs(): string =
   mkDir "build"
@@ -836,6 +831,14 @@ proc wasmRepositoryEmbedArgs(): string =
     # Emscripten's file packager skips directories with the Windows hidden attribute.
     exec "attrib -H " & (seedDir / ".git").quoteShell
   " --embed-file " & (seedDir.replace('\\', '/') & "@/nev-browser-seed").quoteShell
+
+proc wasmDirectoryEmbedArgs(): string =
+  for (source, destination) in wasmEmbeds:
+    if not dirExists(source):
+      echo "[ERROR] WASM embed directory not found: ", source
+      quit 1
+    result.add " --embed-file " & (source.replace('\\', '/').replace("@", "@@") &
+      "@" & destination.replace("@", "@@")).quoteShell
 
 proc testWasmGit() =
   buildWasmGit()
@@ -851,6 +854,7 @@ proc testWasmGit() =
 
 proc buildNevWasm(release = false) =
   requireNuigi()
+  let directoryEmbedArgs = wasmDirectoryEmbedArgs()
   mkDir "build"
   if not fileExists(wasmSdlDir / "libSDL3.a"):
     echo "[ERROR] Threaded SDL3 WASM archive not found. Run nuigi-deps-wasm first."
@@ -859,13 +863,15 @@ proc buildNevWasm(release = false) =
   let embedArgs = wasmRepositoryEmbedArgs()
   let gitArgs = " " & ("--passC:-I" & (depsDir / "libgit2" / "include").absolutePath).quoteShell &
     " " & ("--passL:" & (wasmGitDir / "libgit2.a").absolutePath).quoteShell
-  let compileArgs = (if release: " --opt:size --debuginfo:off --passC:-g0" else: "") & gitArgs
+  # Nim does not track embedded files, so the hash forces a relink when the seed changes.
+  let compileArgs = (if release: " --opt:size --debuginfo:off --passC:-g0" else: "") & gitArgs &
+    " -d:browserSeedHash=" & browserSeedHash()
   let linkMode = if release: "-Oz -g0" else: "-g -gsource-map"
   let cacheDir = if release: "nimcache/nev-wasm-release" else: "nimcache/nev-wasm"
   let linkArgs = " " & ("--passL:-L" & wasmSdlDir.absolutePath).quoteShell & " --passL:-lSDL3" &
-    " " & ("--passL:-pthread -sPTHREAD_POOL_SIZE=3 -sSTANDALONE_WASM=0 -sERROR_ON_UNDEFINED_SYMBOLS=0 -sSTACK_SIZE=1048576 " &
+    " " & ("--passL:-pthread -sPTHREAD_POOL_SIZE=4 -sSTANDALONE_WASM=0 -sERROR_ON_UNDEFINED_SYMBOLS=0 -sSTACK_SIZE=1048576 " &
       linkMode & " -lidbfs.js --pre-js assets/browser_persistence.js" &
-      embedArgs &
+      embedArgs & directoryEmbedArgs &
       " -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=134217728 -sMAXIMUM_MEMORY=4294967296 -obuild/nev.js").quoteShell
   exec wasmCompilerArgs() & compileArgs & " -o:build/nev.js --nimcache:" & cacheDir &
     linkArgs & " src/browser_main.nim"
@@ -936,6 +942,32 @@ for kind, key, val in optParser.getopt():
         quit 1
       nimCompiler = if val.contains('/') or val.contains('\\'): val.absolutePath else: val
       nimCompilerOverridden = true
+    of "wasm-embed":
+      var source = ""
+      var destination = ""
+      var separator = false
+      var i = 0
+      while i < val.len:
+        if val[i] == '@' and i + 1 < val.len and val[i + 1] == '@':
+          if separator: destination.add '@' else: source.add '@'
+          inc i, 2
+        elif val[i] == '@' and not separator:
+          separator = true
+          inc i
+        elif val[i] == '@':
+          echo "[ERROR] Escape '@' in --wasm-embed paths as '@@'."
+          quit 1
+        else:
+          if separator: destination.add val[i] else: source.add val[i]
+          inc i
+      if not separator or source.len == 0 or destination.len == 0:
+        echo "[ERROR] --wasm-embed requires SOURCE@/DESTINATION."
+        quit 1
+      if not destination.startsWith("/") or '\\' in destination or
+          ".." in destination.split('/'):
+        echo "[ERROR] --wasm-embed destination must be an absolute browser path without '..': ", destination
+        quit 1
+      wasmEmbeds.add (source.absolutePath, destination)
     of "nuigi-dir":
       if val.len == 0:
         echo "[ERROR] --nuigi-dir requires a checkout path."
@@ -985,6 +1017,7 @@ for kind, key, val in optParser.getopt():
   --deps-dir:PATH    Dependency destination (default: deps).
   --lock-file:PATH   Dependency lock file (default: atlas.lock).
   --nim:PATH         Nim compiler executable (default: nim on PATH).
+  --wasm-embed:SOURCE@/DESTINATION  Embed a directory; repeatable, escape '@' as '@@'.
   --nuigi-dir:PATH   Nuigi checkout (update-nuigi defaults to C:\dev\nuigi;
                      other commands default to NUIGI_DIR or deps/nuigi).
   --memory-profiler-dir:PATH  Memory Profiler checkout (default: MEMORY_PROFILER_DIR
