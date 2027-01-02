@@ -30,7 +30,10 @@ OUT = ROOT / 'nimony-wasm'
 EXE = '.exe' if os.name == 'nt' else ''
 TOOLS = ['nifler/webparse', 'nimony/nimsem', 'lengc/shoggoth/shoggoth', 'jorogumo/jorogumo', 'lengc/lengc']
 NATIVE_TOOLS = ['nifmake/nifmake', 'nimony/nimony', 'nifler/nifler', 'nimony/nimsem', 'lengc/shoggoth/shoggoth', 'jorogumo/jorogumo']
-IMPORTS = 'syncio, strutils, math, algorithm, options, tables, sequtils, sets, unicode'
+IMPORTS = (
+    'syncio, strutils, math, algorithm, options, tables, sequtils, sets, unicode, '
+    'json, parsejson, streams, parseutils, assertions, formatfloat, typetraits, opt'
+)
 MAX_MEMORY = 1 << 30
 
 
@@ -106,6 +109,111 @@ def prepare_sources(src, allow_unpinned):
         'MaxMemBytes = 2 * 1024 * 1024 * 1024',
         'MaxMemBytes = high(int32)',
         'wasm32 memory limit',
+    )
+    replace_once(
+        SOURCE / 'lib/std/json.nim',
+        '  if opts.typeFieldName.len > 0:\n'
+        '    t.buf.buildTree JKKv.tagId:\n'
+        '      t.buf.addStrLit opts.typeFieldName\n'
+        '      t.buf.addStrLit typeKey($O)\n',
+        '  when not defined(nimony):\n'
+        '    if opts.typeFieldName.len > 0:\n'
+        '      t.buf.buildTree JKKv.tagId:\n'
+        '        t.buf.addStrLit opts.typeFieldName\n'
+        '        t.buf.addStrLit typeKey($O)\n',
+        'JSON type-field plugin',
+    )
+    # The plugin API uses the default JSON options; this optional discriminator needs a compiler plugin.
+    replace_once(
+        SOURCE / 'lib/std/json.nim',
+        '''func fromJson*[T: SomeInteger](c: var JsonNode; t: typedesc[T]; opts: var JsonOptions): T {.raises.} =
+  ## A value outside `T`'s range raises instead of wrapping around.
+  case rawKind(c)
+  of IntLit:
+    let v = intVal(c)
+    when T is SomeUnsignedInt:
+      if v < 0: fail(opts, "out of range for ", $T)
+      let u = uint64(v)
+      if u < uint64(low(T)) or u > uint64(high(T)): fail(opts, "out of range for ", $T)
+      result = T(u)
+    else:
+      if v < int64(low(T)) or v > int64(high(T)): fail(opts, "out of range for ", $T)
+      result = T(v)
+  of UIntLit:
+    let u = uintVal(c)
+    when T is SomeUnsignedInt:
+      if u < uint64(low(T)) or u > uint64(high(T)): fail(opts, "out of range for ", $T)
+      result = T(u)
+    elif int64(high(T)) < 0:
+      fail(opts, "out of range for ", $T)
+    else:
+      if u > uint64(high(T)): fail(opts, "out of range for ", $T)
+      let v = int64(u)
+      if v < int64(low(T)): fail(opts, "out of range for ", $T)
+      result = T(v)
+  else:
+    expect(opts, c, "int")
+  c.inc
+''',
+        '''func fromJson*[T: SomeInteger](c: var JsonNode; t: typedesc[T]; opts: var JsonOptions): T {.raises.} =
+  ## A value outside `T`'s range raises instead of wrapping around.
+  case rawKind(c)
+  of IntLit:
+    let v = intVal(c)
+    when T is SomeUnsignedInt:
+      if v < 0: fail(opts, "out of range for integer")
+      let u = uint64(v)
+      when T is uint8:
+        if u > 255'u64: fail(opts, "out of range for integer")
+      elif T is uint16:
+        if u > 65535'u64: fail(opts, "out of range for integer")
+      elif T is uint32 or T is uint:
+        when sizeof(T) == 4:
+          if u > 4294967295'u64: fail(opts, "out of range for integer")
+      result = T(u)
+    else:
+      when T is int8:
+        if v < -128 or v > 127: fail(opts, "out of range for integer")
+      elif T is int16:
+        if v < -32768 or v > 32767: fail(opts, "out of range for integer")
+      elif T is int32:
+        if v < -2147483648'i64 or v > 2147483647'i64: fail(opts, "out of range for integer")
+      elif T is int:
+        when sizeof(T) == 4:
+          if v < -2147483648'i64 or v > 2147483647'i64: fail(opts, "out of range for integer")
+      result = T(v)
+  of UIntLit:
+    let u = uintVal(c)
+    when T is SomeUnsignedInt:
+      when T is uint8:
+        if u > 255'u64: fail(opts, "out of range for integer")
+      elif T is uint16:
+        if u > 65535'u64: fail(opts, "out of range for integer")
+      elif T is uint32 or T is uint:
+        when sizeof(T) == 4:
+          if u > 4294967295'u64: fail(opts, "out of range for integer")
+      result = T(u)
+    else:
+      when T is int8:
+        if u > 127'u64: fail(opts, "out of range for integer")
+      elif T is int16:
+        if u > 32767'u64: fail(opts, "out of range for integer")
+      elif T is int32:
+        if u > 2147483647'u64: fail(opts, "out of range for integer")
+      elif T is int:
+        when sizeof(T) == 4:
+          if u > 2147483647'u64: fail(opts, "out of range for integer")
+        else:
+          if u > 9223372036854775807'u64: fail(opts, "out of range for integer")
+      elif T is int64:
+        if u > 9223372036854775807'u64: fail(opts, "out of range for integer")
+      let v = int64(u)
+      result = T(v)
+  else:
+    expect(opts, c, "int")
+  c.inc
+''',
+        'JSON integer range plugin',
     )
     # A host import named `namespace:package/interface.name` (the Nev plugin ABI) is imported from the
     # module `namespace:package/interface` instead of `env`.
