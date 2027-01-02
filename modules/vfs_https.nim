@@ -8,6 +8,7 @@ include module_base
 
 {.push modrtl, gcsafe, raises: [].}
 proc newVFSHttps*(): VFS
+proc newVFSHttp*(): VFS
 {.pop.}
 
 when implModule and defined(emscripten):
@@ -19,6 +20,7 @@ when implModule and defined(emscripten):
     VFSHttps2 = object
       cache: Table[string, Future[string].Raising([IOError])]
       fetch: HttpsFetch
+      scheme: string
 
   when defined(emscripten):
     {.passL: "-sFETCH=1".}
@@ -95,14 +97,14 @@ when implModule and defined(emscripten):
   proc httpsName(self: VFS): string = "VFSHttps"
 
   proc httpsRead(self: VFS, path: string, flags: set[ReadFlag]): Future[string] {.async: (raises: [IOError]).} =
-    let url = "https://" & path
+    let data = cast[ptr VFSHttps2](self.get.impl)
+    let url = data.scheme & "://" & path
     try:
       let parsed = parseUri(url)
-      if parsed.scheme != "https" or parsed.hostname.len == 0 or '\0' in path:
+      if parsed.scheme != data.scheme or parsed.hostname.len == 0 or '\0' in path:
         raise newException(IOError, "Invalid HTTPS resource: " & url)
     except ValueError as e:
       raise newException(IOError, "Invalid HTTPS resource: " & url, e)
-    let data = cast[ptr VFSHttps2](self.get.impl)
     if path notin data.cache:
       data.cache[path] = data.fetch(url)
     let pending = data.cache.getOrDefault(path)
@@ -143,8 +145,9 @@ when implModule and defined(emscripten):
       result.files.add(file)
     result.files.sort()
 
-  proc newVFSHttps*(): VFS =
+  proc newVFSWithScheme(scheme: string): VFS =
     let data = create(VFSHttps2)
+    data.scheme = scheme
     data.fetch = fetchHttps
     result = newVFS()
     result.getMutUnsafe.impl = data
@@ -159,9 +162,14 @@ when implModule and defined(emscripten):
     result.getMutUnsafe.copyFileImpl = httpsCopyFile
     result.getMutUnsafe.getDirectoryListingImpl = httpsGetDirectoryListing
 
+  proc newVFSHttps*(): VFS = newVFSWithScheme("https")
+  proc newVFSHttp*(): VFS = newVFSWithScheme("http")
+
   proc init_module_vfs_https*() {.cdecl, exportc, dynlib.} =
     discard
 
 else:
   proc newVFSHttps*(): VFS =
+    discard
+  proc newVFSHttp*(): VFS =
     discard
